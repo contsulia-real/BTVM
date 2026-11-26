@@ -8,10 +8,10 @@ start:
     ITOF.54 [divisor], [three], 1
     FDIV.54 [scale], [scale], [divisor], 1
 
-    SPAWN [ids], neuron1
-    SPAWN [ids+27], neuron2
-    SPAWN [ids+54], neuron3
-    SPAWN [ids+81], neuron4
+    SPAWN [ids], neuron1, [0]
+    SPAWN [ids+27], neuron2, [0]
+    SPAWN [ids+54], neuron3, [0]
+    SPAWN [ids+81], neuron4, [0]
     JOIN [statuses], [ids]
     JOIN [statuses+1], [ids+27]
     JOIN [statuses+2], [ids+54]

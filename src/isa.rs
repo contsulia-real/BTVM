@@ -6,7 +6,7 @@ use crate::btf::FloatFormat;
 use crate::core::{decode_balanced_i64, encode_balanced_i64, Trit, Width};
 
 pub const MIN_INSTRUCTION_TRITS: usize = 6;
-pub const MAX_INSTRUCTION_TRITS: usize = 181;
+pub const MAX_INSTRUCTION_TRITS: usize = 193;
 pub(crate) const FLOAT_OPCODE_ID: u8 = 78;
 pub(crate) const CONCURRENCY_OPCODE_ID: u8 = 79;
 
@@ -59,7 +59,7 @@ macro_rules! define_opcodes {
             $($($extension,)*)*
         }
 
-        pub static OPCODE_SPECS: [OpcodeSpec; 58] = [
+        pub static OPCODE_SPECS: [OpcodeSpec; 60] = [
             $(OpcodeSpec {
                 opcode: Opcode::$name,
                 mnemonic: stringify!($name),
@@ -166,10 +166,12 @@ define_opcodes! {
     @Concurrency = CONCURRENCY_OPCODE_ID {
         CAS = 0, [A, A, A, A, A];
         XCHG = 1, [A, A, A];
-        SPAWN = 2, [A, TGT];
+        SPAWN = 2, [A, TGT, A];
         JOIN = 3, [A, A];
         CID = 4, [A];
         YIELD = 5, [];
+        GETFP = 6, [A];
+        SETFP = 7, [A];
     }
 }
 
@@ -183,19 +185,27 @@ pub enum AddrDesc {
     IndirectAbsolute9(i16),
     IndirectPcRelative27(i64),
     IndirectPcRelative9(i16),
+    FpRelative27(i64),
+    FpRelative9(i16),
+    IndirectFpRelative9(i16),
+    IndirectFpRelative27(i64),
 }
 
 impl AddrDesc {
-    fn fields(self) -> (i64, i64) {
+    fn fields(self) -> (Option<i64>, i64, i64) {
         match self {
-            Self::Absolute27(value) => (-4, value),
-            Self::Absolute9(value) => (-3, i64::from(value)),
-            Self::PcRelative27(value) => (-2, value),
-            Self::PcRelative9(value) => (-1, i64::from(value)),
-            Self::IndirectAbsolute27(value) => (0, value),
-            Self::IndirectAbsolute9(value) => (1, i64::from(value)),
-            Self::IndirectPcRelative27(value) => (2, value),
-            Self::IndirectPcRelative9(value) => (3, i64::from(value)),
+            Self::Absolute27(value) => (None, -4, value),
+            Self::Absolute9(value) => (None, -3, i64::from(value)),
+            Self::PcRelative27(value) => (None, -2, value),
+            Self::PcRelative9(value) => (None, -1, i64::from(value)),
+            Self::IndirectAbsolute27(value) => (None, 0, value),
+            Self::IndirectAbsolute9(value) => (None, 1, i64::from(value)),
+            Self::IndirectPcRelative27(value) => (None, 2, value),
+            Self::IndirectPcRelative9(value) => (None, 3, i64::from(value)),
+            Self::FpRelative27(value) => (Some(4), -2, value),
+            Self::FpRelative9(value) => (Some(4), -1, value.into()),
+            Self::IndirectFpRelative9(value) => (Some(4), 1, value.into()),
+            Self::IndirectFpRelative27(value) => (Some(4), 2, value),
         }
     }
 
@@ -299,12 +309,20 @@ where
         Ok(value)
     }
 
-    fn address_body(&mut self, tag: i64) -> Result<AddrDesc, DecodeError<E>> {
-        if !(-4..=3).contains(&tag) {
-            return Err(DecodeError::IllegalInstruction);
+    fn target(&mut self, allow_next: bool) -> Result<TargetDesc, DecodeError<E>> {
+        let tag = self.field(2)?;
+        if tag == 4 {
+            return Ok(TargetDesc::Addr(match self.field(2)? {
+                -2 => AddrDesc::FpRelative27(self.field(27)?),
+                -1 => AddrDesc::FpRelative9(self.field(9)? as i16),
+                0 if allow_next => return Ok(TargetDesc::Next),
+                1 => AddrDesc::IndirectFpRelative9(self.field(9)? as i16),
+                2 => AddrDesc::IndirectFpRelative27(self.field(27)?),
+                _ => return Err(DecodeError::IllegalInstruction),
+            }));
         }
         let value = self.field(AddrDesc::field_width(tag))?;
-        Ok(match tag {
+        Ok(TargetDesc::Addr(match tag {
             -4 => AddrDesc::Absolute27(value),
             -3 => AddrDesc::Absolute9(value as i16),
             -2 => AddrDesc::PcRelative27(value),
@@ -314,12 +332,14 @@ where
             2 => AddrDesc::IndirectPcRelative27(value),
             3 => AddrDesc::IndirectPcRelative9(value as i16),
             _ => unreachable!(),
-        })
+        }))
     }
 
     fn address(&mut self) -> Result<AddrDesc, DecodeError<E>> {
-        let tag = self.field(2)?;
-        self.address_body(tag)
+        match self.target(false)? {
+            TargetDesc::Addr(address) => Ok(address),
+            TargetDesc::Next => unreachable!(),
+        }
     }
 
     fn operand(
@@ -329,15 +349,7 @@ where
     ) -> Result<Operand, DecodeError<E>> {
         Ok(match kind {
             OperandKind::Addr => Operand::Addr(self.address()?),
-            OperandKind::Target { allow_next } => {
-                let tag = self.field(2)?;
-                let target = if tag == 4 && allow_next {
-                    TargetDesc::Next
-                } else {
-                    TargetDesc::Addr(self.address_body(tag)?)
-                };
-                Operand::Target(target)
-            }
+            OperandKind::Target { allow_next } => Operand::Target(self.target(allow_next)?),
             OperandKind::Quantity => Operand::Quantity(match self.field(1)? {
                 -1 => QtyDesc::Imm9(self.field(9)? as i16),
                 0 => QtyDesc::Indirect(self.address()?),
@@ -404,7 +416,10 @@ fn encode_field(out: &mut Vec<Trit>, value: i64, width: usize) {
 }
 
 fn encode_address(out: &mut Vec<Trit>, addr: AddrDesc) {
-    let (tag, value) = addr.fields();
+    let (prefix, tag, value) = addr.fields();
+    if let Some(prefix) = prefix {
+        encode_field(out, prefix, 2);
+    }
     encode_field(out, tag, 2);
     encode_field(out, value, AddrDesc::field_width(tag));
 }
@@ -443,6 +458,7 @@ pub fn encode_instruction(instruction: &Instruction) -> Vec<Trit> {
             }
             (OperandKind::Target { allow_next: true }, Operand::Target(TargetDesc::Next)) => {
                 encode_field(&mut trits, 4, 2);
+                encode_field(&mut trits, 0, 2);
             }
             (OperandKind::Quantity, Operand::Quantity(qty)) => match qty {
                 QtyDesc::Imm9(value) => {
@@ -582,7 +598,7 @@ mod tests {
                                 (TGT, Operand::Target(TargetDesc::Addr(addr)))
                             }
                             b'T' | b't' => {
-                                expected.extend([1, 1]);
+                                expected.extend([1, 1, 0, 0]);
                                 (BRANCH_TGT, Operand::Target(TargetDesc::Next))
                             }
                             b'I' | b'i' => {
@@ -756,7 +772,7 @@ mod tests {
             }
         }
         assert_eq!(9 + 4 * 29 + 30, 155);
-        assert_eq!(MAX_INSTRUCTION_TRITS, 181);
+        assert_eq!(MAX_INSTRUCTION_TRITS, 193);
     }
 
     #[test]
@@ -782,10 +798,12 @@ mod tests {
         let signatures: &[(Opcode, &str, &[OperandKind], usize)] = &[
             (CAS, "CAS", &[A, A, A, A, A], 154),
             (XCHG, "XCHG", &[A, A, A], 96),
-            (SPAWN, "SPAWN", &[A, TGT], 67),
+            (SPAWN, "SPAWN", &[A, TGT, A], 96),
             (JOIN, "JOIN", &[A, A], 67),
             (CID, "CID", &[A], 38),
             (YIELD, "YIELD", &[], 9),
+            (GETFP, "GETFP", &[A], 38),
+            (SETFP, "SETFP", &[A], 38),
         ];
         let addresses = [
             (AddrDesc::Absolute27(-H), -4, -H),
@@ -794,7 +812,7 @@ mod tests {
             (AddrDesc::IndirectPcRelative27(-12), 2, -12),
             (AddrDesc::Absolute27(H), -4, H),
         ];
-        assert_eq!(OPCODE_SPECS.len(), 58);
+        assert_eq!(OPCODE_SPECS.len(), 60);
         assert_eq!(
             OPCODE_SPECS
                 .iter()
@@ -855,7 +873,7 @@ mod tests {
                 Err(DecodeError::IllegalInstruction)
             );
         }
-        for subop in (-13..=13).filter(|subop| !(0..=5).contains(subop)) {
+        for subop in (-13..=13).filter(|subop| !(0..=7).contains(subop)) {
             let mut trits = header(CONCURRENCY_OPCODE_ID, 0);
             trits.extend(encode_balanced_i64(subop, 3).unwrap());
             assert_eq!(decode_slice(&trits), Err(DecodeError::IllegalInstruction));
@@ -864,7 +882,7 @@ mod tests {
         let mut trits = header(CONCURRENCY_OPCODE_ID, 0);
         trits.extend(encode_balanced_i64(2, 3).unwrap());
         encode_address(&mut trits, AddrDesc::Absolute9(0));
-        trits.extend([1, 1]); // next
+        trits.extend([1, 1, 0, 0]); // next
         assert_eq!(decode_slice(&trits), Err(DecodeError::IllegalInstruction));
     }
 
@@ -893,6 +911,7 @@ mod tests {
                 operands: vec![
                     Operand::Addr(AddrDesc::Absolute9(0)),
                     Operand::Target(TargetDesc::Next),
+                    Operand::Addr(AddrDesc::Absolute9(0)),
                 ],
             }))
             .is_err()
@@ -902,21 +921,21 @@ mod tests {
     #[test]
     fn next_is_rejected_for_jumps_and_plain_addresses() {
         let mut jmp = header(63, 0);
-        jmp.extend([1, 1]);
+        jmp.extend([1, 1, 0, 0]);
         assert_eq!(decode_slice(&jmp), Err(DecodeError::IllegalInstruction));
 
         let mut jal = header(64, 0);
         encode_address(&mut jal, AddrDesc::Absolute9(0));
-        jal.extend([1, 1]);
+        jal.extend([1, 1, 0, 0]);
         assert_eq!(decode_slice(&jal), Err(DecodeError::IllegalInstruction));
 
         let mut fill = header(0, 0);
-        fill.extend([1, 1]);
+        fill.extend([1, 1, 0, 0]);
         assert_eq!(decode_slice(&fill), Err(DecodeError::IllegalInstruction));
 
         let mut indirect_qty = header(0, 1);
         encode_address(&mut indirect_qty, AddrDesc::Absolute9(0));
-        indirect_qty.extend([1, 0, 1, 1]);
+        indirect_qty.extend([1, 0, 1, 1, 0, 0]);
         assert_eq!(
             decode_slice(&indirect_qty),
             Err(DecodeError::IllegalInstruction)
@@ -981,13 +1000,13 @@ mod tests {
             Opcode::ROR,
         ] {
             let mut operands = Vec::new();
-            let addr = Operand::Addr(AddrDesc::IndirectPcRelative27(-H));
-            let qty = Operand::Quantity(QtyDesc::Indirect(AddrDesc::IndirectAbsolute27(H)));
+            let addr = Operand::Addr(AddrDesc::IndirectFpRelative27(-H));
+            let qty = Operand::Quantity(QtyDesc::Indirect(AddrDesc::IndirectFpRelative27(H)));
             let length = match opcode {
                 Opcode::NOP | Opcode::HALT => MIN_INSTRUCTION_TRITS,
                 Opcode::SHL | Opcode::SHR | Opcode::ROL | Opcode::ROR => {
                     operands.extend([addr, addr, qty, qty]);
-                    124
+                    132
                 }
                 _ => {
                     operands.extend([addr; 5]);

@@ -3,10 +3,10 @@
 .entry start
 .segment code, -20000, x
 start:
-    SPAWN [ids], worker1
-    SPAWN [ids+27], worker2
-    SPAWN [ids+54], worker3
-    SPAWN [ids+81], worker4
+    SPAWN [ids], worker1, [0]
+    SPAWN [ids+27], worker2, [0]
+    SPAWN [ids+54], worker3, [0]
+    SPAWN [ids+81], worker4, [0]
     JOIN [statuses], [ids]
     JOIN [statuses+1], [ids+27]
     JOIN [statuses+2], [ids+54]

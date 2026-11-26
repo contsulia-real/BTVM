@@ -238,7 +238,7 @@ fn parallel_program(controllers: usize) -> TefProgram {
     // Code and JOIN results have their own Banks. Controller 0 also runs the worker workload.
     let mut source = String::from(".entry -2000000\n.segment code, -2000000, x\n");
     for i in 1..controllers {
-        writeln!(source, "SPAWN [cid{i}], worker{i}").unwrap();
+        writeln!(source, "SPAWN [cid{i}], worker{i}, [0]").unwrap();
     }
     emit_work(&mut source, 0);
     source.push_str("COPY [total], [dot0], 27\n");

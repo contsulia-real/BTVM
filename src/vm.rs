@@ -4,7 +4,7 @@ use crate::worker_pool::{Task, WorkerPool};
 use std::sync::Arc;
 
 use crate::core::{Trit, H};
-use crate::memory::{Memory, MemoryError};
+use crate::memory::{AccessKind, Memory, MemoryError};
 use crate::tcim::{self, Control, MemoryAccess};
 use crate::tef::{TefError, TefProgram};
 
@@ -82,6 +82,7 @@ pub(crate) struct PendingJoin {
 #[derive(Debug)]
 pub struct Controller {
     id: i64,
+    fp: i64,
     pc: i64,
     exec: ExecState,
     fault: Option<Fault>,
@@ -89,9 +90,10 @@ pub struct Controller {
 }
 
 impl Controller {
-    fn new(id: i64, pc: i64) -> Self {
+    fn new(id: i64, pc: i64, fp: i64) -> Self {
         Self {
             id,
+            fp,
             pc,
             exec: ExecState::Running,
             fault: None,
@@ -101,6 +103,10 @@ impl Controller {
 
     pub fn id(&self) -> i64 {
         self.id
+    }
+
+    pub fn fp(&self) -> i64 {
+        self.fp
     }
 
     pub fn pc(&self) -> i64 {
@@ -155,7 +161,7 @@ impl Vm {
             memory: Arc::new(memory),
             pool: WorkerPool::default(),
             single_runs: 0,
-            controllers: vec![Controller::new(0, entry)],
+            controllers: vec![Controller::new(0, entry, 0)],
             mode,
             cursor: 0,
             parallel_batches: 0,
@@ -197,6 +203,10 @@ impl Vm {
 
     pub fn max_parallel_batch_size(&self) -> usize {
         self.largest_batch
+    }
+
+    pub fn fp(&self) -> i64 {
+        self.controllers[0].fp()
     }
 
     pub fn pc(&self) -> i64 {
@@ -257,10 +267,18 @@ impl Vm {
         let controller = &mut self.controllers[index];
         match control {
             Ok(Control::Continue(next_pc)) => controller.pc = next_pc,
-            Ok(Control::Spawn { target, next_pc }) => {
+            Ok(Control::SetFp { fp, next_pc }) => {
+                controller.fp = fp;
+                controller.pc = next_pc;
+            }
+            Ok(Control::Spawn {
+                target,
+                fp,
+                next_pc,
+            }) => {
                 controller.pc = next_pc;
                 let id = self.controllers.len() as i64;
-                self.controllers.push(Controller::new(id, target));
+                self.controllers.push(Controller::new(id, target, fp));
             }
             Ok(Control::BlockJoin(join)) => controller.joining = Some(join),
             Ok(Control::Halt) => controller.exec = ExecState::Halted,
@@ -270,17 +288,31 @@ impl Vm {
     }
 
     fn wake_joiners(&mut self) {
-        for index in 0..self.controllers.len() {
-            let Some(join) = self.controllers[index].joining else {
-                continue;
-            };
-            let state = self.controllers[join.target_cid as usize].exec;
-            if state != ExecState::Running {
-                // The JOIN already checked the destination and fixed the next PC.
-                self.memory_mut()
-                    .write_trit_unchecked(join.dest_addr, state.to_trit());
-                self.controllers[index].pc = join.next_pc;
-                self.controllers[index].joining = None;
+        loop {
+            let mut newly_faulted = false;
+            for index in 0..self.controllers.len() {
+                let Some(join) = self.controllers[index].joining else {
+                    continue;
+                };
+                let state = self.controllers[join.target_cid as usize].exec;
+                if state != ExecState::Running {
+                    if let Err(error) =
+                        self.memory
+                            .check_range(join.dest_addr.into(), 1, AccessKind::Write)
+                    {
+                        let controller = &mut self.controllers[index];
+                        controller.fail(Fault::from_memory(controller.pc, error));
+                        newly_faulted = true;
+                        continue;
+                    }
+                    self.memory_mut()
+                        .write_trit_unchecked(join.dest_addr, state.to_trit());
+                    self.controllers[index].pc = join.next_pc;
+                    self.controllers[index].joining = None;
+                }
+            }
+            if !newly_faulted {
+                break;
             }
         }
     }
@@ -577,7 +609,7 @@ mod tests {
 
         let mut jmp = code(JMP, Width::W27, vec![target(Absolute9(0))]);
         jmp.truncate(6);
-        jmp.extend([1, 1]); // next is forbidden for JMP.
+        jmp.extend([1, 1, 0, 0]); // next is forbidden for JMP.
         let mut vm = execute(Memory::new(), &jmp, PC);
         assert_fault(&mut vm, PC, FaultKind::IllegalInstruction, None);
 

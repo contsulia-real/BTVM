@@ -1,0 +1,62 @@
+; ATI v1 sum(n): ret_addr, prev_fp, result, n (27T each).
+.equ null, -3812798742493
+.equ io_size, 108
+.equ locals, 27
+.equ child, -locals - io_size
+
+.entry main
+.segment text, 0, x
+main:
+    SETFP [main_root]
+    SPAWN [ids], worker, [root_a]
+    SPAWN [ids+27], worker, [root_b]
+    JOIN [status], [ids]
+    JOIN [status+1], [ids+27]
+    HALT
+
+; Root frames have no caller. Each worker calls sum and halts at its root.
+worker:
+    COPY [FP-io_size+81], [FP+81], 27
+    GETFP [FP-io_size+27]
+    SETFP [FP-io_size]
+    JAL [FP], sum
+    SETFP [[FP+27]]
+    COPY [FP+54], [FP-io_size+54], 27
+    HALT
+
+sum:
+    BRS.27 [FP+81], base, base, next
+    COPY [FP-locals], [FP+81], 27
+    SUB.27 [FP+child+81], [FP+81], [one], 1
+    GETFP [FP+child+27]
+    SETFP [FP+child]
+    JAL [FP], sum
+    SETFP [[FP+27]]
+    ADD.27 [FP+54], [FP-locals], [FP+child+54], 1
+    JMP [FP]
+base:
+    FILL.27 [FP+54], 0, 1
+    JMP [FP]
+
+.segment constants, 4000, r
+one: .word 1
+.segment coordinator, 6000, rw
+main_root: .word null
+    .word null
+ids: .zero 54
+status: .trits "++"
+
+; The unmapped intervals below these private stacks serve as guards.
+.segment stack_a, 20000, rw
+    .zero 4096
+root_a: .word null
+    .word null
+    .word 0
+    .word 24
+
+.segment stack_b, 40000, rw
+    .zero 4096
+root_b: .word null
+    .word null
+    .word 0
+    .word 18

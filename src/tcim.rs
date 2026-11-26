@@ -18,7 +18,8 @@ use crate::vm::{Controller, ExecState, Fault, FaultDetail, FaultKind, PendingJoi
 pub(crate) enum Control {
     Continue(i64),
     Halt,
-    Spawn { target: i64, next_pc: i64 },
+    SetFp { fp: i64, next_pc: i64 },
+    Spawn { target: i64, fp: i64, next_pc: i64 },
     BlockJoin(PendingJoin),
 }
 
@@ -244,6 +245,7 @@ pub(crate) fn plan(
     })?;
     let mut planner = Planner {
         memory,
+        fp: controllers[index].fp(),
         pc,
         len,
         read_banks: track_banks.then(Vec::new),
@@ -270,6 +272,7 @@ pub(crate) fn plan(
 }
 
 struct Planner<'a> {
+    fp: i64,
     memory: &'a mut Memory,
     pc: i64,
     len: usize,
@@ -289,21 +292,22 @@ impl Planner<'_> {
 
         let next = match (instruction.opcode, instruction.operands.as_slice()) {
             (JMP, [Target(target)]) => self.target(*target)?,
-            (JAL | SPAWN, [Addr(destination), Target(target)]) => {
+            (JAL, [Addr(destination), Target(target)]) => {
                 let target = self.target(*target)?;
                 let next_pc = self.next_pc()?;
                 let destination = Span::scalar(self.address(*destination)?, Width::W27);
                 self.check(destination, AccessKind::Write)?;
-                if instruction.opcode == SPAWN {
-                    let next_cid = controllers.len() as i64;
-                    if next_cid > H {
-                        return Err(self.fault(FaultKind::IllegalOperand, None));
-                    }
-                    self.scalar_write(destination, next_cid);
-                    return Ok(Control::Spawn { target, next_pc });
-                }
                 self.scalar_write(destination, next_pc);
                 target
+            }
+            (SPAWN, [Addr(destination), Target(target), Addr(frame)]) => {
+                return self.spawn(*destination, *target, *frame, controllers.len() as i64);
+            }
+            (SETFP, [Addr(frame)]) => {
+                return Ok(Control::SetFp {
+                    fp: self.address(*frame)?,
+                    next_pc: self.next_pc()?,
+                });
             }
             (BR3 | BRS | BRCMP, [conditions @ .., Target(neg), Target(zero), Target(pos)]) => {
                 let width = if instruction.opcode == BR3 {
@@ -388,16 +392,46 @@ impl Planner<'_> {
                 self.scalar_write(dest, state.to_trit().into());
                 next_pc
             }
-            (CID, [Addr(dest)]) => {
+            (CID | GETFP, [Addr(dest)]) => {
                 let dest = Span::scalar(self.address(*dest)?, Width::W27);
                 self.check(dest, AccessKind::Write)?;
                 let next_pc = self.next_pc()?;
-                self.scalar_write(dest, controllers[index].id());
+                self.scalar_write(
+                    dest,
+                    if instruction.opcode == GETFP {
+                        self.fp
+                    } else {
+                        controllers[index].id()
+                    },
+                );
                 next_pc
             }
             _ => self.data(instruction)?,
         };
         Ok(Control::Continue(next))
+    }
+
+    fn spawn(
+        &mut self,
+        destination: AddrDesc,
+        target: TargetDesc,
+        frame: AddrDesc,
+        next_cid: i64,
+    ) -> Result<Control, Fault> {
+        let target = self.target(target)?;
+        let fp = self.address(frame)?;
+        let next_pc = self.next_pc()?;
+        let destination = Span::scalar(self.address(destination)?, Width::W27);
+        self.check(destination, AccessKind::Write)?;
+        if next_cid > H {
+            return Err(self.fault(FaultKind::IllegalOperand, None));
+        }
+        self.scalar_write(destination, next_cid);
+        Ok(Control::Spawn {
+            target,
+            fp,
+            next_pc,
+        })
     }
 
     fn scalar_write(&mut self, span: Span, value: i64) {
@@ -428,6 +462,10 @@ impl Planner<'_> {
         self.checked_address(i128::from(self.pc) + offset)
     }
 
+    fn fp_relative(&self, offset: i64) -> Result<i64, Fault> {
+        self.checked_address(i128::from(self.fp) + i128::from(offset))
+    }
+
     fn next_pc(&self) -> Result<i64, Fault> {
         self.relative(self.len as i128)
     }
@@ -441,6 +479,10 @@ impl Planner<'_> {
     fn address(&mut self, desc: AddrDesc) -> Result<i64, Fault> {
         use AddrDesc::*;
         match desc {
+            FpRelative27(offset) => self.fp_relative(offset),
+            FpRelative9(offset) => self.fp_relative(offset.into()),
+            IndirectFpRelative27(offset) => self.read_word(self.fp_relative(offset)?),
+            IndirectFpRelative9(offset) => self.read_word(self.fp_relative(offset.into())?),
             Absolute27(value) => Ok(value),
             Absolute9(value) => Ok(value.into()),
             PcRelative27(offset) => self.relative(offset.into()),
@@ -745,8 +787,8 @@ fn access_layout(opcode: Opcode) -> (usize, &'static [Extent]) {
         ITOF => (1, &[Vector, Integer(Width::W27)]),
         FTOI => (1, &[Integer(Width::W27), Vector]),
         FCVT => (1, &[ConvertedFloat, Vector]),
-        JMP | JAL | BR3 | BRS | BRCMP | NOP | HALT | TRAP | CAS | XCHG | SPAWN | JOIN | CID
-        | YIELD => {
+        JMP | JAL | BR3 | BRS | BRCMP | NOP | HALT | TRAP | CAS | XCHG | SPAWN | JOIN | GETFP
+        | SETFP | CID | YIELD => {
             unreachable!("control instruction has no data access layout")
         }
     }
@@ -1261,6 +1303,42 @@ mod tests {
     use crate::memory::{MemoryRegion, Permissions};
     use crate::vm::{ExecState, Vm};
     use Opcode::*;
+
+    // A full CID space cannot be allocated in a test. Exercise the same planner
+    // with its next ID at the boundary, including a simultaneously invalid Dcid.
+    #[test]
+    fn spawn_cid_exhaustion_is_checked_last() {
+        use AddrDesc::Absolute9;
+        let mut memory = Memory::new();
+        memory
+            .add_region(MemoryRegion {
+                start: 0,
+                len: 27,
+                perms: RW,
+            })
+            .unwrap();
+        let mut planner = Planner {
+            memory: &mut memory,
+            pc: 0,
+            fp: 0,
+            len: 42,
+            read_banks: None,
+            operation: Operation::None,
+        };
+        let target = TargetDesc::Addr(Absolute9(100));
+        for (dest, kind) in [
+            (30, FaultKind::UnmappedMemory),
+            (0, FaultKind::IllegalOperand),
+        ] {
+            assert!(
+                matches!(planner.spawn(Absolute9(dest), target, Absolute9(200), H+1), Err(fault) if fault.kind == kind)
+            );
+            assert!(matches!(planner.operation, Operation::None));
+        }
+        assert!(planner
+            .spawn(Absolute9(0), target, Absolute9(200), H)
+            .is_ok());
+    }
 
     const WIDTHS: [Width; 4] = [Width::W1, Width::W3, Width::W9, Width::W27];
     const RW: Permissions = Permissions {

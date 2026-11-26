@@ -35,7 +35,17 @@ fn on_line<T>(result: Checked<T>, line: usize) -> Result<T, AsmError> {
 fn reserved(name: &str) -> bool {
     matches!(
         name,
-        "PC" | "next" | "abs9" | "abs27" | "rel" | "rel9" | "rel27" | "q9" | "q27"
+        "FP" | "fp9"
+            | "fp27"
+            | "PC"
+            | "next"
+            | "abs9"
+            | "abs27"
+            | "rel"
+            | "rel9"
+            | "rel27"
+            | "q9"
+            | "q27"
     )
 }
 
@@ -100,7 +110,7 @@ enum Expr<'a> {
 
 enum Adjustment {
     None,
-    PcOffset,
+    RegisterOffset,
     RelativeTo(i64),
 }
 
@@ -150,7 +160,7 @@ impl<'a> Expr<'a> {
         // Postfix terms let both passes handle long expressions without recursion.
         let mut terms = Vec::new();
         let mut operators = Vec::new();
-        let mut expect_value = !matches!(adjustment, Adjustment::PcOffset);
+        let mut expect_value = !matches!(adjustment, Adjustment::RegisterOffset);
         if !expect_value {
             terms.push(Term::Number(0));
         }
@@ -238,7 +248,7 @@ impl<'a> Expr<'a> {
             terms.push(Term::Op(op));
         }
         match adjustment {
-            Adjustment::None | Adjustment::PcOffset => {}
+            Adjustment::None | Adjustment::RegisterOffset => {}
             Adjustment::RelativeTo(pc) => {
                 terms.push(Term::Number(pc.into()));
                 terms.push(Term::Op(Operator::Subtract));
@@ -333,9 +343,16 @@ fn unwrap_pair(input: &str, open: char, close: char) -> Option<&str> {
     Some(input.strip_prefix(open)?.strip_suffix(close)?.trim())
 }
 
+#[derive(Clone, Copy)]
+enum AddressBase {
+    Absolute,
+    Pc,
+    Fp,
+}
+
 struct Address<'a> {
     field: Field<'a>,
-    relative: bool,
+    base: AddressBase,
     indirect: bool,
 }
 
@@ -351,24 +368,32 @@ impl<'a> Address<'a> {
     fn parse(input: &'a str, indirect: bool, pc: i64, symbols: &Symbols<'a>) -> Checked<Self> {
         let keyword = identifier(input);
         let rest = input[keyword.len()..].trim_start();
-        let (expr, relative, width) = match keyword {
-            "PC" => {
+        use AddressBase::*;
+        let (expr, base, width) = match keyword {
+            "PC" | "FP" => {
                 if !rest.is_empty() && !rest.starts_with(['+', '-']) {
-                    return Err("expected PC, PC+expr, or PC-expr".into());
+                    return Err(format!(
+                        "expected {keyword}, {keyword}+expr, or {keyword}-expr"
+                    ));
                 }
                 (
-                    Expr::parse_adjusted(rest, symbols, Adjustment::PcOffset)?,
-                    true,
+                    Expr::parse_adjusted(rest, symbols, Adjustment::RegisterOffset)?,
+                    if keyword == "FP" { Fp } else { Pc },
                     None,
                 )
             }
-            "abs9" | "abs27" | "rel" | "rel9" | "rel27" => {
+            "abs9" | "abs27" | "rel" | "rel9" | "rel27" | "fp9" | "fp27" => {
                 let inner = unwrap_pair(rest, '(', ')')
                     .ok_or_else(|| format!("expected a parenthesized argument to '{keyword}'"))?;
-                let width = match keyword {
-                    "abs9" | "rel9" => Some(Width::W9),
-                    "abs27" | "rel27" => Some(Width::W27),
-                    _ => None,
+                let (base, width) = match keyword {
+                    "abs9" => (Absolute, Some(Width::W9)),
+                    "abs27" => (Absolute, Some(Width::W27)),
+                    "rel9" => (Pc, Some(Width::W9)),
+                    "rel27" => (Pc, Some(Width::W27)),
+                    "fp9" => (Fp, Some(Width::W9)),
+                    "fp27" => (Fp, Some(Width::W27)),
+                    "rel" => (Pc, None),
+                    _ => unreachable!(),
                 };
                 let adjustment = if keyword == "rel" {
                     Adjustment::RelativeTo(pc)
@@ -376,27 +401,32 @@ impl<'a> Address<'a> {
                     Adjustment::None
                 };
                 let expr = Expr::parse_adjusted(inner, symbols, adjustment)?;
-                (expr, keyword.starts_with("rel"), width)
+                (expr, base, width)
             }
-            _ => (Expr::parse(input, symbols)?, false, None),
+            _ => (Expr::parse(input, symbols)?, Absolute, None),
         };
         Ok(Self {
             field: Field::new(expr, width),
-            relative,
+            base,
             indirect,
         })
     }
 
     fn descriptor(&self, value: i64) -> AddrDesc {
-        match (self.indirect, self.relative, self.field.width == Width::W9) {
-            (false, false, false) => AddrDesc::Absolute27(value),
-            (false, false, true) => AddrDesc::Absolute9(value as i16),
-            (false, true, false) => AddrDesc::PcRelative27(value),
-            (false, true, true) => AddrDesc::PcRelative9(value as i16),
-            (true, false, false) => AddrDesc::IndirectAbsolute27(value),
-            (true, false, true) => AddrDesc::IndirectAbsolute9(value as i16),
-            (true, true, false) => AddrDesc::IndirectPcRelative27(value),
-            (true, true, true) => AddrDesc::IndirectPcRelative9(value as i16),
+        use AddressBase::*;
+        match (self.indirect, self.base, self.field.width == Width::W9) {
+            (false, Fp, false) => AddrDesc::FpRelative27(value),
+            (false, Fp, true) => AddrDesc::FpRelative9(value as i16),
+            (true, Fp, false) => AddrDesc::IndirectFpRelative27(value),
+            (true, Fp, true) => AddrDesc::IndirectFpRelative9(value as i16),
+            (false, Absolute, false) => AddrDesc::Absolute27(value),
+            (false, Absolute, true) => AddrDesc::Absolute9(value as i16),
+            (false, Pc, false) => AddrDesc::PcRelative27(value),
+            (false, Pc, true) => AddrDesc::PcRelative9(value as i16),
+            (true, Absolute, false) => AddrDesc::IndirectAbsolute27(value),
+            (true, Absolute, true) => AddrDesc::IndirectAbsolute9(value as i16),
+            (true, Pc, false) => AddrDesc::IndirectPcRelative27(value),
+            (true, Pc, true) => AddrDesc::IndirectPcRelative9(value as i16),
         }
     }
 }
@@ -583,10 +613,51 @@ fn count<'a>(input: &'a str, symbols: &Symbols<'a>, equs: &mut Equs<'a>) -> Chec
     Ok(value as i64)
 }
 
+fn before_comment(line: &str) -> &str {
+    let mut quoted = false;
+    let mut chars = line.char_indices();
+    while let Some((i, ch)) = chars.next() {
+        match ch {
+            '\\' if quoted => {
+                chars.next();
+            }
+            '"' => quoted = !quoted,
+            ';' if !quoted => return &line[..i],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn utf8_literal(input: &str) -> Checked<String> {
+    let mut chars = input
+        .strip_prefix('"')
+        .ok_or("expected a quoted UTF-8 string")?
+        .chars();
+    let mut result = String::new();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' if chars.as_str().trim().is_empty() => return Ok(result),
+            '"' => return Err("unexpected text after UTF-8 string".into()),
+            '\\' => result.push(match chars.next() {
+                Some('n') => '\n',
+                Some('r') => '\r',
+                Some('t') => '\t',
+                Some('0') => '\0',
+                Some(ch @ ('\\' | '"')) => ch,
+                _ => return Err("invalid UTF-8 string escape".into()),
+            }),
+            _ => result.push(ch),
+        }
+    }
+    Err("unterminated UTF-8 string".into())
+}
+
 enum Item<'a> {
     Instruction(InstructionPlan<'a>),
     Integer(Field<'a>),
     Trits(&'a str),
+    Utf8(String),
     Zero(i64),
 }
 
@@ -608,6 +679,15 @@ impl<'a> Item<'a> {
                 let value = field.value(symbols, equs)?;
                 reserve_data(data, width)?;
                 data.extend(encode_balanced_i64(value, width).expect("validated field"));
+            }
+            Self::Utf8(string) => {
+                reserve_data(
+                    data,
+                    string.len().checked_mul(9).ok_or("UTF-8 string too long")?,
+                )?;
+                for byte in string.bytes() {
+                    data.extend(encode_balanced_i64(byte.into(), 9).expect("byte fits in 9T"));
+                }
             }
             Self::Trits(trits) => {
                 reserve_data(data, trits.len())?;
@@ -707,7 +787,7 @@ struct Layout<'a> {
 
 impl<'a> Layout<'a> {
     fn read_line(&mut self, source: &'a str, line: usize) -> Checked<()> {
-        let mut input = source.split(';').next().unwrap().trim();
+        let mut input = before_comment(source).trim();
         let label = identifier(input);
         if let Some(rest) = input[label.len()..].trim_start().strip_prefix(':') {
             check_name(label)?;
@@ -787,6 +867,14 @@ impl<'a> Layout<'a> {
                         };
                         let field = Field::new(Expr::parse(args, &self.symbols)?, Some(width));
                         (Item::Integer(field), i64::from(width.trits()))
+                    }
+                    ".utf8" => {
+                        let string = utf8_literal(args)?;
+                        let size = i64::try_from(string.len())
+                            .ok()
+                            .and_then(|len| len.checked_mul(9))
+                            .ok_or("UTF-8 string too long")?;
+                        (Item::Utf8(string), size)
                     }
                     ".trits" => {
                         let sequence = args
@@ -1211,7 +1299,7 @@ FILL.1 [PC - len + 2], 0, len
             ("JMP [[0]]", "expected an integer"),
             ("JMP next", "conditional branch"),
             ("JAL [0], next", "conditional branch"),
-            ("SPAWN [0], next", "conditional branch"),
+            ("SPAWN [0], next, [0]", "conditional branch"),
             ("JMP [next]", "ordinary expression"),
             ("FILL [next], 0, 1", "ordinary expression"),
             ("FILL [0], 0, next", "ordinary expression"),
@@ -1263,7 +1351,7 @@ FILL.1 [PC - len + 2], 0, len
     #[test]
     fn enforces_symbol_declaration_and_layout_rules() {
         for keyword in [
-            "PC", "next", "abs9", "abs27", "rel", "rel9", "rel27", "q9", "q27",
+            "FP", "fp9", "fp27", "PC", "next", "abs9", "abs27", "rel", "rel9", "rel27", "q9", "q27",
         ] {
             for source in [
                 format!("{keyword}: HALT"),

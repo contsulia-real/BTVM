@@ -93,7 +93,7 @@ fn all_six_instructions_and_scalar_snapshots() {
         CAS [old], [status], [cell], [cell], [old]
         CAS [miss], [status+1], [cell], [old], [replacement]
         XCHG [swap], [cell], [swap]
-        SPAWN [child_id], [abs27(child_ptr)]
+        SPAWN [child_id], [abs27(child_ptr)], [0]
         JOIN [status+2], [child_id]
         HALT
         .segment child, 20000, x
@@ -115,7 +115,7 @@ fn all_six_instructions_and_scalar_snapshots() {
     );
     for line in [
         "CID [abs27(40000)]",
-        "SPAWN [abs27(40189)], [abs27(40162)]",
+        "SPAWN [abs27(40189)], [abs27(40162)], [abs9(0)]",
         "\nYIELD\n",
     ] {
         assert!(disassembly.contains(line), "{disassembly}");
@@ -163,25 +163,25 @@ fn atomic_and_spawn_fault_precedence() {
 
     for (instruction, entry, kind, address) in [
         (
-            "SPAWN [[abs9(150)]], [abs9(50)]",
-            H - 30,
+            "SPAWN [[abs9(150)]], [abs9(50)], [0]",
+            H - 41,
             FaultKind::UnmappedMemory,
             50,
         ),
         (
-            "SPAWN [[abs9(150)]], abs9(100)",
-            H - 30,
+            "SPAWN [[abs9(150)]], abs9(100), [0]",
+            H - 41,
             FaultKind::AddressOverflow,
             i128::from(H) + 1,
         ),
         (
-            "SPAWN [[abs9(150)]], abs9(100)",
+            "SPAWN [[abs9(150)]], abs9(100), [0]",
             1000,
             FaultKind::UnmappedMemory,
             150,
         ),
         (
-            "SPAWN [abs9(0)], abs9(100)",
+            "SPAWN [abs9(0)], abs9(100), [0]",
             1000,
             FaultKind::AccessViolation,
             0,
@@ -197,7 +197,7 @@ fn atomic_and_spawn_fault_precedence() {
     let (program, _) = round_trip(
         ".entry 1000
         .segment main, 1000, x
-        SPAWN [0], 100
+        SPAWN [0], 100, [0]
         JOIN [27], [0]
         HALT
         .segment data, 0, rw
@@ -227,7 +227,7 @@ fn p1b_headers_and_tasm_descriptors_round_trip() {
     for (mnemonic, operands) in [
         ("CAS", "[0], [27], [54], [81], [108]"),
         ("XCHG", "[0], [27], [54]"),
-        ("SPAWN", "[0], [rel9(9)]"),
+        ("SPAWN", "[0], [rel9(9)], [0]"),
         ("JOIN", "[0], [27]"),
         ("CID", "[0]"),
         ("YIELD", ""),
@@ -240,7 +240,7 @@ fn p1b_headers_and_tasm_descriptors_round_trip() {
         }
     }
     let source = ".entry 0\n.segment code, 0, x\n";
-    assert!(assemble(&format!("{source}SPAWN [0], next")).is_err());
+    assert!(assemble(&format!("{source}SPAWN [0], next, [0]")).is_err());
     for target in [
         "start",
         "abs9(9)",
@@ -260,13 +260,13 @@ fn p1b_headers_and_tasm_descriptors_round_trip() {
         "[rel27(-2)]",
     ] {
         round_trip(&format!(
-            "{source}start: SPAWN [[rel27(200)]], {target}\nHALT"
+            "{source}start: SPAWN [[rel27(200)]], {target}, [0]\nHALT"
         ));
     }
     for (mode, subop) in (-4..=4)
         .filter(|&mode| mode != 0)
         .map(|mode| (mode, 5))
-        .chain((-13..=-1).chain(6..=13).map(|subop| (0, subop)))
+        .chain((-13..=-1).chain(8..=13).map(|subop| (0, subop)))
     {
         let mut header = encode_balanced_i64(39, 4).unwrap();
         header.extend(encode_balanced_i64(mode, 2).unwrap());
@@ -292,7 +292,7 @@ fn independent_integer_and_btf_vectors_use_multiple_banks() {
     const ELEMENTS: i64 = 32;
     let mut source = String::from(".entry 0\n.segment main, 0, x\n");
     for i in 1..=WORKERS {
-        writeln!(source, "SPAWN [cid{i}], work{i}").unwrap();
+        writeln!(source, "SPAWN [cid{i}], work{i}, [0]").unwrap();
     }
     for i in 1..=WORKERS {
         writeln!(
@@ -370,7 +370,7 @@ fn independent_integer_and_btf_vectors_use_multiple_banks() {
 fn worker_main(workers: usize) -> String {
     let mut source = String::from(".entry 0\n.segment main, 0, x\n");
     for i in 0..workers {
-        writeln!(source, "SPAWN [cid{i}], work{i}").unwrap();
+        writeln!(source, "SPAWN [cid{i}], work{i}, [0]").unwrap();
     }
     for i in 0..workers {
         writeln!(source, "JOIN [joined{i}], [cid{i}]").unwrap();
@@ -502,8 +502,8 @@ fn child_faults_are_isolated_and_join_observes_each_exit_state() {
     let (program, _) = round_trip(
         ".entry 0
         .segment main, 0, x
-        SPAWN [good_id], good
-        SPAWN [bad_id], bad
+        SPAWN [good_id], good, [0]
+        SPAWN [bad_id], bad, [0]
         JOIN [status], [good_id]
         JOIN [status+1], [bad_id]
         FILL.27 [main_result], 77, 1
@@ -582,7 +582,7 @@ fn run_keeps_scheduling_after_the_entry_controller_stops() {
         let (program, _) = round_trip(&format!(
             ".entry 0
             .segment main, 0, x
-            SPAWN [1000], child
+            SPAWN [1000], child, [0]
             {last_instruction}
             .segment worker, 20000, x
             child: YIELD
@@ -611,7 +611,7 @@ fn join_deadlocks_fault_only_cycle_members_and_wake_external_waiters() {
     ] {
         let mut source = String::from(".entry 0\n.segment main, 0, x\n");
         for i in 1..targets.len() {
-            writeln!(source, "SPAWN [spawned], start{i}").unwrap();
+            writeln!(source, "SPAWN [spawned], start{i}, [0]").unwrap();
         }
         source.push_str(
             "FILL.1 [ready], 1, 1\nJMP join0\n
@@ -730,7 +730,7 @@ fn parallel_plans_recheck_conflicting_indirect_reads_and_cross_bank_writes() {
         let (program, _) = round_trip(&format!(
             ".entry 0
             .segment main, 0, x
-            SPAWN [child_id], writer
+            SPAWN [child_id], writer, [0]
             {reader}
             JOIN [status], [child_id]
             HALT
@@ -764,7 +764,7 @@ fn concurrent_code_patch_is_fetched_only_after_complete_commit() {
     let (program, _) = round_trip(&format!(
         ".entry 0
         .segment main, 0, x
-        SPAWN [child_id], writer
+        SPAWN [child_id], writer, [0]
         BR3 [ready], PC, PC, next
         JMP patch
         .segment child, 20000, x
@@ -794,7 +794,7 @@ fn concurrent_code_patch_is_fetched_only_after_complete_commit() {
     let (program, _) = round_trip(
         ".entry 0
         .segment main, 0, x
-        SPAWN [child_id], writer
+        SPAWN [child_id], writer, [0]
         HALT
         .segment child, 20000, x
         writer: FILL.1 [40000], 1, 1
@@ -848,7 +848,7 @@ fn cli_runs_real_binaries_and_reports_child_faults() {
     let dir = TempDir::new();
     let source = ".entry 0
         .segment main, 0, x
-        SPAWN [cid], worker
+        SPAWN [cid], worker, [0]
         JOIN [status], [cid]
         HALT
         .segment child, 20000, x
@@ -1185,7 +1185,7 @@ fn only_nonzero_sums_allocate_a_destination_bank() {
 #[test]
 fn two_controller_zero_batches_leave_data_banks_unallocated() {
     let n = 1500;
-    let mut source = String::from(".entry 0\n.segment code, 0, x\nSPAWN [cid], child\n");
+    let mut source = String::from(".entry 0\n.segment code, 0, x\nSPAWN [cid], child, [0]\n");
     for i in 0..2 {
         if i == 1 {
             source.push_str("child:\n");

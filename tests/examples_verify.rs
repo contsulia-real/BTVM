@@ -162,3 +162,16 @@ fn ternary_nn_parallel() {
         );
     }
 }
+
+#[test]
+fn ati_recursive_parallel() {
+    let program = assemble_example(include_str!("../examples/ati_recursive_parallel.tasm"));
+    for mode in [RoundRobin, BankParallel] {
+        let vm = run(&program, mode, 3);
+        trits(&vm, 6108, &[0, 0]);
+        for (id, root, n) in [(1, 24096, 24), (2, 44096, 18)] {
+            assert_eq!(vm.controller(id).unwrap().fp(), root);
+            ints(&vm, root, 27, &[-H, -H, n * (n + 1) / 2, n]);
+        }
+    }
+}

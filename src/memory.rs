@@ -778,7 +778,7 @@ mod tests {
         let program = assemble(&format!(
             ".entry 0
              .segment code, 0, x
-             SPAWN [1000], worker
+             SPAWN [1000], worker, [0]
              FILL.27 [{root}], 0, 45
              JOIN [1027], [1000]
              HALT

@@ -98,6 +98,11 @@ fn write_code(output: &mut String, data: &[Trit]) {
                 cursor = end;
                 raw_start = end;
             }
+            // An invalid escape subtag has a known end. Keep the entire
+            // rejected prefix raw and resume at the next unconsumed trit.
+            Err(DecodeError::IllegalInstruction) if field_start - cursor > 9 => {
+                cursor = field_start
+            }
             Err(_) => cursor += 1,
         }
     }
@@ -142,11 +147,15 @@ fn write_address(output: &mut String, addr: AddrDesc, target: bool) {
         AddrDesc::Absolute9(v) => ("abs9", i64::from(v), false),
         AddrDesc::Absolute27(v) => ("abs27", v, false),
         AddrDesc::PcRelative9(v) => ("rel9", i64::from(v), false),
+        AddrDesc::FpRelative9(v) => ("fp9", i64::from(v), false),
         AddrDesc::PcRelative27(v) => ("rel27", v, false),
+        AddrDesc::FpRelative27(v) => ("fp27", v, false),
         AddrDesc::IndirectAbsolute9(v) => ("abs9", i64::from(v), true),
         AddrDesc::IndirectAbsolute27(v) => ("abs27", v, true),
         AddrDesc::IndirectPcRelative9(v) => ("rel9", i64::from(v), true),
+        AddrDesc::IndirectFpRelative9(v) => ("fp9", i64::from(v), true),
         AddrDesc::IndirectPcRelative27(v) => ("rel27", v, true),
+        AddrDesc::IndirectFpRelative27(v) => ("fp27", v, true),
     };
     let brackets = usize::from(!target) + usize::from(indirect);
     let open = ["", "[", "[["][brackets];
@@ -176,6 +185,10 @@ mod tests {
             IndirectAbsolute27(-3),
             IndirectPcRelative9(-1),
             IndirectPcRelative27(2),
+            FpRelative9(-3),
+            FpRelative27(3),
+            IndirectFpRelative9(0),
+            IndirectFpRelative27(-2),
         ];
         let mut data = Vec::new();
         let mut count = 0;
@@ -199,25 +212,25 @@ mod tests {
                 (_, false) => &[Int(Width::W27)],
             };
             for &mode in modes {
-                for variant in 0..10 {
+                for variant in 0..14 {
                     let operands = spec
                         .operands
                         .iter()
                         .enumerate()
                         .map(|(i, kind)| {
-                            let form = (i + variant) % 10;
-                            let addr = addresses[form % 8];
+                            let form = (i + variant) % 14;
+                            let addr = addresses[form % addresses.len()];
                             match kind {
                                 OperandKind::Addr => Operand::Addr(addr),
-                                OperandKind::Target { allow_next: true } if form == 8 => {
+                                OperandKind::Target { allow_next: true } if form == 12 => {
                                     Operand::Target(TargetDesc::Next)
                                 }
                                 OperandKind::Target { .. } => {
                                     Operand::Target(TargetDesc::Addr(addr))
                                 }
                                 OperandKind::Quantity => Operand::Quantity(match form {
-                                    8 => QtyDesc::Imm9(0),
-                                    9 => QtyDesc::Imm27(-1),
+                                    12 => QtyDesc::Imm9(0),
+                                    13 => QtyDesc::Imm27(-1),
                                     _ => QtyDesc::Indirect(addr),
                                 }),
                                 OperandKind::ModeImmediate => {

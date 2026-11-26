@@ -143,7 +143,7 @@ fn address(rng: &mut SplitMix64) -> AddrDesc {
     } else {
         rng.balanced(27)
     };
-    match rng.below(8) {
+    match rng.below(12) {
         0 => Absolute9(short),
         1 => Absolute27(long),
         2 => PcRelative9(short),
@@ -151,7 +151,11 @@ fn address(rng: &mut SplitMix64) -> AddrDesc {
         4 => IndirectAbsolute9(short),
         5 => IndirectAbsolute27(long),
         6 => IndirectPcRelative9(short),
-        _ => IndirectPcRelative27(long),
+        7 => IndirectPcRelative27(long),
+        8 => FpRelative9(short),
+        9 => FpRelative27(long),
+        10 => IndirectFpRelative9(short),
+        _ => IndirectFpRelative27(long),
     }
 }
 
@@ -206,7 +210,7 @@ fn mixed_instruction_streams() {
             (78, -1, None),
             (79, 2, Some(0)),
             (78, 0, Some(12)),
-            (79, 0, Some(6)),
+            (79, 0, Some(8)),
         ] {
             let mut raw = encode_balanced_i64(id - 40, 4).unwrap();
             raw.extend(encode_balanced_i64(mode, 2).unwrap());
@@ -435,7 +439,7 @@ fn soft_float_properties() {
 fn workers(count: usize) -> String {
     let mut source = String::from(".entry 0\n.segment main, 0, x\n");
     for i in 0..count {
-        writeln!(source, "SPAWN [id{i}], work{i}").unwrap();
+        writeln!(source, "SPAWN [id{i}], work{i}, [0]").unwrap();
     }
     for i in 0..count {
         writeln!(source, "JOIN [status{i}], [id{i}]").unwrap();
