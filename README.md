@@ -94,7 +94,7 @@ cargo test --release
 cargo run --release --example btvm_bench
 ```
 
-当前共包含 **180 项测试**（111 项单元测试 + 69 项集成/验收/压测），全部零警告、零 `unsafe` 通过。
+当前共包含 **184 项测试**（111 项单元测试 + 73 项集成/验收/压测），全部零警告、零 `unsafe` 通过。
 
 ---
 

@@ -759,3 +759,419 @@ fn cli_std_host_sandbox_escape_readonly_args_pure_stdout_and_exit_codes() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn huge_sparse_map_bounded_io_cross_bank_tryte_validation_and_fast_unmap() {
+    // Verify a 10-billion-trit sparse region handles huge SYS_READ, SYS_OPEN, SYS_WRITE
+    // (including invalid tryte validation across an unallocated->allocated Bank boundary far
+    // beyond the 64 KiB I/O chunk), and instant SYS_MEM_UNMAP without OOM or linear scan.
+    let huge_trits = 10_000_000_000_i64;
+    let huge_trytes = 1_000_000_000_i64;
+    // Choose a tryte index far beyond 65_536 whose 9T span straddles a Bank boundary.
+    // Find bank_start > DYNAMIC_MAP_BASE + 1_000_000 where (bank_start - DYNAMIC_MAP_BASE) % 9 != 0.
+    let mut bank_id = (DYNAMIC_MAP_BASE + 1_000_000 + H) / BANK_SIZE + 1;
+    let bank_start = loop {
+        let start = -H + bank_id * BANK_SIZE;
+        if (start - DYNAMIC_MAP_BASE).rem_euclid(9) != 0 {
+            break start;
+        }
+        bank_id += 1;
+    };
+    let straddle_idx = (bank_start - DYNAMIC_MAP_BASE) / 9;
+    let straddle_tryte_addr = DYNAMIC_MAP_BASE + straddle_idx * 9;
+    assert!(straddle_tryte_addr < bank_start && bank_start < straddle_tryte_addr + 9);
+    // Writing a single +1 trit at bank_start leaves the previous Bank unallocated (all 0)
+    // while giving this straddling 9T tryte a value >= 3^1..3^8 (> 255 if offset >= 6, or
+    // even simpler: write +1 at bank_start + 8 - (bank_start - straddle_tryte_addr) = straddle_tryte_addr + 8,
+    // which lies inside `bank_start..` and equals 3^8 = 6561 > 255!).
+    let high_trit_addr = straddle_tryte_addr + 8;
+    assert!(high_trit_addr >= bank_start && high_trit_addr < bank_start + BANK_SIZE);
+
+    let source = format!(
+        ".entry 0
+        .segment code, 0, rx
+        ; 1. Map 10 billion trits sparsely (RW)
+        SYSCALL [r_map], [req_map]
+        COPY [dyn_ptr], [r_map+27], 27
+        ; 2. Bounded SYS_READ of 1 billion trytes from 5-byte stdin -> returns 5, no OOM!
+        COPY [req_read+54], [dyn_ptr], 27
+        SYSCALL [r_read], [req_read]
+        ; 3. SYS_OPEN with 1-billion-byte path inside sparse map -> EINVAL, no OOM!
+        COPY [req_open+27], [dyn_ptr], 27
+        SYSCALL [r_open], [req_open]
+        ; 4. Plant an invalid tryte straddling unallocated->allocated Bank boundary far past 64 KiB
+        FILL.1 [{high_trit_addr}], 1, 1
+        ; 5. SYS_WRITE 1 billion trytes -> MUST fail EINVAL and write 0 bytes to stdout!
+        COPY [req_write+54], [dyn_ptr], 27
+        SYSCALL [r_write_bad], [req_write]
+        ; 6. Clear invalid trit, retry SYS_WRITE 1 billion trytes -> bounded partial write (65536)!
+        FILL.1 [{high_trit_addr}], 0, 1
+        SYSCALL [r_write_ok], [req_write]
+        ; 7. Unmap the entire 10-billion-trit region -> instant O(allocated_banks) reclamation!
+        COPY [req_unmap+27], [dyn_ptr], 27
+        SYSCALL [r_unmap], [req_unmap]
+        HALT
+        .segment data, 4000, rw
+        r_map: .zero 81
+        r_read: .zero 81
+        r_open: .zero 81
+        r_write_bad: .zero 81
+        r_write_ok: .zero 81
+        r_unmap: .zero 81
+        dyn_ptr: .zero 27
+        req_map: .word 18
+        .word 0
+        .word {huge_trits}
+        .word 4
+        .word 0
+        req_read: .word 9
+        .word 0
+        .word 0
+        .word {huge_trytes}
+        .word 0
+        req_open: .word 11
+        .word 0
+        .word {huge_trytes}
+        .word 1
+        .word 0
+        req_write: .word 10
+        .word 1
+        .word 0
+        .word {huge_trytes}
+        .word 0
+        req_unmap: .word 19
+        .word 0
+        .word {huge_trits}
+        .word 0
+        .word 0"
+    );
+    use btvm::host::{ClockId, Host, SeekWhence, Stat, Timestamp};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct SharedMemoryHost(Rc<RefCell<MemoryHost>>);
+    impl Host for SharedMemoryHost {
+        fn read(&mut self, fd: i64, buf: &mut [u8]) -> Result<usize, SysError> {
+            self.0.borrow_mut().read(fd, buf)
+        }
+        fn write(&mut self, fd: i64, buf: &[u8]) -> Result<usize, SysError> {
+            self.0.borrow_mut().write(fd, buf)
+        }
+        fn open(&mut self, dir_id: i64, path: &str, flags: OpenFlags) -> Result<i64, SysError> {
+            self.0.borrow_mut().open(dir_id, path, flags)
+        }
+        fn close(&mut self, fd: i64) -> Result<(), SysError> {
+            self.0.borrow_mut().close(fd)
+        }
+        fn seek(&mut self, fd: i64, offset: i64, whence: SeekWhence) -> Result<i64, SysError> {
+            self.0.borrow_mut().seek(fd, offset, whence)
+        }
+        fn stat(&mut self, fd: i64) -> Result<Stat, SysError> {
+            self.0.borrow_mut().stat(fd)
+        }
+        fn clock(&mut self, id: ClockId) -> Result<Timestamp, SysError> {
+            self.0.borrow_mut().clock(id)
+        }
+        fn args(&self) -> &[String] {
+            &[]
+        }
+    }
+
+    let image = build(&source);
+    let mut inner = MemoryHost::new();
+    inner.set_stdin(b"HELLO".to_vec());
+    let shared = Rc::new(RefCell::new(inner));
+    let mut vm =
+        Vm::load_with_host(&image, Box::new(SharedMemoryHost(Rc::clone(&shared)))).unwrap();
+    let initial_banks = vm.memory().allocated_bank_count();
+    assert_eq!(vm.run(), ExecState::Halted);
+    assert!(!vm.any_faulted());
+    assert_eq!(resp(&vm, 4000), (0, DYNAMIC_MAP_BASE, 0));
+    assert_eq!(resp(&vm, 4081), (0, 5, 0));
+    assert_eq!(resp(&vm, 4000 + 2 * 81), (SysError::Einval.code(), 0, 0));
+    assert_eq!(resp(&vm, 4000 + 3 * 81), (SysError::Einval.code(), 0, 0));
+    assert_eq!(resp(&vm, 4000 + 4 * 81), (0, 65_536, 0));
+    assert_eq!(resp(&vm, 4000 + 5 * 81), (0, 0, 0));
+    // First bad write emitted 0 bytes; second bounded write emitted exact 65_536 bytes starting with "HELLO".
+    let borrowed = shared.borrow();
+    assert_eq!(borrowed.stdout().len(), 65_536);
+    assert_eq!(&borrowed.stdout()[..5], b"HELLO");
+    assert!(borrowed.stdout()[5..].iter().all(|&b| b == 0));
+    // All dynamic Banks must have been reclaimed.
+    assert_eq!(vm.memory().allocated_bank_count(), initial_banks);
+}
+
+#[test]
+fn memory_host_zero_len_write_after_seek_and_sparse_file_cap() {
+    let source = ".entry 0
+        .segment code, 0, rx
+        ; 1. Open rw/create file, SEEK to 1_000_000, WRITE 0 bytes -> size MUST remain 0!
+        SYSCALL [r_open_rw], [req_open_rw]
+        COPY [req_seek+27], [r_open_rw+27], 27
+        COPY [req_w0+27], [r_open_rw+27], 27
+        COPY [req_stat1+27], [r_open_rw+27], 27
+        COPY [req_w1+27], [r_open_rw+27], 27
+        COPY [req_stat2+27], [r_open_rw+27], 27
+        SYSCALL [r_seek], [req_seek]
+        SYSCALL [r_w0], [req_w0]
+        SYSCALL [r_stat1], [req_stat1]
+        ; 2. Writing 1 byte past max_file_bytes returns ENOMEM without panicking or growing file!
+        SYSCALL [r_w1], [req_w1]
+        SYSCALL [r_stat2], [req_stat2]
+        ; 3. Zero-len WRITE on read-only fd and invalid fd still returns EBADF!
+        SYSCALL [r_open_ro], [req_open_ro]
+        COPY [req_w0_ro+27], [r_open_ro+27], 27
+        SYSCALL [r_w0_ro], [req_w0_ro]
+        SYSCALL [r_w0_bad], [req_w0_bad]
+        HALT
+        .segment data, 4000, rw
+        r_open_rw: .zero 81
+        r_seek: .zero 81
+        r_w0: .zero 81
+        r_stat1: .zero 81
+        r_w1: .zero 81
+        r_stat2: .zero 81
+        r_open_ro: .zero 81
+        r_w0_ro: .zero 81
+        r_w0_bad: .zero 81
+        one_byte: .tryte 65
+        req_open_rw: .word 11
+        .word p_file
+        .word 10
+        .word 13
+        .word 0
+        req_seek: .word 13
+        .word 0
+        .word 1000000
+        .word 0
+        .word 0
+        req_w0: .word 10
+        .word 0
+        .word one_byte
+        .word 0
+        .word 0
+        req_stat1: .word 14
+        .word 0
+        .word 0
+        .word 0
+        .word 0
+        req_w1: .word 10
+        .word 0
+        .word one_byte
+        .word 1
+        .word 0
+        req_stat2: .word 14
+        .word 0
+        .word 0
+        .word 0
+        .word 0
+        req_open_ro: .word 11
+        .word p_file
+        .word 10
+        .word 1
+        .word 0
+        req_w0_ro: .word 10
+        .word 0
+        .word one_byte
+        .word 0
+        .word 0
+        req_w0_bad: .word 10
+        .word 99
+        .word one_byte
+        .word 0
+        .word 0
+        .segment ro, 10000, r
+        p_file: .utf8 \"sparse.bin\"";
+    let image = build(source);
+    let mut host = MemoryHost::new();
+    let _dir = host.mount_dir(false);
+    host.set_max_file_bytes(1024);
+    let mut vm = Vm::load_with_host(&image, Box::new(host)).unwrap();
+    assert_eq!(vm.run(), ExecState::Halted);
+    assert!(!vm.any_faulted());
+    assert_eq!(resp(&vm, 4000 + 81), (0, 1_000_000, 0)); // SEEK
+    assert_eq!(resp(&vm, 4000 + 2 * 81), (0, 0, 0)); // 0-len WRITE
+    assert_eq!(resp(&vm, 4000 + 3 * 81), (0, 0, 0)); // STAT still 0!
+    assert_eq!(resp(&vm, 4000 + 4 * 81), (SysError::Enomem.code(), 0, 0)); // 1-byte write past cap -> ENOMEM
+    assert_eq!(resp(&vm, 4000 + 5 * 81), (0, 0, 0)); // STAT still 0!
+    assert_eq!(resp(&vm, 4000 + 7 * 81), (SysError::Ebadf.code(), 0, 0)); // RO 0-len WRITE -> EBADF
+    assert_eq!(resp(&vm, 4000 + 8 * 81), (SysError::Ebadf.code(), 0, 0)); // bad fd 0-len WRITE -> EBADF
+}
+
+#[test]
+fn custom_host_out_of_range_returns_eoverflow_and_bad_read_len_returns_eio() {
+    use btvm::host::{ClockId, FileKind, Host, SeekWhence, Stat, Timestamp};
+
+    struct MisbehavingHost;
+    impl Host for MisbehavingHost {
+        fn read(&mut self, _fd: i64, buf: &mut [u8]) -> Result<usize, SysError> {
+            // Contract violation: report more bytes read than buffer capacity!
+            Ok(buf.len() + 1)
+        }
+        fn write(&mut self, _fd: i64, _buf: &[u8]) -> Result<usize, SysError> {
+            Ok(0)
+        }
+        fn open(&mut self, _dir_id: i64, _path: &str, _flags: OpenFlags) -> Result<i64, SysError> {
+            Ok(H + 1)
+        }
+        fn close(&mut self, _fd: i64) -> Result<(), SysError> {
+            Ok(())
+        }
+        fn seek(&mut self, _fd: i64, _offset: i64, _whence: SeekWhence) -> Result<i64, SysError> {
+            Ok(H + 5)
+        }
+        fn stat(&mut self, _fd: i64) -> Result<Stat, SysError> {
+            Ok(Stat {
+                size: H + 1,
+                kind: FileKind::Regular,
+            })
+        }
+        fn clock(&mut self, _id: ClockId) -> Result<Timestamp, SysError> {
+            Ok(Timestamp {
+                sec: -H - 1,
+                subsec_ns: 0,
+            })
+        }
+        fn args(&self) -> &[String] {
+            &[]
+        }
+        fn argc(&self) -> Result<i64, SysError> {
+            Ok(H + 1)
+        }
+    }
+
+    let source = ".entry 0
+        .segment code, 0, rx
+        SYSCALL [r_stat], [req_stat]
+        SYSCALL [r_seek], [req_seek]
+        SYSCALL [r_clock], [req_clock]
+        SYSCALL [r_argc], [req_argc]
+        SYSCALL [r_read], [req_read]
+        HALT
+        .segment data, 2000, rw
+        r_stat: .zero 81
+        r_seek: .zero 81
+        r_clock: .zero 81
+        r_argc: .zero 81
+        r_read: .zero 81
+        buf: .zero 9
+        req_stat: .word 14
+        .word 0
+        .word 0
+        .word 0
+        .word 0
+        req_seek: .word 13
+        .word 0
+        .word 0
+        .word 0
+        .word 0
+        req_clock: .word 1
+        .word 0
+        .word 0
+        .word 0
+        .word 0
+        req_argc: .word 2
+        .word 0
+        .word 0
+        .word 0
+        .word 0
+        req_read: .word 9
+        .word 0
+        .word buf
+        .word 1
+        .word 0";
+    let image = build(source);
+    let mut vm = Vm::load_with_host(&image, Box::new(MisbehavingHost)).unwrap();
+    assert_eq!(vm.run(), ExecState::Halted);
+    assert!(!vm.any_faulted());
+    assert_eq!(resp(&vm, 2000), (SysError::Eoverflow.code(), 0, 0));
+    assert_eq!(resp(&vm, 2081), (SysError::Eoverflow.code(), 0, 0));
+    assert_eq!(resp(&vm, 2000 + 2 * 81), (SysError::Eoverflow.code(), 0, 0));
+    assert_eq!(resp(&vm, 2000 + 3 * 81), (SysError::Eoverflow.code(), 0, 0));
+    assert_eq!(resp(&vm, 2000 + 4 * 81), (SysError::Eio.code(), 0, 0));
+}
+
+#[cfg(feature = "std-host")]
+#[test]
+fn cli_sys_exit_zero_not_masked_by_memory_error_and_rejects_non_utf8_args() {
+    use btvm::cli::run_args;
+    use std::ffi::OsString;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("btvm-p2-hard-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+
+    let exit0_src = ".entry 0
+        .segment code, 0, rx
+        SYSCALL [resp], [req]
+        HALT
+        .segment data, 1000, rw
+        resp: .zero 81
+        req: .word 0
+        .word 0
+        .word 0
+        .word 0
+        .word 0";
+    let exit0_tef = root.join("exit0.tef");
+    fs::write(
+        &exit0_tef,
+        btvm::assembler::assemble_to_bytes(exit0_src).unwrap(),
+    )
+    .unwrap();
+
+    // 1. SYS_EXIT(0) + unmapped --memory MUST still return 0 while logging diagnostic to stderr.
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let status = run_args(
+        [
+            "run".as_ref(),
+            exit0_tef.as_os_str(),
+            "--memory".as_ref(),
+            "999999:27".as_ref(),
+        ],
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(status, 0);
+    assert!(out.is_empty());
+    let stderr = String::from_utf8(err).unwrap();
+    assert!(
+        stderr.contains("--memory 999999:27") && stderr.contains("unmapped"),
+        "{stderr}"
+    );
+
+    // 2. Invalid UTF-8 argument after `--` is rejected with exit code 2 instead of silent replacement.
+    #[cfg(windows)]
+    let bad_arg: OsString = {
+        use std::os::windows::ffi::OsStringExt;
+        OsString::from_wide(&[0xD800])
+    };
+    #[cfg(unix)]
+    let bad_arg: OsString = {
+        use std::os::unix::ffi::OsStringExt;
+        OsString::from_vec(vec![0xFF])
+    };
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let status = run_args(
+        [
+            "run".as_ref(),
+            exit0_tef.as_os_str(),
+            "--".as_ref(),
+            bad_arg.as_os_str(),
+        ],
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(status, 2);
+    assert!(out.is_empty());
+    let stderr = String::from_utf8(err).unwrap();
+    assert!(stderr.contains("UTF-8"), "{stderr}");
+
+    let _ = fs::remove_dir_all(&root);
+}

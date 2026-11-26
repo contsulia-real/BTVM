@@ -414,6 +414,7 @@ impl Memory {
                 .ok_or(SysError::Enomem)?
         };
         let index = self.regions.partition_point(|region| region.start < start);
+        self.regions.try_reserve(1).map_err(|_| SysError::Enomem)?;
         self.regions
             .insert(index, MemoryRegion { start, len, perms });
         Ok(start)
@@ -425,7 +426,10 @@ impl Memory {
             return Err(SysError::Einval);
         }
         let end = addr + len;
-        let mut updated = Vec::with_capacity(self.regions.len() + 1);
+        let mut updated = Vec::new();
+        updated
+            .try_reserve(self.regions.len() + 1)
+            .map_err(|_| SysError::Enomem)?;
         for &region in &self.regions {
             if region.end() <= addr || region.start >= end {
                 updated.push(region);
@@ -448,29 +452,73 @@ impl Memory {
         }
         self.regions = updated;
 
-        for bank_id in Self::bank_range(addr, len) {
-            let bank_start = -H + bank_id * BANK_SIZE;
-            let bank_end = bank_start + BANK_SIZE;
-            let idx = self
-                .regions
-                .partition_point(|region| region.end() <= bank_start);
-            let still_mapped = self
-                .regions
-                .get(idx)
-                .is_some_and(|region| region.start < bank_end);
-            if !still_mapped {
-                self.shard_mut(bank_id)
-                    .banks
-                    .get_mut()
-                    .unwrap()
-                    .remove(&bank_id);
-            } else if let Some(bank) = self.exclusive_bank(bank_id, false) {
+        // Visit only physically allocated Banks across the 64 shards: O(allocated_banks),
+        // never O(virtual_len / BANK_SIZE), so huge sparse unmaps complete immediately.
+        let bank_range = Self::bank_range(addr, len);
+        let (first_bank, last_bank) = (*bank_range.start(), *bank_range.end());
+        let regions = &self.regions;
+        for shard in self.banks.iter_mut() {
+            let map = shard.banks.get_mut().unwrap();
+            map.retain(|&bank_id, bank| {
+                if bank_id < first_bank || bank_id > last_bank {
+                    return true;
+                }
+                let bank_start = -H + bank_id * BANK_SIZE;
+                let bank_end = bank_start + BANK_SIZE;
+                let idx = regions.partition_point(|region| region.end() <= bank_start);
+                let still_mapped = regions
+                    .get(idx)
+                    .is_some_and(|region| region.start < bank_end);
+                if !still_mapped {
+                    return false;
+                }
                 let clear_start = addr.max(bank_start);
                 let clear_end = end.min(bank_end);
-                bank.zero_range(
+                bank.get_mut().unwrap().zero_range(
                     (clear_start - bank_start) as usize,
                     (clear_end - clear_start) as usize,
                 );
+                true
+            });
+        }
+        Ok(())
+    }
+
+    /// Validates that all `count` 9T trytes starting at `start` lie in `0..=255`,
+    /// visiting only physically allocated Banks so huge sparse ranges complete in O(allocated).
+    pub(crate) fn validate_byte_trytes_exclusive(
+        &mut self,
+        start: i64,
+        count: i64,
+    ) -> Result<(), SysError> {
+        if count <= 0 {
+            return Ok(());
+        }
+        let end = start + count * 9;
+        let bank_range = Self::bank_range(start, count * 9);
+        let (first_bank, last_bank) = (*bank_range.start(), *bank_range.end());
+        let mut active_banks = Vec::new();
+        for shard in self.banks.iter_mut() {
+            let map = shard.banks.get_mut().unwrap();
+            for &bank_id in map.keys() {
+                if (first_bank..=last_bank).contains(&bank_id) {
+                    active_banks.push(bank_id);
+                }
+            }
+        }
+        active_banks.sort_unstable();
+        for bank_id in active_banks {
+            let bank_start = -H + bank_id * BANK_SIZE;
+            let bank_end = bank_start + BANK_SIZE;
+            let lo = start.max(bank_start);
+            let hi = end.min(bank_end);
+            let first_idx = (lo - start) / 9;
+            let last_idx = (hi - 1 - start) / 9;
+            for i in first_idx..=last_idx {
+                let val = self.read_int_exclusive_unchecked(start + i * 9, Width::W9);
+                if !(0..=255).contains(&val) {
+                    return Err(SysError::Einval);
+                }
             }
         }
         Ok(())
@@ -487,7 +535,10 @@ impl Memory {
             return Err(SysError::Einval);
         }
         let end = addr + len;
-        let mut updated = Vec::with_capacity(self.regions.len() + 2);
+        let mut updated = Vec::new();
+        updated
+            .try_reserve(self.regions.len() + 2)
+            .map_err(|_| SysError::Enomem)?;
         let mut inserted = false;
         for &region in &self.regions {
             if region.end() <= addr {

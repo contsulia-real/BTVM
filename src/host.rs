@@ -207,6 +207,10 @@ fn normalized_key(path: &str) -> Result<String, SysError> {
 }
 
 /// Pluggable host backend for BTVM P2 system calls.
+///
+/// Custom `Host` implementations must return values representable in a 27T balanced
+/// integer (`[-H, H]`); the VM additionally enforces this range and reports `EOVERFLOW`
+/// if any host return value exceeds `[-H, H]`.
 pub trait Host {
     fn read(&mut self, fd: i64, buf: &mut [u8]) -> Result<usize, SysError>;
     fn write(&mut self, fd: i64, buf: &[u8]) -> Result<usize, SysError>;
@@ -217,14 +221,37 @@ pub trait Host {
     fn clock(&mut self, id: ClockId) -> Result<Timestamp, SysError>;
     fn args(&self) -> &[String];
 
-    /// Optional override for testing `SYS_ARGC` overflow without allocating billions of strings.
-    fn argc_override(&self) -> Option<i128> {
-        None
+    /// Returns the number of guest CLI arguments, checking 27T representability.
+    fn argc(&self) -> Result<i64, SysError> {
+        let count = self.args().len() as i128;
+        if count > i128::from(H) {
+            return Err(SysError::Eoverflow);
+        }
+        Ok(count as i64)
     }
 
-    /// Optional override for testing `SYS_ARGV` length overflow without multi-terabyte buffers.
-    fn argv_len_override(&self, _index: usize) -> Option<i128> {
-        None
+    /// Returns the UTF-8 byte length of argument `index`, checking bounds and 27T representability.
+    fn argv_len(&self, index: i64) -> Result<i64, SysError> {
+        let count = self.argc()?;
+        if index < 0 || index >= count {
+            return Err(SysError::Einval);
+        }
+        let idx = usize::try_from(index).map_err(|_| SysError::Einval)?;
+        let len = self.args().get(idx).ok_or(SysError::Einval)?.len() as i128;
+        if len > i128::from(H) {
+            return Err(SysError::Eoverflow);
+        }
+        Ok(len as i64)
+    }
+
+    /// Copies up to `dst.len()` UTF-8 bytes of argument `index` into `dst`.
+    fn copy_argv(&self, index: i64, dst: &mut [u8]) -> Result<usize, SysError> {
+        let total = self.argv_len(index)?;
+        let idx = usize::try_from(index).map_err(|_| SysError::Einval)?;
+        let bytes = self.args().get(idx).ok_or(SysError::Einval)?.as_bytes();
+        let n = dst.len().min(bytes.len()).min(total as usize);
+        dst[..n].copy_from_slice(&bytes[..n]);
+        Ok(n)
     }
 }
 
@@ -253,6 +280,9 @@ enum MemFd {
     },
 }
 
+/// Default per-file memory cap (64 MiB) for `MemoryHost` to avoid unbounded host allocation.
+const DEFAULT_MEMORY_HOST_MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
+
 /// Deterministic, zero-dependency, in-memory host backend for tests and embedding.
 #[derive(Clone, Debug)]
 pub struct MemoryHost {
@@ -267,6 +297,7 @@ pub struct MemoryHost {
     realtime: (i128, i128),
     argc_override: Option<i128>,
     argv_len_overrides: BTreeMap<usize, i128>,
+    max_file_bytes: usize,
     /// Optional injected I/O failure for testing `EIO`.
     fail_next_io: bool,
 }
@@ -295,8 +326,13 @@ impl MemoryHost {
             realtime: (0, 0),
             argc_override: None,
             argv_len_overrides: BTreeMap::new(),
+            max_file_bytes: DEFAULT_MEMORY_HOST_MAX_FILE_BYTES,
             fail_next_io: false,
         }
+    }
+
+    pub fn set_max_file_bytes(&mut self, max_bytes: usize) {
+        self.max_file_bytes = max_bytes;
     }
 
     pub fn set_stdin(&mut self, data: impl Into<Vec<u8>>) {
@@ -468,13 +504,21 @@ impl Host for MemoryHost {
                 if !*write {
                     return Err(SysError::Ebadf);
                 }
+                if buf.is_empty() {
+                    return Ok(0);
+                }
                 let data = self.dirs[*dir_id].files.get_mut(key).ok_or(SysError::Eio)?;
                 if *append {
                     *pos = data.len() as u64;
                 }
-                let start = usize::try_from(*pos).map_err(|_| SysError::Eio)?;
-                let end = start.checked_add(buf.len()).ok_or(SysError::Eio)?;
+                let start = usize::try_from(*pos).map_err(|_| SysError::Enomem)?;
+                let end = start.checked_add(buf.len()).ok_or(SysError::Enomem)?;
+                if end > self.max_file_bytes {
+                    return Err(SysError::Enomem);
+                }
                 if end > data.len() {
+                    data.try_reserve(end - data.len())
+                        .map_err(|_| SysError::Enomem)?;
                     data.resize(end, 0);
                 }
                 data[start..end].copy_from_slice(buf);
@@ -579,12 +623,29 @@ impl Host for MemoryHost {
         &self.args
     }
 
-    fn argc_override(&self) -> Option<i128> {
-        self.argc_override
+    fn argc(&self) -> Result<i64, SysError> {
+        let count = self.argc_override.unwrap_or(self.args.len() as i128);
+        if count < 0 || count > i128::from(H) {
+            return Err(SysError::Eoverflow);
+        }
+        Ok(count as i64)
     }
 
-    fn argv_len_override(&self, index: usize) -> Option<i128> {
-        self.argv_len_overrides.get(&index).copied()
+    fn argv_len(&self, index: i64) -> Result<i64, SysError> {
+        let count = self.argc_override.unwrap_or(self.args.len() as i128);
+        if index < 0 || i128::from(index) >= count {
+            return Err(SysError::Einval);
+        }
+        let idx = usize::try_from(index).map_err(|_| SysError::Einval)?;
+        let len = self
+            .argv_len_overrides
+            .get(&idx)
+            .copied()
+            .unwrap_or_else(|| self.args.get(idx).map_or(0, |s| s.len() as i128));
+        if len < 0 || len > i128::from(H) {
+            return Err(SysError::Eoverflow);
+        }
+        Ok(len as i64)
     }
 }
 

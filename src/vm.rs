@@ -343,7 +343,8 @@ impl Vm {
         }
         let result = self.dispatch_syscall(resp_addr, nr, [a0, a1, a2, a3]);
         let (status, r0, r1) = match result {
-            Ok((r0, r1)) => (0, r0, r1),
+            Ok((r0, r1)) if (-H..=H).contains(&r0) && (-H..=H).contains(&r1) => (0, r0, r1),
+            Ok(_) => (SysError::Eoverflow.code(), 0, 0),
             Err(error) => (error.code(), 0, 0),
         };
         let memory = self.memory_mut();
@@ -369,6 +370,9 @@ impl Vm {
         nr: i64,
         args: [i64; 4],
     ) -> Result<(i64, i64), SysError> {
+        /// Upper bound on temporary host I/O buffer size per `SYS_READ`/`SYS_WRITE` call (64 KiB).
+        const IO_CHUNK_BYTES: usize = 65_536;
+
         let [a0, a1, a2, a3] = args;
         let resp_start = i128::from(resp_addr);
         match nr {
@@ -379,53 +383,43 @@ impl Vm {
                 Ok((ts.sec, ts.subsec_ns))
             }
             // 2 SYS_ARGC()
-            2 => {
-                let argc = self
-                    .host
-                    .argc_override()
-                    .unwrap_or(self.host.args().len() as i128);
-                if argc < 0 || argc > i128::from(H) {
-                    return Err(SysError::Eoverflow);
-                }
-                Ok((argc as i64, 0))
-            }
+            2 => Ok((self.host.argc()?, 0)),
             // 3 SYS_ARGV(index, buf, cap)
             3 => {
                 if a2 < 0 {
                     return Err(SysError::Einval);
                 }
-                let argc = self
-                    .host
-                    .argc_override()
-                    .unwrap_or(self.host.args().len() as i128);
-                if a0 < 0 || i128::from(a0) >= argc {
-                    return Err(SysError::Einval);
-                }
-                let idx = usize::try_from(a0).map_err(|_| SysError::Einval)?;
-                let total = self.host.argv_len_override(idx).unwrap_or_else(|| {
-                    self.host.args().get(idx).map_or(0, |arg| arg.len() as i128)
-                });
-                if total < 0 || total > i128::from(H) {
+                let total = self.host.argv_len(a0)?;
+                if !(0..=H).contains(&total) {
                     return Err(SysError::Eoverflow);
                 }
-                let written = total.min(i128::from(a2));
-                if written > 0 {
-                    let trit_len = written * 9;
+                let target = total.min(a2);
+                let mut written = 0_i64;
+                if target > 0 {
+                    let trit_len = i128::from(target) * 9;
                     self.memory
                         .check_range(i128::from(a1), trit_len, AccessKind::Write)
                         .map_err(|_| SysError::Efault)?;
                     if Self::ranges_overlap(i128::from(a1), trit_len, resp_start, 81) {
                         return Err(SysError::Einval);
                     }
-                    let bytes = self.host.args()[idx].as_bytes()[..written as usize].to_vec();
+                    let cap = usize::try_from(target).map_err(|_| SysError::Enomem)?;
+                    let mut bytes = Vec::new();
+                    bytes.try_reserve_exact(cap).map_err(|_| SysError::Enomem)?;
+                    bytes.resize(cap, 0);
+                    let copied = self.host.copy_argv(a0, &mut bytes)?;
+                    if copied > bytes.len() {
+                        return Err(SysError::Eio);
+                    }
                     let memory = self.memory_mut();
-                    for (i, byte) in bytes.into_iter().enumerate() {
+                    for (i, &byte) in bytes[..copied].iter().enumerate() {
                         memory
                             .write_int_unchecked(a1 + (i as i64) * 9, Width::W9, i64::from(byte))
                             .expect("u8 fits W9");
                     }
+                    written = copied as i64;
                 }
-                Ok((written as i64, total as i64))
+                Ok((written, total))
             }
             // 9 SYS_READ(fd, buf, count, mode)
             9 => {
@@ -450,9 +444,14 @@ impl Vm {
                         return Err(SysError::Einval);
                     }
                 }
-                let cap = usize::try_from(byte_len).map_err(|_| SysError::Enomem)?;
+                // Bounded scratch buffer prevents OOM on huge sparse guest requests;
+                // SYS_READ partial-read semantics allow returning fewer items than requested.
+                let cap = byte_len.min(IO_CHUNK_BYTES as i64) as usize;
                 let mut raw = vec![0u8; cap];
                 let read_bytes = self.host.read(fd, &mut raw)?;
+                if read_bytes > raw.len() {
+                    return Err(SysError::Eio);
+                }
                 if mode == 0 {
                     let memory = self.memory_mut();
                     for (i, &byte) in raw[..read_bytes].iter().enumerate() {
@@ -487,29 +486,32 @@ impl Vm {
                 } else {
                     i128::from(count)
                 };
+                let byte_len = if mode == 0 { count } else { count / 5 };
                 if count > 0 {
                     self.memory
                         .check_range(i128::from(buf), trit_len, AccessKind::Read)
                         .map_err(|_| SysError::Efault)?;
                 }
-                let raw = if count == 0 {
+                if mode == 0 && count > 0 {
+                    // Validate every tryte in [0..count) before writing a single host byte,
+                    // skipping unallocated sparse Banks in O(1) without huge allocations.
+                    self.memory_mut()
+                        .validate_byte_trytes_exclusive(buf, count)?;
+                }
+                let chunk_bytes = byte_len.min(IO_CHUNK_BYTES as i64) as usize;
+                let raw = if chunk_bytes == 0 {
                     Vec::new()
                 } else if mode == 0 {
-                    let n = usize::try_from(count).map_err(|_| SysError::Enomem)?;
-                    let mut bytes = Vec::with_capacity(n);
+                    let mut bytes = Vec::with_capacity(chunk_bytes);
                     let memory = self.memory_mut();
-                    for i in 0..n {
+                    for i in 0..chunk_bytes {
                         let val =
                             memory.read_int_exclusive_unchecked(buf + (i as i64) * 9, Width::W9);
-                        if !(0..=255).contains(&val) {
-                            return Err(SysError::Einval);
-                        }
                         bytes.push(val as u8);
                     }
                     bytes
                 } else {
-                    let n = usize::try_from(count).map_err(|_| SysError::Enomem)?;
-                    let mut trits = vec![0; n];
+                    let mut trits = vec![0; chunk_bytes * 5];
                     self.memory_mut()
                         .read_trits_into_exclusive_unchecked(buf, &mut trits);
                     trits
@@ -521,6 +523,9 @@ impl Vm {
                         .collect()
                 };
                 let written_bytes = self.host.write(fd, &raw)?;
+                if written_bytes > raw.len() {
+                    return Err(SysError::Eio);
+                }
                 if mode == 0 {
                     Ok((written_bytes as i64, 0))
                 } else {
@@ -529,6 +534,9 @@ impl Vm {
             }
             // 11 SYS_OPEN(path_buf, path_len, flags, dir_id)
             11 => {
+                /// Upper bound on sandbox relative path length in bytes (64 KiB) to prevent huge allocations.
+                const MAX_OPEN_PATH_BYTES: i64 = 65_536;
+
                 let (path_buf, path_len, flag_word, dir_id) = (a0, a1, a2, a3);
                 if path_len < 1 {
                     return Err(SysError::Einval);
@@ -538,8 +546,12 @@ impl Vm {
                 self.memory
                     .check_range(i128::from(path_buf), trit_len, AccessKind::Read)
                     .map_err(|_| SysError::Efault)?;
+                if path_len > MAX_OPEN_PATH_BYTES {
+                    return Err(SysError::Einval);
+                }
                 let n = usize::try_from(path_len).map_err(|_| SysError::Enomem)?;
-                let mut bytes = Vec::with_capacity(n);
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(n).map_err(|_| SysError::Enomem)?;
                 let memory = self.memory_mut();
                 for i in 0..n {
                     let val =

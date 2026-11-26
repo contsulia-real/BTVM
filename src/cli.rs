@@ -71,7 +71,10 @@ impl Command {
         while let Some(arg) = args.next() {
             if matches!(self, Self::Run) && arg == "--" {
                 for rest in args {
-                    prog_args.push(rest.to_string_lossy().into_owned());
+                    let utf8 = rest
+                        .into_string()
+                        .map_err(|_| "program arguments must be valid UTF-8".to_string())?;
+                    prog_args.push(utf8);
                 }
                 break;
             }
@@ -212,7 +215,7 @@ impl Command {
                 }
                 if let Some(code) = vm.exit_code() {
                     if code == 0 {
-                        return Ok(i32::from(memory_failed));
+                        return Ok(0);
                     }
                     let mapped = (code & 0xFF) as i32;
                     return Ok(if mapped == 0 { 1 } else { mapped });
