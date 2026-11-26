@@ -1,0 +1,170 @@
+; Four workers claim 12 tasks from a shared cursor. Each task contributes its square.
+; Inspect cursor and total with --memory 2000:54, or the per-task audit at 2166:324.
+.entry start
+.segment code, -20000, x
+start:
+    SPAWN [ids], worker1
+    SPAWN [ids+27], worker2
+    SPAWN [ids+54], worker3
+    SPAWN [ids+81], worker4
+    JOIN [statuses], [ids]
+    JOIN [statuses+1], [ids+27]
+    JOIN [statuses+2], [ids+54]
+    JOIN [statuses+3], [ids+81]
+
+    ; JOIN returns EXEC in each status trit. Verify every worker and the result.
+    BR3 [statuses], failed, next, failed
+    BR3 [statuses+1], failed, next, failed
+    BR3 [statuses+2], failed, next, failed
+    BR3 [statuses+3], failed, next, failed
+    BRCMP.27 [head], [task_count], failed, next, failed
+    BRCMP.27 [total], [expected_total], failed, next, failed
+    HALT
+failed:
+    TRAP 1
+
+; Worker entry points bind the same loop to distinct private scratch regions.
+; CAS compares head with a snapshot. A failed comparison discards the
+; candidate and retries. On success only this worker owns the returned index.
+
+worker1:
+    CID [id1]
+retry1:
+    COPY [expected1], [head], 27
+    BRCMP.27 [expected1], [task_count], next, done1, done1
+    ADD.27 [candidate1], [expected1], [one], 1
+    CAS [claimed1], [claim_status1], [head], [expected1], [candidate1]
+    BR3 [claim_status1], retry1, failed, next
+
+    ; Convert the successful index to a trit address, then square that task.
+    ; Write the claimed slot and atomically add the result to the shared total.
+    MUL.27 [task_ptr1], [claimed1], [word_width], 1
+    ADD.27 [audit_ptr1], [task_ptr1], [audit_base], 1
+    ADD.27 [task_ptr1], [task_ptr1], [task_base], 1
+    MUL.27 [square1], [[task_ptr1]], [[task_ptr1]], 1
+    COPY [[audit_ptr1]], [square1], 27
+    ADD.27 [total], [total], [square1], 1
+    JMP retry1
+done1:
+    HALT
+
+worker2:
+    CID [id2]
+retry2:
+    COPY [expected2], [head], 27
+    BRCMP.27 [expected2], [task_count], next, done2, done2
+    ADD.27 [candidate2], [expected2], [one], 1
+    CAS [claimed2], [claim_status2], [head], [expected2], [candidate2]
+    BR3 [claim_status2], retry2, failed, next
+    MUL.27 [task_ptr2], [claimed2], [word_width], 1
+    ADD.27 [audit_ptr2], [task_ptr2], [audit_base], 1
+    ADD.27 [task_ptr2], [task_ptr2], [task_base], 1
+    MUL.27 [square2], [[task_ptr2]], [[task_ptr2]], 1
+    COPY [[audit_ptr2]], [square2], 27
+    ADD.27 [total], [total], [square2], 1
+    JMP retry2
+done2:
+    HALT
+
+worker3:
+    CID [id3]
+retry3:
+    COPY [expected3], [head], 27
+    BRCMP.27 [expected3], [task_count], next, done3, done3
+    ADD.27 [candidate3], [expected3], [one], 1
+    CAS [claimed3], [claim_status3], [head], [expected3], [candidate3]
+    BR3 [claim_status3], retry3, failed, next
+    MUL.27 [task_ptr3], [claimed3], [word_width], 1
+    ADD.27 [audit_ptr3], [task_ptr3], [audit_base], 1
+    ADD.27 [task_ptr3], [task_ptr3], [task_base], 1
+    MUL.27 [square3], [[task_ptr3]], [[task_ptr3]], 1
+    COPY [[audit_ptr3]], [square3], 27
+    ADD.27 [total], [total], [square3], 1
+    JMP retry3
+done3:
+    HALT
+
+worker4:
+    CID [id4]
+retry4:
+    COPY [expected4], [head], 27
+    BRCMP.27 [expected4], [task_count], next, done4, done4
+    ADD.27 [candidate4], [expected4], [one], 1
+    CAS [claimed4], [claim_status4], [head], [expected4], [candidate4]
+    BR3 [claim_status4], retry4, failed, next
+    MUL.27 [task_ptr4], [claimed4], [word_width], 1
+    ADD.27 [audit_ptr4], [task_ptr4], [audit_base], 1
+    ADD.27 [task_ptr4], [task_ptr4], [task_base], 1
+    MUL.27 [square4], [[task_ptr4]], [[task_ptr4]], 1
+    COPY [[audit_ptr4]], [square4], 27
+    ADD.27 [total], [total], [square4], 1
+    JMP retry4
+done4:
+    HALT
+
+.segment constants, 4000, r
+one:            .word 1
+word_width:     .word 27
+task_count:     .word 12
+expected_total: .word 650
+task_base:      .word tasks
+audit_base:     .word audit
+tasks:          .word 1
+                .word -2
+                .word 3
+                .word -4
+                .word 5
+                .word -6
+                .word 7
+                .word -8
+                .word 9
+                .word -10
+                .word 11
+                .word -12
+
+.segment queue, 2000, rw
+head:     .word 0        ; next index to claim
+total:    .word 0        ; sum of squared task values
+ids:      .zero 108      ; four IDs written by SPAWN
+statuses: .trits "----"  ; four JOIN statuses, overwritten with zero
+audit:    .reserve 324   ; one result Word per task
+
+.segment scratch1, 20000, rw
+id1:           .reserve 27
+expected1:     .reserve 27
+candidate1:    .reserve 27
+claimed1:      .reserve 27
+claim_status1: .reserve 1
+task_ptr1:     .reserve 27
+audit_ptr1:    .reserve 27
+square1:       .reserve 27
+
+.segment scratch2, 40000, rw
+id2:           .reserve 27
+expected2:     .reserve 27
+candidate2:    .reserve 27
+claimed2:      .reserve 27
+claim_status2: .reserve 1
+task_ptr2:     .reserve 27
+audit_ptr2:    .reserve 27
+square2:       .reserve 27
+
+.segment scratch3, 60000, rw
+id3:           .reserve 27
+expected3:     .reserve 27
+candidate3:    .reserve 27
+claimed3:      .reserve 27
+claim_status3: .reserve 1
+task_ptr3:     .reserve 27
+audit_ptr3:    .reserve 27
+square3:       .reserve 27
+
+.segment scratch4, 80000, rw
+id4:           .reserve 27
+expected4:     .reserve 27
+candidate4:    .reserve 27
+claimed4:      .reserve 27
+claim_status4: .reserve 1
+task_ptr4:     .reserve 27
+audit_ptr4:    .reserve 27
+square4:       .reserve 27

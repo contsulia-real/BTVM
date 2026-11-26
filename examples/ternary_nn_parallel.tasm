@@ -1,0 +1,106 @@
+; Four neurons share a read-only input during evaluation and write to separate Banks.
+; Run with --schedule parallel --memory 2000:216 to inspect the gathered Float54 values.
+.entry start
+.segment code, -20000, x
+start:
+    ; A factor of 1/3 is exact in balanced ternary floating point.
+    ITOF.54 [scale], [one], 1
+    ITOF.54 [divisor], [three], 1
+    FDIV.54 [scale], [scale], [divisor], 1
+
+    SPAWN [ids], neuron1
+    SPAWN [ids+27], neuron2
+    SPAWN [ids+54], neuron3
+    SPAWN [ids+81], neuron4
+    JOIN [statuses], [ids]
+    JOIN [statuses+1], [ids+27]
+    JOIN [statuses+2], [ids+54]
+    JOIN [statuses+3], [ids+81]
+    BR3 [statuses], failed, next, failed
+    BR3 [statuses+1], failed, next, failed
+    BR3 [statuses+2], failed, next, failed
+    BR3 [statuses+3], failed, next, failed
+    COPY [outputs], [out1], 54
+    COPY [outputs+54], [out2], 54
+    COPY [outputs+108], [out3], 54
+    COPY [outputs+162], [out4], 54
+    HALT
+failed:
+    TRAP 1
+
+; TDOT consumes six integer Words and six native ternary weights.
+; Each worker applies its own bias to the scaled dot product.
+neuron1:
+    TDOT.27 [dot1], [activations], [weights1], 6
+    ITOF.54 [out1], [dot1], 1
+    FMUL.54 [out1], [out1], [scale], 1
+    ITOF.54 [bias_f1], [bias1], 1
+    FADD.54 [out1], [out1], [bias_f1], 1
+    HALT
+neuron2:
+    TDOT.27 [dot2], [activations], [weights2], 6
+    ITOF.54 [out2], [dot2], 1
+    FMUL.54 [out2], [out2], [scale], 1
+    ITOF.54 [bias_f2], [bias2], 1
+    FADD.54 [out2], [out2], [bias_f2], 1
+    HALT
+neuron3:
+    TDOT.27 [dot3], [activations], [weights3], 6
+    ITOF.54 [out3], [dot3], 1
+    FMUL.54 [out3], [out3], [scale], 1
+    ITOF.54 [bias_f3], [bias3], 1
+    FADD.54 [out3], [out3], [bias_f3], 1
+    HALT
+neuron4:
+    TDOT.27 [dot4], [activations], [weights4], 6
+    ITOF.54 [out4], [dot4], 1
+    FMUL.54 [out4], [out4], [scale], 1
+    ITOF.54 [bias_f4], [bias4], 1
+    FADD.54 [out4], [out4], [bias_f4], 1
+    HALT
+
+.segment inputs, 1500, r
+activations: .word 3
+             .word -2
+             .word 5
+             .word 1
+             .word -4
+             .word 6
+one:         .word 1
+three:       .word 3
+
+.segment results, 2000, rw
+outputs:  .reserve 216  ; [-5/3, 7/3, 3, -8/3], four consecutive Float54 values
+statuses: .reserve 4
+ids:      .reserve 108
+scale:    .reserve 54
+divisor:  .reserve 54
+
+; Each region lies within a different 19,683-Trit Bank.
+.segment bank1, 20000, rw
+weights1: .trits "+0-++-"
+bias1:    .word 2
+dot1:     .reserve 27
+out1:     .reserve 54
+bias_f1:  .reserve 54
+
+.segment bank2, 40000, rw
+weights2: .trits "-++0-+"
+bias2:    .word -1
+dot2:     .reserve 27
+out2:     .reserve 54
+bias_f2:  .reserve 54
+
+.segment bank3, 60000, rw
+weights3: .trits "0+-+0+"
+bias3:    .word 3
+dot3:     .reserve 27
+out3:     .reserve 54
+bias_f3:  .reserve 54
+
+.segment bank4, 80000, rw
+weights4: .trits "+---+-"
+bias4:    .word 1
+dot4:     .reserve 27
+out4:     .reserve 54
+bias_f4:  .reserve 54

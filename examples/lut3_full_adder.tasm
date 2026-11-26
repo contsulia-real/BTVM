@@ -1,0 +1,23 @@
+; A balanced full adder satisfies A + B + Cin = sum + 3 * Cout.
+; Two LUT3 instructions evaluate 27 independent lanes. Inspect --memory 2000:54.
+.entry start
+.segment code, -20000, x
+start:
+    LUT3 [sum], [sum_table], [a], [b], [cin], 27
+    LUT3 [cout], [carry_table], [a], [b], [cin], 27
+    HALT
+
+.segment inputs, 1000, r
+; Each table is one 27T Word in storage order. Index = 9*A + 3*B + Cin + 13.
+; A, B, Cin each ascend from -1 to +1, with Cin changing fastest.
+sum_table:   .trits "0+-+-0-0++-0-0+0+--0+0+-+-0"
+carry_table: .trits "--0-00000-0000000+00000+0++"
+
+; Cover all 27 triples while visiting Cin in descending order in each group.
+a:   .trits "---------000000000+++++++++"
+b:   .trits "---000+++---000+++---000+++"
+cin: .trits "+0-+0-+0-+0-+0-+0-+0-+0-+0-"
+
+.segment results, 2000, rw
+sum:  .reserve 27
+cout: .reserve 27

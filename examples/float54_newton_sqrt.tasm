@@ -1,0 +1,69 @@
+; Newton's method evaluates sqrt([2, 4, 9, 25]) in four Float54 lanes.
+; Inspect FCMP at --memory 2432:8 and the truncated roots at 2560:108.
+.entry start
+.segment code, -20000, x
+start:
+    ITOF.54 [inputs], [radicands], 4
+    ITOF.54 [estimate], [ones], 4
+    ITOF.54 [twos_f], [twos], 4
+    FDIV.54 [half], [estimate], [twos_f], 4
+    FILL.27 [remaining], 10, 1
+
+iterate:
+    ; x_next = (x + n / x) * 0.5. All operations span the complete vector.
+    FDIV.54 [quotient], [inputs], [estimate], 4
+    FADD.54 [estimate], [estimate], [quotient], 4
+    FMUL.54 [estimate], [estimate], [half], 4
+    SUB.27 [remaining], [remaining], [ones], 1
+    BRS.27 [remaining], bad_root, next, iterate
+
+    FSQRT.54 [native], [inputs], 4
+    ; The sqrt(2) estimate settles one Float54 ULP below FSQRT. The other lanes match.
+    FCMP.54 [relation], [ordered], [estimate], [native], 4
+    FCLASS.54 [classes], [estimate], 4
+    FCVT.54to27 [narrowed], [estimate], 4
+    FTOI.27 [integers], [narrowed], 4
+
+    ; The positive square roots of 4, 9 and 25 survive narrowing exactly.
+    ; sqrt(2) truncates toward zero to 1.
+    BRCMP.27 [integers], [expected], bad_root, next, bad_root
+    BRCMP.27 [integers+27], [expected+27], bad_root, next, bad_root
+    BRCMP.27 [integers+54], [expected+54], bad_root, next, bad_root
+    BRCMP.27 [integers+81], [expected+81], bad_root, next, bad_root
+    HALT
+bad_root:
+    TRAP 54
+
+.segment constants, 1000, r
+radicands: .word 2
+           .word 4
+           .word 9
+           .word 25
+ones:      .word 1
+           .word 1
+           .word 1
+           .word 1
+twos:      .word 2
+           .word 2
+           .word 2
+           .word 2
+expected:  .word 1
+           .word 2
+           .word 3
+           .word 5
+
+.segment results, 2000, rw
+estimate: .reserve 216  ; 2000:216, Newton roots
+native:   .reserve 216  ; 2216:216, native FSQRT roots
+relation: .reserve 4    ; 2432:4, Newton relative to native [-,0,0,0]
+ordered:  .reserve 4    ; 2436:4, all +1
+classes:  .reserve 12   ; 2440:12, four positive normal codes (+2)
+narrowed: .reserve 108  ; 2452:108, Float27 roots
+integers: .reserve 108  ; 2560:108, [1, 2, 3, 5]
+
+.segment scratch, 4000, rw
+inputs:    .reserve 216
+twos_f:    .reserve 216
+half:      .reserve 216
+quotient:  .reserve 216
+remaining: .reserve 27

@@ -1,0 +1,39 @@
+; Three little-endian 27T limbs form one balanced 81T integer.
+; Inspect sum, restored A, full product and carries with --memory 2000:222.
+.entry start
+.segment code, -20000, x
+start:
+    ; H + 1 wraps to -H and produces +1. Carry it through both upper limbs.
+    ADDO.27 [sum], [add_c0], [a], [b], 1
+    ADDC.27 [sum+27], [add_c1], [a+27], [b+27], [add_c0], 1
+    ADDC.27 [sum+54], [add_c2], [a+54], [b+54], [add_c1], 1
+
+    ; Undo the addition. The signed borrow is -1 and SUBC adds it to a - b.
+    SUBO.27 [restored], [sub_c0], [sum], [b], 1
+    SUBC.27 [restored+27], [sub_c1], [sum+27], [b+27], [sub_c0], 1
+    SUBC.27 [restored+54], [sub_c2], [sum+54], [b+54], [sub_c1], 1
+
+    ; Multiply the two H limbs. The exact result is product_lo + 3^27 * product_hi.
+    MULW.27 [product_lo], [product_hi], [a], [a+27], 1
+    HALT
+
+.equ H27, 3812798742493
+.segment operands, 1000, r
+a: .word H27
+   .word H27
+   .word 5
+b: .word 1
+   .word 0
+   .word 2
+
+.segment results, 2000, rw
+sum:        .reserve 81  ; 2000:81, limbs [-H, -H, 8]
+restored:   .reserve 81  ; 2081:81, limbs [H, H, 5]
+product_lo: .reserve 27  ; 2162:54 includes both limbs
+product_hi: .reserve 27
+add_c0:     .reserve 1   ; 2216:6, add [+,+,0] then subtract [-,-,0]
+add_c1:     .reserve 1
+add_c2:     .reserve 1
+sub_c0:     .reserve 1
+sub_c1:     .reserve 1
+sub_c2:     .reserve 1

@@ -1,0 +1,1158 @@
+//! BTVM controller state and instruction scheduling.
+
+use crate::worker_pool::{Task, WorkerPool};
+use std::sync::Arc;
+
+use crate::core::{Trit, H};
+use crate::memory::{Memory, MemoryError};
+use crate::tcim::{self, Control, MemoryAccess};
+use crate::tef::{TefError, TefProgram};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(i8)]
+pub enum ExecState {
+    Faulted = -1,
+    Halted = 0,
+    Running = 1,
+}
+
+impl ExecState {
+    pub const fn to_trit(self) -> Trit {
+        self as Trit
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FaultKind {
+    IllegalInstruction,
+    IllegalOperand,
+    DivisionByZero,
+    InvalidFloatConversion,
+    AddressOverflow,
+    UnmappedMemory,
+    AccessViolation,
+    SoftwareTrap,
+    ControllerDeadlock,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FaultDetail {
+    Address(i128),
+    ElementIndex(i64),
+    TrapCode(i64),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Fault {
+    pub kind: FaultKind,
+    pub pc: i64,
+    pub detail: Option<FaultDetail>,
+}
+
+impl Fault {
+    pub(crate) fn from_memory(pc: i64, error: MemoryError) -> Self {
+        let (kind, address) = match error {
+            MemoryError::AddressOverflow(address) => (FaultKind::AddressOverflow, address),
+            MemoryError::UnmappedMemory(address) => (FaultKind::UnmappedMemory, address.into()),
+            MemoryError::AccessViolation(address) => (FaultKind::AccessViolation, address.into()),
+            _ => unreachable!("unexpected memory error during execution: {error}"),
+        };
+        Self {
+            kind,
+            pc,
+            detail: Some(FaultDetail::Address(address)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ScheduleMode {
+    #[default]
+    RoundRobin,
+    BankParallel,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PendingJoin {
+    pub target_cid: i64,
+    pub dest_addr: i64,
+    pub next_pc: i64,
+}
+
+#[derive(Debug)]
+pub struct Controller {
+    id: i64,
+    pc: i64,
+    exec: ExecState,
+    fault: Option<Fault>,
+    joining: Option<PendingJoin>,
+}
+
+impl Controller {
+    fn new(id: i64, pc: i64) -> Self {
+        Self {
+            id,
+            pc,
+            exec: ExecState::Running,
+            fault: None,
+            joining: None,
+        }
+    }
+
+    pub fn id(&self) -> i64 {
+        self.id
+    }
+
+    pub fn pc(&self) -> i64 {
+        self.pc
+    }
+
+    pub fn exec_state(&self) -> ExecState {
+        self.exec
+    }
+
+    pub fn fault(&self) -> Option<&Fault> {
+        self.fault.as_ref()
+    }
+
+    pub fn is_waiting(&self) -> bool {
+        self.joining.is_some()
+    }
+
+    fn is_ready(&self) -> bool {
+        self.exec == ExecState::Running && !self.is_waiting()
+    }
+
+    fn fail(&mut self, fault: Fault) {
+        self.exec = ExecState::Faulted;
+        self.fault = Some(fault);
+        self.joining = None;
+    }
+}
+
+pub struct Vm {
+    memory: Arc<Memory>,
+    pool: WorkerPool,
+    single_runs: u64,
+    controllers: Vec<Controller>,
+    mode: ScheduleMode,
+    cursor: usize,
+    parallel_batches: u64,
+    largest_batch: usize,
+}
+
+impl Vm {
+    pub fn load(program: &TefProgram) -> Result<Self, TefError> {
+        program.load_vm()
+    }
+
+    pub fn new(memory: Memory, entry: i64) -> Self {
+        Self::with_schedule_mode(memory, entry, ScheduleMode::default())
+    }
+
+    pub fn with_schedule_mode(memory: Memory, entry: i64, mode: ScheduleMode) -> Self {
+        Self {
+            memory: Arc::new(memory),
+            pool: WorkerPool::default(),
+            single_runs: 0,
+            controllers: vec![Controller::new(0, entry)],
+            mode,
+            cursor: 0,
+            parallel_batches: 0,
+            largest_batch: 0,
+        }
+    }
+
+    pub fn schedule_mode(&self) -> ScheduleMode {
+        self.mode
+    }
+
+    pub fn set_schedule_mode(&mut self, mode: ScheduleMode) {
+        self.mode = mode;
+    }
+
+    pub fn controllers(&self) -> &[Controller] {
+        &self.controllers
+    }
+
+    pub fn controller(&self, id: i64) -> Option<&Controller> {
+        usize::try_from(id)
+            .ok()
+            .and_then(|index| self.controllers.get(index))
+    }
+
+    pub fn any_faulted(&self) -> bool {
+        self.controllers
+            .iter()
+            .any(|controller| controller.exec == ExecState::Faulted)
+    }
+
+    pub fn single_instruction_parallel_runs(&self) -> u64 {
+        self.single_runs
+    }
+
+    pub fn parallel_batches_executed(&self) -> u64 {
+        self.parallel_batches
+    }
+
+    pub fn max_parallel_batch_size(&self) -> usize {
+        self.largest_batch
+    }
+
+    pub fn pc(&self) -> i64 {
+        self.controllers[0].pc()
+    }
+
+    pub fn exec_state(&self) -> ExecState {
+        self.controllers[0].exec_state()
+    }
+
+    pub fn fault(&self) -> Option<&Fault> {
+        self.controllers[0].fault()
+    }
+
+    pub fn memory(&self) -> &Memory {
+        &self.memory
+    }
+
+    pub fn memory_mut(&mut self) -> &mut Memory {
+        Self::exclusive(&mut self.memory)
+    }
+
+    fn exclusive(memory: &mut Arc<Memory>) -> &mut Memory {
+        Arc::get_mut(memory).expect("no active workers outside execution")
+    }
+
+    /// Reads a nonempty mapped interval for the host, independent of guest permissions.
+    pub fn inspect_memory(&self, start: i128, len: usize) -> Result<Vec<Trit>, MemoryError> {
+        let limit = i128::from(H);
+        if !(-limit..=limit).contains(&start) {
+            return Err(MemoryError::AddressOverflow(start));
+        }
+        if len == 0 {
+            return Err(MemoryError::InvalidLength(0));
+        }
+        if len as i128 > limit - start + 1 {
+            return Err(MemoryError::AddressOverflow(limit + 1));
+        }
+
+        let start = start as i64;
+        let end = start + len as i64;
+        let regions = self.memory.regions();
+        let index = regions.partition_point(|region| region.start + region.len <= start);
+        let mut cursor = start;
+        for region in &regions[index..] {
+            if region.start > cursor {
+                break;
+            }
+            cursor = region.start + region.len;
+            if cursor >= end {
+                return Ok(self.memory.read_trits_unchecked(start, len));
+            }
+        }
+        Err(MemoryError::UnmappedMemory(cursor))
+    }
+
+    fn apply_control(&mut self, index: usize, control: Result<Control, Fault>) -> bool {
+        let controller = &mut self.controllers[index];
+        match control {
+            Ok(Control::Continue(next_pc)) => controller.pc = next_pc,
+            Ok(Control::Spawn { target, next_pc }) => {
+                controller.pc = next_pc;
+                let id = self.controllers.len() as i64;
+                self.controllers.push(Controller::new(id, target));
+            }
+            Ok(Control::BlockJoin(join)) => controller.joining = Some(join),
+            Ok(Control::Halt) => controller.exec = ExecState::Halted,
+            Err(fault) => controller.fail(fault),
+        }
+        self.controllers[index].exec != ExecState::Running
+    }
+
+    fn wake_joiners(&mut self) {
+        for index in 0..self.controllers.len() {
+            let Some(join) = self.controllers[index].joining else {
+                continue;
+            };
+            let state = self.controllers[join.target_cid as usize].exec;
+            if state != ExecState::Running {
+                // The JOIN already checked the destination and fixed the next PC.
+                self.memory_mut()
+                    .write_trit_unchecked(join.dest_addr, state.to_trit());
+                self.controllers[index].pc = join.next_pc;
+                self.controllers[index].joining = None;
+            }
+        }
+    }
+
+    fn resolve_deadlock(&mut self) -> bool {
+        if self
+            .controllers
+            .iter()
+            .all(|controller| !controller.is_waiting())
+        {
+            return false;
+        }
+
+        // With no ready controllers, every live controller has one edge to a live target.
+        // Repeatedly remove the vertices with no incoming edge. Only cycle members remain.
+        let mut incoming = vec![0; self.controllers.len()];
+        for join in self
+            .controllers
+            .iter()
+            .filter_map(|controller| controller.joining)
+        {
+            incoming[join.target_cid as usize] += 1;
+        }
+        let mut leaves: Vec<_> = self
+            .controllers
+            .iter()
+            .enumerate()
+            .filter(|(index, controller)| controller.is_waiting() && incoming[*index] == 0)
+            .map(|(index, _)| index)
+            .collect();
+        while let Some(index) = leaves.pop() {
+            let target = self.controllers[index].joining.unwrap().target_cid as usize;
+            incoming[target] -= 1;
+            if incoming[target] == 0 {
+                leaves.push(target);
+            }
+        }
+        for (controller, degree) in self.controllers.iter_mut().zip(incoming) {
+            if degree != 0 {
+                controller.fail(Fault {
+                    kind: FaultKind::ControllerDeadlock,
+                    pc: controller.pc,
+                    detail: None,
+                });
+            }
+        }
+        self.wake_joiners();
+        true
+    }
+
+    fn ready_from(&self, start: usize) -> Option<usize> {
+        let len = self.controllers.len();
+        (start..len)
+            .chain(0..start)
+            .find(|&i| self.controllers[i].is_ready())
+    }
+
+    fn execute_serial(&mut self, index: usize, plan: Result<tcim::Plan, Fault>) {
+        let control = plan.map(|plan| {
+            plan.commit(MemoryAccess::Exclusive(self.memory_mut()));
+            plan.control
+        });
+        if self.apply_control(index, control) {
+            self.wake_joiners();
+        }
+        self.cursor = (index + 1) % self.controllers.len();
+    }
+
+    fn execute_parallel_round(&mut self, first: usize) {
+        let len = self.controllers.len();
+        let mut batch: Vec<(usize, tcim::Plan)> = Vec::new();
+        for index in (first..len).chain(0..first) {
+            if !self.controllers[index].is_ready() {
+                continue;
+            }
+            match tcim::plan(
+                Self::exclusive(&mut self.memory),
+                &self.controllers,
+                index,
+                true,
+            ) {
+                Ok(plan)
+                    if self.can_batch(index, &plan)
+                        && batch.iter().all(|(_, other)| !plan.conflicts_with(other)) =>
+                {
+                    batch.push((index, plan));
+                }
+                plan if batch.is_empty() => {
+                    self.execute_serial(index, plan);
+                    return;
+                }
+                // Replan this instruction after committing the preceding ones, since their
+                // writes may affect its operands, its instruction bytes or its fault.
+                _ => break,
+            }
+        }
+
+        if batch.len() == 1 {
+            let (index, plan) = batch.pop().unwrap();
+            if plan.commit_sharded(&mut self.memory, &mut self.pool) {
+                self.single_runs += 1;
+                self.apply_control(index, Ok(plan.control));
+                self.cursor = (index + 1) % len;
+            } else {
+                self.execute_serial(index, Ok(plan));
+            }
+            return;
+        }
+        let batch = Arc::new(batch);
+        let tasks = (0..batch.len())
+            .map(|i| {
+                let batch = Arc::clone(&batch);
+                let memory = Arc::clone(&self.memory);
+                Box::new(move || batch[i].1.commit(MemoryAccess::Shared(&memory))) as Task
+            })
+            .collect();
+        self.pool.execute(tasks);
+        self.parallel_batches += 1;
+        self.largest_batch = self.largest_batch.max(batch.len());
+        let mut stopped = false;
+        for &(index, ref plan) in batch.iter() {
+            stopped |= self.apply_control(index, Ok(plan.control));
+            self.cursor = (index + 1) % len;
+        }
+        if stopped {
+            self.wake_joiners();
+        }
+    }
+
+    fn can_batch(&self, index: usize, plan: &tcim::Plan) -> bool {
+        // A HALT with waiters also commits their JOIN writes.
+        let wakes_joiners = matches!(plan.control, Control::Halt)
+            && self.controllers.iter().any(|controller| {
+                controller
+                    .joining
+                    .is_some_and(|join| join.target_cid == index as i64)
+            });
+        !plan.requires_serial() && !wakes_joiners
+    }
+
+    fn schedule(&mut self, mode: ScheduleMode) -> bool {
+        let Some(index) = self.ready_from(self.cursor) else {
+            return self.resolve_deadlock();
+        };
+        match mode {
+            ScheduleMode::RoundRobin => {
+                let plan = tcim::plan(
+                    Self::exclusive(&mut self.memory),
+                    &self.controllers,
+                    index,
+                    false,
+                );
+                self.execute_serial(index, plan);
+            }
+            ScheduleMode::BankParallel => self.execute_parallel_round(index),
+        }
+        true
+    }
+
+    /// Executes one ready controller's instruction in round-robin order.
+    pub fn step(&mut self) -> ExecState {
+        self.schedule(ScheduleMode::RoundRobin);
+        self.exec_state()
+    }
+
+    pub fn run(&mut self) -> ExecState {
+        while self.schedule(self.mode) {}
+        self.exec_state()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{encode_balanced_i64, Width, BANK_SIZE};
+    use crate::isa::{
+        encode_instruction, AddrDesc, Instruction, Opcode, Operand, QtyDesc, TargetDesc,
+    };
+    use crate::memory::{MemoryRegion, Permissions};
+    use AddrDesc::*;
+    use Opcode::*;
+    use Operand::{Addr, Immediate, Quantity, Target};
+
+    const PC: i64 = 2000;
+    const X: Permissions = Permissions {
+        read: false,
+        write: false,
+        exec: true,
+    };
+    const RW: Permissions = Permissions {
+        read: true,
+        write: true,
+        exec: false,
+    };
+    const RWX: Permissions = Permissions { exec: true, ..RW };
+    const W: Permissions = Permissions {
+        read: false,
+        write: true,
+        exec: false,
+    };
+    const R: Permissions = Permissions {
+        read: true,
+        write: false,
+        exec: false,
+    };
+
+    fn load(memory: &mut Memory, start: i64, len: i64, perms: Permissions, data: &[Trit]) {
+        memory
+            .load_region(MemoryRegion { start, len, perms }, data)
+            .unwrap();
+    }
+
+    fn code(opcode: Opcode, width: Width, operands: Vec<Operand>) -> Vec<Trit> {
+        encode_instruction(&Instruction {
+            opcode,
+            mode: crate::isa::InstructionMode::Int(width),
+            operands,
+        })
+    }
+
+    fn system(opcode: Opcode) -> Vec<Trit> {
+        code(opcode, Width::W27, vec![])
+    }
+
+    fn execute(mut memory: Memory, code: &[Trit], pc: i64) -> Vm {
+        load(&mut memory, pc, code.len() as i64, X, code);
+        let mut vm = Vm::new(memory, pc);
+        vm.step();
+        vm
+    }
+
+    fn at_upper_bound(memory: Memory, code: &[Trit]) -> Vm {
+        execute(memory, code, H + 1 - code.len() as i64)
+    }
+
+    fn target(desc: AddrDesc) -> Operand {
+        Target(TargetDesc::Addr(desc))
+    }
+
+    fn assert_fault(vm: &mut Vm, pc: i64, kind: FaultKind, detail: Option<FaultDetail>) {
+        let expected = Fault { kind, pc, detail };
+        assert_eq!(vm.exec_state(), ExecState::Faulted);
+        assert_eq!(vm.pc(), pc);
+        assert_eq!(vm.fault(), Some(&expected));
+        assert_eq!(vm.step(), ExecState::Faulted);
+        assert_eq!(vm.run(), ExecState::Faulted);
+        assert_eq!(vm.pc(), pc);
+        assert_eq!(vm.fault(), Some(&expected));
+    }
+
+    fn address_fault(vm: &mut Vm, pc: i64, kind: FaultKind, address: i128) {
+        assert_fault(vm, pc, kind, Some(FaultDetail::Address(address)));
+    }
+
+    #[test]
+    fn controller_steps_runs_and_stays_stopped() {
+        assert_eq!(
+            [
+                ExecState::Faulted.to_trit(),
+                ExecState::Halted.to_trit(),
+                ExecState::Running.to_trit()
+            ],
+            [-1, 0, 1]
+        );
+        let first = system(NOP);
+        let next_pc = -2 + first.len() as i64;
+        let program = [first, system(NOP), system(HALT)].concat();
+        let halt_pc = -2 + (program.len() - system(HALT).len()) as i64;
+        let mut memory = Memory::new();
+        load(&mut memory, -2, 2, X, &program[..2]);
+        load(&mut memory, 0, program.len() as i64 - 2, X, &program[2..]);
+        let mut vm = Vm::new(memory, -2);
+        assert_eq!(vm.exec_state(), ExecState::Running);
+        assert_eq!(vm.fault(), None);
+        assert_eq!(vm.step(), ExecState::Running);
+        assert_eq!(vm.pc(), next_pc);
+        assert_eq!(vm.run(), ExecState::Halted);
+        assert_eq!(vm.pc(), halt_pc);
+        assert_eq!(vm.fault(), None);
+        assert_eq!(vm.step(), ExecState::Halted);
+        assert_eq!(vm.pc(), halt_pc);
+    }
+
+    #[test]
+    fn fetch_distinguishes_invalid_fields_from_mapping_permission_and_bounds() {
+        let reserved_opcode = encode_balanced_i64(2 - 40, 4).unwrap();
+        let mut vm = execute(Memory::new(), &reserved_opcode, PC);
+        assert_fault(&mut vm, PC, FaultKind::IllegalInstruction, None);
+
+        let mut nop = system(NOP);
+        nop[4] = 1; // NOP cannot use width mode 1.
+        let mut vm = execute(Memory::new(), &nop, PC);
+        assert_fault(&mut vm, PC, FaultKind::IllegalInstruction, None);
+
+        let mut jmp = code(JMP, Width::W27, vec![target(Absolute9(0))]);
+        jmp.truncate(6);
+        jmp.extend([1, 1]); // next is forbidden for JMP.
+        let mut vm = execute(Memory::new(), &jmp, PC);
+        assert_fault(&mut vm, PC, FaultKind::IllegalInstruction, None);
+
+        let nop = system(NOP);
+        let mut vm = execute(Memory::new(), &nop[..5], PC);
+        address_fault(&mut vm, PC, FaultKind::UnmappedMemory, i128::from(PC + 5));
+
+        let mut memory = Memory::new();
+        load(&mut memory, PC, 5, X, &nop[..5]);
+        load(&mut memory, PC + 5, 1, R, &nop[5..]);
+        let mut vm = Vm::new(memory, PC);
+        vm.step();
+        address_fault(&mut vm, PC, FaultKind::AccessViolation, i128::from(PC + 5));
+
+        let pc = H - 4;
+        let mut vm = execute(Memory::new(), &nop[..4], pc);
+        address_fault(&mut vm, pc, FaultKind::AddressOverflow, i128::from(H) + 1);
+
+        let pc = i64::MIN;
+        let mut vm = Vm::new(Memory::new(), pc);
+        vm.step();
+        address_fault(&mut vm, pc, FaultKind::AddressOverflow, i128::from(pc));
+    }
+
+    #[test]
+    fn all_address_and_quantity_forms_resolve_from_instruction_start() {
+        let d = -2;
+        let ptr = 80;
+        let count = 120;
+        let count_ptr = 160;
+        for desc in [
+            Absolute27(d),
+            Absolute9(d as i16),
+            PcRelative27(d - PC),
+            PcRelative9((d - PC) as i16),
+            IndirectAbsolute27(ptr),
+            IndirectAbsolute9(ptr as i16),
+            IndirectPcRelative27(ptr - PC),
+            IndirectPcRelative9((ptr - PC) as i16),
+        ] {
+            for qty in [
+                QtyDesc::Imm9(2),
+                QtyDesc::Imm27(2),
+                QtyDesc::Indirect(Absolute27(count)),
+                QtyDesc::Indirect(IndirectPcRelative9((count_ptr - PC) as i16)),
+            ] {
+                let mut memory = Memory::new();
+                load(&mut memory, -4, 12, RW, &[]);
+                load(
+                    &mut memory,
+                    ptr,
+                    27,
+                    R,
+                    &encode_balanced_i64(d, 27).unwrap(),
+                );
+                load(
+                    &mut memory,
+                    count,
+                    27,
+                    R,
+                    &encode_balanced_i64(2, 27).unwrap(),
+                );
+                load(
+                    &mut memory,
+                    count_ptr,
+                    27,
+                    R,
+                    &encode_balanced_i64(count, 27).unwrap(),
+                );
+                let fill = code(
+                    FILL,
+                    Width::W3,
+                    vec![Addr(desc), Immediate(-5), Quantity(qty)],
+                );
+                let vm = execute(memory, &fill, PC);
+                assert_eq!(vm.exec_state(), ExecState::Running, "{desc:?} {qty:?}");
+                assert_eq!(vm.memory().read_int(d.into(), Width::W3), Ok(-5));
+                assert_eq!(vm.memory().read_int((d + 3).into(), Width::W3), Ok(-5));
+                assert_eq!(vm.memory().read_trit((d + 6).into()), Ok(0));
+            }
+        }
+    }
+
+    #[test]
+    fn indirect_addresses_and_quantities_are_fixed_before_overlapping_writes() {
+        let mut memory = Memory::new();
+        load(&mut memory, -4, 96, RW, &[]);
+        memory.write_int(0, Width::W27, -1).unwrap();
+        memory.write_int(27, Width::W27, 2).unwrap();
+        let fill = code(
+            FILL,
+            Width::W27,
+            vec![
+                Addr(IndirectAbsolute9(0)),
+                Immediate(19),
+                Quantity(QtyDesc::Indirect(Absolute9(27))),
+            ],
+        );
+        let vm = execute(memory, &fill, PC);
+        assert_eq!(vm.exec_state(), ExecState::Running);
+        assert_eq!(vm.memory().read_int(-1, Width::W27), Ok(19));
+        assert_eq!(vm.memory().read_int(26, Width::W27), Ok(19));
+        assert_ne!(vm.memory().read_int(0, Width::W27), Ok(-1));
+        assert_ne!(vm.memory().read_int(27, Width::W27), Ok(2));
+
+        let mut memory = Memory::new();
+        load(&mut memory, -2, 32, RW, &[]);
+        memory.write_int(-2, Width::W27, 2).unwrap();
+        let shl = code(
+            SHL,
+            Width::W3,
+            vec![
+                Addr(Absolute9(-2)),
+                Addr(Absolute9(-2)),
+                Quantity(QtyDesc::Indirect(Absolute9(-2))),
+                Quantity(QtyDesc::Indirect(Absolute9(-2))),
+            ],
+        );
+        let vm = execute(memory, &shl, PC);
+        assert_eq!(vm.exec_state(), ExecState::Running);
+        assert_eq!(vm.memory().read_int(-2, Width::W3), Ok(-9));
+        assert_eq!(vm.memory().read_int(1, Width::W3), Ok(0));
+    }
+
+    #[test]
+    fn ordinary_faults_follow_descriptor_quantity_access_overlap_arithmetic_and_pc_order() {
+        let count = Quantity(QtyDesc::Imm9(1));
+        let d = Addr(Absolute9(0));
+        let a = Addr(Absolute9(30));
+        let b = Addr(Absolute9(60));
+        let mut vm = execute(
+            Memory::new(),
+            &code(
+                ADD,
+                Width::W27,
+                vec![
+                    Addr(IndirectAbsolute9(90)),
+                    Addr(IndirectAbsolute9(120)),
+                    b,
+                    count,
+                ],
+            ),
+            PC,
+        );
+        address_fault(&mut vm, PC, FaultKind::UnmappedMemory, 90);
+
+        let negative = Quantity(QtyDesc::Imm9(-1));
+        let mut vm = execute(
+            Memory::new(),
+            &code(
+                SHL,
+                Width::W27,
+                vec![d, a, negative, Quantity(QtyDesc::Indirect(Absolute9(90)))],
+            ),
+            PC,
+        );
+        address_fault(&mut vm, PC, FaultKind::UnmappedMemory, 90);
+
+        for (opcode, operands) in [
+            (FILL, vec![d, Immediate(1), Quantity(QtyDesc::Imm9(0))]),
+            (SHR, vec![d, a, negative, count]),
+            (ROL, vec![d, a, count, negative]),
+            (ROR, vec![d, a, negative, negative]),
+        ] {
+            let mut vm = execute(Memory::new(), &code(opcode, Width::W27, operands), PC);
+            assert_fault(&mut vm, PC, FaultKind::IllegalOperand, None);
+        }
+
+        let mut memory = Memory::new();
+        load(&mut memory, 0, 27, R, &[]);
+        let mut vm = execute(memory, &code(ADD, Width::W27, vec![d, a, b, count]), PC);
+        address_fault(&mut vm, PC, FaultKind::AccessViolation, 0);
+
+        let mut memory = Memory::new();
+        load(&mut memory, 0, 56, RW, &[]);
+        load(&mut memory, 60, 27, W, &[]);
+        let overlapping = Addr(Absolute9(1));
+        let mut vm = execute(
+            memory,
+            &code(DIV, Width::W27, vec![d, overlapping, b, count]),
+            PC,
+        );
+        address_fault(&mut vm, PC, FaultKind::AccessViolation, 60);
+
+        let mut memory = Memory::new();
+        load(&mut memory, 0, 100, RW, &[]);
+        let mut vm = execute(
+            memory,
+            &code(DIV, Width::W27, vec![d, overlapping, b, count]),
+            PC,
+        );
+        assert_fault(&mut vm, PC, FaultKind::IllegalOperand, None);
+
+        let mut memory = Memory::new();
+        load(&mut memory, 0, 100, RW, &[]);
+        let div = code(DIV, Width::W27, vec![d, a, b, count]);
+        let mut vm = at_upper_bound(memory, &div);
+        assert_fault(
+            &mut vm,
+            H + 1 - div.len() as i64,
+            FaultKind::DivisionByZero,
+            Some(FaultDetail::ElementIndex(0)),
+        );
+
+        let mut memory = Memory::new();
+        load(&mut memory, 0, 5, RW, &[]);
+        load(&mut memory, 30, 6, RW, &[]);
+        load(&mut memory, 60, 5, RW, &[]);
+        let div = code(DIV, Width::W3, vec![d, a, b, Quantity(QtyDesc::Imm9(2))]);
+        let mut vm = execute(memory, &div, PC);
+        address_fault(&mut vm, PC, FaultKind::UnmappedMemory, 5);
+
+        let mut memory = Memory::new();
+        load(&mut memory, 0, 6, RW, &[]);
+        load(&mut memory, 30, 6, RW, &[]);
+        load(&mut memory, 60, 5, RW, &[]);
+        let mut vm = execute(memory, &div, PC);
+        address_fault(&mut vm, PC, FaultKind::UnmappedMemory, 65);
+
+        let fill = code(
+            FILL,
+            Width::W27,
+            vec![d, Immediate(1), Quantity(QtyDesc::Imm27(H))],
+        );
+        let mut vm = execute(Memory::new(), &fill, PC);
+        address_fault(&mut vm, PC, FaultKind::AddressOverflow, i128::from(H) + 1);
+    }
+
+    #[test]
+    fn pc_relative_overflow_preserves_the_full_mathematical_address() {
+        let high = code(JMP, Width::W27, vec![target(IndirectPcRelative27(H))]);
+        let mut vm = execute(Memory::new(), &high, PC);
+        address_fault(
+            &mut vm,
+            PC,
+            FaultKind::AddressOverflow,
+            i128::from(PC) + i128::from(H),
+        );
+
+        let low = code(JMP, Width::W27, vec![target(PcRelative9(-1))]);
+        let mut vm = execute(Memory::new(), &low, -H);
+        address_fault(&mut vm, -H, FaultKind::AddressOverflow, -i128::from(H) - 1);
+    }
+
+    #[test]
+    fn jal_checks_target_return_destination_pointer_and_write_in_that_order() {
+        let bad_target = target(IndirectAbsolute9(50));
+        let good_target = target(Absolute9(100));
+        let bad_destination = Addr(IndirectAbsolute9(150));
+        let read_only_destination = Addr(Absolute9(0));
+        for (destination, target, expected_kind, expected_address) in [
+            (bad_destination, bad_target, FaultKind::UnmappedMemory, 50),
+            (
+                bad_destination,
+                good_target,
+                FaultKind::AddressOverflow,
+                i128::from(H) + 1,
+            ),
+            (
+                read_only_destination,
+                good_target,
+                FaultKind::AddressOverflow,
+                i128::from(H) + 1,
+            ),
+        ] {
+            let mut memory = Memory::new();
+            load(&mut memory, 0, 27, R, &[1]);
+            let jal = code(JAL, Width::W27, vec![destination, target]);
+            let mut vm = at_upper_bound(memory, &jal);
+            address_fault(
+                &mut vm,
+                H + 1 - jal.len() as i64,
+                expected_kind,
+                expected_address,
+            );
+            assert_eq!(vm.memory().read_int(0, Width::W27), Ok(1));
+        }
+
+        for (destination, expected_kind, expected_address) in [
+            (bad_destination, FaultKind::UnmappedMemory, 150),
+            (read_only_destination, FaultKind::AccessViolation, 0),
+            (
+                Addr(Absolute27(H)),
+                FaultKind::AddressOverflow,
+                i128::from(H) + 1,
+            ),
+        ] {
+            let mut memory = Memory::new();
+            load(&mut memory, 0, 27, R, &[1]);
+            let jal = code(JAL, Width::W27, vec![destination, good_target]);
+            let mut vm = execute(memory, &jal, PC);
+            address_fault(&mut vm, PC, expected_kind, expected_address);
+            assert_eq!(vm.memory().read_int(0, Width::W27), Ok(1));
+        }
+    }
+
+    #[test]
+    fn jal_reads_the_old_target_before_overwriting_its_pointer() {
+        let destination = BANK_SIZE / 2;
+        let old_target = -900;
+        let jal = code(
+            JAL,
+            Width::W27,
+            vec![
+                Addr(Absolute27(destination)),
+                target(IndirectAbsolute27(destination)),
+            ],
+        );
+        let pc = -2;
+        let mut memory = Memory::new();
+        let pointer = encode_balanced_i64(old_target, 27).unwrap();
+        load(&mut memory, destination, 1, RW, &pointer[..1]);
+        load(&mut memory, destination + 1, 26, RW, &pointer[1..]);
+        let mut vm = execute(memory, &jal, pc);
+        assert_eq!(vm.exec_state(), ExecState::Running);
+        assert_eq!(vm.pc(), old_target);
+        assert_eq!(
+            vm.memory().read_int(destination.into(), Width::W27),
+            Ok(pc + jal.len() as i64)
+        );
+        vm.step();
+        address_fault(
+            &mut vm,
+            old_target,
+            FaultKind::UnmappedMemory,
+            i128::from(old_target),
+        );
+    }
+
+    fn branch(opcode: Opcode, width: Width, a: i64, b: i64, targets: [Operand; 3]) -> Vec<Trit> {
+        let mut conditions = vec![Addr(Absolute27(a))];
+        if opcode == BRCMP {
+            conditions.push(Addr(Absolute27(b)));
+        }
+        conditions.extend(targets);
+        code(opcode, width, conditions)
+    }
+
+    fn branch_data(opcode: Opcode, width: Width, direction: i64) -> Memory {
+        let condition_width = if opcode == BR3 { Width::W1 } else { width };
+        let value = if condition_width == Width::W1 {
+            direction
+        } else {
+            2 * direction
+        };
+        let mut memory = Memory::new();
+        let digits = encode_balanced_i64(value, condition_width.trits() as usize).unwrap();
+        let a = BANK_SIZE / 2;
+        load(&mut memory, a, 1, R, &digits[..1]);
+        let remaining_perms = if opcode == BR3 { W } else { R };
+        load(&mut memory, a + 1, 26, remaining_perms, &digits[1..]);
+        load(&mut memory, -1, 27, R, &[]);
+        memory
+    }
+
+    #[test]
+    fn branches_select_all_three_directions_at_each_supported_width() {
+        for opcode in [BR3, BRS, BRCMP] {
+            let widths = [Width::W27, Width::W1, Width::W3, Width::W9];
+            for &width in &widths[..if opcode == BR3 { 1 } else { widths.len() }] {
+                for direction in -1..=1 {
+                    let memory = branch_data(opcode, width, direction);
+                    let targets = [
+                        target(Absolute9(-50)),
+                        target(Absolute9(50)),
+                        target(Absolute9(100)),
+                    ];
+                    let code = branch(opcode, width, BANK_SIZE / 2, -1, targets);
+                    let vm = execute(memory, &code, PC);
+                    assert_eq!(vm.exec_state(), ExecState::Running);
+                    assert_eq!(vm.pc(), [-50, 50, 100][(direction + 1) as usize]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn branches_parse_only_the_selected_target_and_only_check_selected_next() {
+        let a = BANK_SIZE / 2;
+        let width = Width::W27;
+        for opcode in [BR3, BRS, BRCMP] {
+            let code = branch(
+                opcode,
+                width,
+                a,
+                -1,
+                [
+                    target(IndirectAbsolute9(600)),
+                    target(PcRelative27(H)),
+                    target(Absolute9(-30)),
+                ],
+            );
+            for (direction, expected) in [
+                (-1, Some((FaultKind::UnmappedMemory, 600))),
+                (
+                    0,
+                    Some((FaultKind::AddressOverflow, i128::from(H) + i128::from(PC))),
+                ),
+                (1, None),
+            ] {
+                let mut vm = execute(branch_data(opcode, width, direction), &code, PC);
+                if let Some((kind, address)) = expected {
+                    address_fault(&mut vm, PC, kind, address);
+                } else {
+                    assert_eq!(vm.exec_state(), ExecState::Running);
+                    assert_eq!(vm.pc(), -30);
+                }
+            }
+
+            let code = branch(
+                opcode,
+                width,
+                a,
+                -1,
+                [
+                    Target(TargetDesc::Next),
+                    target(IndirectAbsolute9(600)),
+                    target(PcRelative9(-5)),
+                ],
+            );
+            let mut vm = at_upper_bound(branch_data(opcode, width, -1), &code);
+            let pc = H + 1 - code.len() as i64;
+            address_fault(&mut vm, pc, FaultKind::AddressOverflow, i128::from(H) + 1);
+            let vm = at_upper_bound(branch_data(opcode, width, 1), &code);
+            assert_eq!(vm.exec_state(), ExecState::Running);
+            assert_eq!(vm.pc(), pc - 5);
+            let vm = execute(branch_data(opcode, width, -1), &code, PC);
+            assert_eq!(vm.exec_state(), ExecState::Running);
+            assert_eq!(vm.pc(), PC + code.len() as i64);
+        }
+    }
+
+    #[test]
+    fn branch_conditions_are_fully_decoded_and_resolved_before_data_reads() {
+        let width = Width::W27;
+        let targets = [Target(TargetDesc::Next); 3];
+        let missing = Addr(Absolute9(450));
+        let blocked = 500;
+        for (second, kind, address) in [
+            (
+                Addr(IndirectAbsolute9(blocked)),
+                FaultKind::AccessViolation,
+                i128::from(blocked),
+            ),
+            (Addr(Absolute9(blocked)), FaultKind::UnmappedMemory, 450),
+        ] {
+            let mut memory = Memory::new();
+            load(&mut memory, blocked.into(), 27, W, &[]);
+            let mut operands = vec![missing, second];
+            operands.extend(targets);
+            let mut vm = execute(memory, &code(BRCMP, width, operands), PC);
+            address_fault(&mut vm, PC, kind, address);
+        }
+
+        let memory = branch_data(BR3, width, -1);
+        let code = branch(BR3, width, BANK_SIZE / 2, -1, targets);
+        let truncated = &code[..code.len() - 1];
+        let mut vm = execute(memory, truncated, PC);
+        address_fault(
+            &mut vm,
+            PC,
+            FaultKind::UnmappedMemory,
+            i128::from(PC) + truncated.len() as i128,
+        );
+    }
+
+    #[test]
+    fn instructions_ending_at_h_only_check_sequential_pc_when_required() {
+        let mut vm = at_upper_bound(Memory::new(), &system(HALT));
+        assert_eq!(vm.exec_state(), ExecState::Halted);
+        assert_eq!(vm.pc(), H - 5);
+        assert_eq!(vm.step(), ExecState::Halted);
+
+        let trap = code(TRAP, Width::W27, vec![Immediate(-H)]);
+        let mut vm = at_upper_bound(Memory::new(), &trap);
+        assert_fault(
+            &mut vm,
+            H + 1 - trap.len() as i64,
+            FaultKind::SoftwareTrap,
+            Some(FaultDetail::TrapCode(-H)),
+        );
+
+        let jmp = code(JMP, Width::W27, vec![target(Absolute9(0))]);
+        let mut memory = Memory::new();
+        load(&mut memory, 0, 27, RW, &[]);
+        let mut vm = at_upper_bound(memory, &jmp);
+        assert_eq!(vm.exec_state(), ExecState::Running);
+        assert_eq!(vm.pc(), 0);
+        vm.step();
+        address_fault(&mut vm, 0, FaultKind::AccessViolation, 0);
+
+        let mut vm = at_upper_bound(Memory::new(), &system(NOP));
+        address_fault(
+            &mut vm,
+            H - 5,
+            FaultKind::AddressOverflow,
+            i128::from(H) + 1,
+        );
+
+        let fill = code(
+            FILL,
+            Width::W27,
+            vec![
+                Addr(Absolute9(0)),
+                Immediate(13),
+                Quantity(QtyDesc::Imm9(1)),
+            ],
+        );
+        let mut memory = Memory::new();
+        load(&mut memory, 0, 27, RW, &[-1]);
+        let mut vm = at_upper_bound(memory, &fill);
+        address_fault(
+            &mut vm,
+            H + 1 - fill.len() as i64,
+            FaultKind::AddressOverflow,
+            i128::from(H) + 1,
+        );
+        assert_eq!(vm.memory().read_int(0, Width::W27), Ok(-1));
+    }
+
+    #[test]
+    fn self_modifying_code_uses_decoded_current_instruction_and_refetches_modified_trits() {
+        let halt = system(HALT);
+        let patch = |destination| {
+            code(
+                COPY,
+                Width::W27,
+                vec![
+                    Addr(Absolute9(destination)),
+                    Addr(Absolute9(0)),
+                    Quantity(QtyDesc::Imm9(halt.len() as i16)),
+                ],
+            )
+        };
+        let first = patch(PC as i16);
+        let second_pc = PC + first.len() as i64;
+        let trap_pc = second_pc + first.len() as i64;
+        let second = patch(trap_pc as i16);
+        let trap = code(TRAP, Width::W27, vec![Immediate(19)]);
+        let program = [first, second, trap].concat();
+        let mut memory = Memory::new();
+        load(&mut memory, 0, halt.len() as i64, R, &halt);
+        load(&mut memory, PC, program.len() as i64, RWX, &program);
+        let mut vm = Vm::new(memory, PC);
+        assert_eq!(vm.step(), ExecState::Running);
+        assert_eq!(vm.pc(), second_pc);
+        assert_eq!(vm.inspect_memory(PC.into(), halt.len()), Ok(halt.clone()));
+        assert_eq!(vm.step(), ExecState::Running);
+        assert_eq!(vm.pc(), trap_pc);
+        assert_eq!(vm.inspect_memory(trap_pc.into(), halt.len()), Ok(halt));
+        assert_eq!(vm.step(), ExecState::Halted);
+        assert_eq!(vm.pc(), trap_pc);
+        assert_eq!(vm.fault(), None);
+    }
+
+    #[test]
+    fn host_reads_mapped_memory_independently_of_guest_permissions() {
+        let mut memory = Memory::new();
+        load(&mut memory, -2, 2, W, &[1, -1]);
+        load(&mut memory, 0, 2, X, &[0, 1]);
+        let mut vm = Vm::new(memory, PC);
+        vm.memory_mut().write_trit(-2, -1).unwrap();
+        assert_eq!(vm.inspect_memory(-2, 4), Ok(vec![-1, -1, 0, 1]));
+        assert_eq!(
+            vm.memory().read_trit(-2),
+            Err(MemoryError::AccessViolation(-2))
+        );
+        assert_eq!(
+            vm.inspect_memory(-2, 5),
+            Err(MemoryError::UnmappedMemory(2))
+        );
+        assert_eq!(vm.inspect_memory(0, 0), Err(MemoryError::InvalidLength(0)));
+        assert_eq!(
+            vm.inspect_memory(i128::from(H), 2),
+            Err(MemoryError::AddressOverflow(i128::from(H) + 1))
+        );
+    }
+}
