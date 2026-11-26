@@ -18,9 +18,21 @@ use crate::vm::{Controller, ExecState, Fault, FaultDetail, FaultKind, PendingJoi
 pub(crate) enum Control {
     Continue(i64),
     Halt,
-    SetFp { fp: i64, next_pc: i64 },
-    Spawn { target: i64, fp: i64, next_pc: i64 },
+    SetFp {
+        fp: i64,
+        next_pc: i64,
+    },
+    Spawn {
+        target: i64,
+        fp: i64,
+        next_pc: i64,
+    },
     BlockJoin(PendingJoin),
+    Syscall {
+        resp_addr: i64,
+        req: [i64; 5],
+        next_pc: i64,
+    },
 }
 
 pub(crate) struct Plan {
@@ -267,7 +279,10 @@ pub(crate) fn plan(
         read_banks: planner.read_banks.unwrap_or_default(),
         write_banks,
         writes_exec_region,
-        is_lifecycle: matches!(instruction.opcode, Opcode::SPAWN | Opcode::JOIN),
+        is_lifecycle: matches!(
+            instruction.opcode,
+            Opcode::SPAWN | Opcode::JOIN | Opcode::SYSCALL
+        ),
     })
 }
 
@@ -322,6 +337,26 @@ impl Planner<'_> {
             (HALT, []) => return Ok(Control::Halt),
             (TRAP, [Immediate(code)]) => {
                 return Err(self.fault(FaultKind::SoftwareTrap, Some(FaultDetail::TrapCode(*code))));
+            }
+            (SYSCALL, [Addr(resp), Addr(req)]) => {
+                let resp_span = Span::new(self.address(*resp)?, Int(Width::W27), 3);
+                let req_span = Span::new(self.address(*req)?, Int(Width::W27), 5);
+                self.check(resp_span, AccessKind::Write)?;
+                self.check(req_span, AccessKind::Read)?;
+                let next_pc = self.next_pc()?;
+                let mut memory = MemoryAccess::Exclusive(self.memory);
+                let words = [
+                    req_span.read(&mut memory, 0),
+                    req_span.read(&mut memory, 1),
+                    req_span.read(&mut memory, 2),
+                    req_span.read(&mut memory, 3),
+                    req_span.read(&mut memory, 4),
+                ];
+                return Ok(Control::Syscall {
+                    resp_addr: resp_span.start,
+                    req: words,
+                    next_pc,
+                });
             }
             (CAS, [Addr(dold), Addr(dstatus), Addr(a), Addr(e), Addr(v)]) => {
                 let dold = Span::scalar(self.address(*dold)?, Width::W27);
@@ -787,8 +822,8 @@ fn access_layout(opcode: Opcode) -> (usize, &'static [Extent]) {
         ITOF => (1, &[Vector, Integer(Width::W27)]),
         FTOI => (1, &[Integer(Width::W27), Vector]),
         FCVT => (1, &[ConvertedFloat, Vector]),
-        JMP | JAL | BR3 | BRS | BRCMP | NOP | HALT | TRAP | CAS | XCHG | SPAWN | JOIN | GETFP
-        | SETFP | CID | YIELD => {
+        JMP | JAL | BR3 | BRS | BRCMP | NOP | HALT | TRAP | SYSCALL | CAS | XCHG | SPAWN | JOIN
+        | GETFP | SETFP | CID | YIELD => {
             unreachable!("control instruction has no data access layout")
         }
     }

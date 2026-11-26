@@ -3,8 +3,9 @@
 use crate::worker_pool::{Task, WorkerPool};
 use std::sync::Arc;
 
-use crate::core::{Trit, H};
-use crate::memory::{AccessKind, Memory, MemoryError};
+use crate::core::{self, Trit, Width, H};
+use crate::host::{ClockId, Host, MemoryHost, OpenFlags, SeekWhence, SysError};
+use crate::memory::{AccessKind, Memory, MemoryError, Permissions};
 use crate::tcim::{self, Control, MemoryAccess};
 use crate::tef::{TefError, TefProgram};
 
@@ -138,6 +139,7 @@ impl Controller {
 
 pub struct Vm {
     memory: Arc<Memory>,
+    host: Box<dyn Host>,
     pool: WorkerPool,
     single_runs: u64,
     controllers: Vec<Controller>,
@@ -145,6 +147,8 @@ pub struct Vm {
     cursor: usize,
     parallel_batches: u64,
     largest_batch: usize,
+    exit_code: Option<i64>,
+    syscalls_executed: u64,
 }
 
 impl Vm {
@@ -152,13 +156,24 @@ impl Vm {
         program.load_vm()
     }
 
+    pub fn load_with_host(program: &TefProgram, host: Box<dyn Host>) -> Result<Self, TefError> {
+        let mut vm = program.load_vm()?;
+        vm.host = host;
+        Ok(vm)
+    }
+
     pub fn new(memory: Memory, entry: i64) -> Self {
         Self::with_schedule_mode(memory, entry, ScheduleMode::default())
     }
 
     pub fn with_schedule_mode(memory: Memory, entry: i64, mode: ScheduleMode) -> Self {
+        Self::with_host(memory, entry, mode, Box::new(MemoryHost::new()))
+    }
+
+    pub fn with_host(memory: Memory, entry: i64, mode: ScheduleMode, host: Box<dyn Host>) -> Self {
         Self {
             memory: Arc::new(memory),
+            host,
             pool: WorkerPool::default(),
             single_runs: 0,
             controllers: vec![Controller::new(0, entry, 0)],
@@ -166,7 +181,29 @@ impl Vm {
             cursor: 0,
             parallel_batches: 0,
             largest_batch: 0,
+            exit_code: None,
+            syscalls_executed: 0,
         }
+    }
+
+    pub fn set_host(&mut self, host: Box<dyn Host>) {
+        self.host = host;
+    }
+
+    pub fn host(&self) -> &dyn Host {
+        &*self.host
+    }
+
+    pub fn host_mut(&mut self) -> &mut dyn Host {
+        &mut *self.host
+    }
+
+    pub fn exit_code(&self) -> Option<i64> {
+        self.exit_code
+    }
+
+    pub fn syscalls_executed(&self) -> u64 {
+        self.syscalls_executed
     }
 
     pub fn schedule_mode(&self) -> ScheduleMode {
@@ -281,10 +318,290 @@ impl Vm {
                 self.controllers.push(Controller::new(id, target, fp));
             }
             Ok(Control::BlockJoin(join)) => controller.joining = Some(join),
+            Ok(Control::Syscall { .. }) => {
+                unreachable!("SYSCALL executes through execute_serial")
+            }
             Ok(Control::Halt) => controller.exec = ExecState::Halted,
             Err(fault) => controller.fail(fault),
         }
         self.controllers[index].exec != ExecState::Running
+    }
+
+    fn execute_syscall(&mut self, index: usize, resp_addr: i64, req: [i64; 5], next_pc: i64) {
+        self.syscalls_executed += 1;
+        let [nr, a0, a1, a2, a3] = req;
+        if nr == 0 {
+            // SYS_EXIT: terminate all non-terminated controllers immediately; preserve faulted ones.
+            self.exit_code = Some(a0);
+            for controller in &mut self.controllers {
+                if controller.exec == ExecState::Running {
+                    controller.exec = ExecState::Halted;
+                    controller.joining = None;
+                }
+            }
+            return;
+        }
+        let result = self.dispatch_syscall(resp_addr, nr, [a0, a1, a2, a3]);
+        let (status, r0, r1) = match result {
+            Ok((r0, r1)) => (0, r0, r1),
+            Err(error) => (error.code(), 0, 0),
+        };
+        let memory = self.memory_mut();
+        memory
+            .write_int_unchecked(resp_addr, Width::W27, status)
+            .expect("status fits W27");
+        memory
+            .write_int_unchecked(resp_addr + 27, Width::W27, r0)
+            .expect("r0 fits W27");
+        memory
+            .write_int_unchecked(resp_addr + 54, Width::W27, r1)
+            .expect("r1 fits W27");
+        self.controllers[index].pc = next_pc;
+    }
+
+    fn ranges_overlap(a_start: i128, a_len: i128, b_start: i128, b_len: i128) -> bool {
+        a_len > 0 && b_len > 0 && a_start < b_start + b_len && b_start < a_start + a_len
+    }
+
+    fn dispatch_syscall(
+        &mut self,
+        resp_addr: i64,
+        nr: i64,
+        args: [i64; 4],
+    ) -> Result<(i64, i64), SysError> {
+        let [a0, a1, a2, a3] = args;
+        let resp_start = i128::from(resp_addr);
+        match nr {
+            // 1 SYS_CLOCK(clock_id)
+            1 => {
+                let id = ClockId::from_word(a0)?;
+                let ts = self.host.clock(id)?;
+                Ok((ts.sec, ts.subsec_ns))
+            }
+            // 2 SYS_ARGC()
+            2 => {
+                let argc = self
+                    .host
+                    .argc_override()
+                    .unwrap_or(self.host.args().len() as i128);
+                if argc < 0 || argc > i128::from(H) {
+                    return Err(SysError::Eoverflow);
+                }
+                Ok((argc as i64, 0))
+            }
+            // 3 SYS_ARGV(index, buf, cap)
+            3 => {
+                if a2 < 0 {
+                    return Err(SysError::Einval);
+                }
+                let argc = self
+                    .host
+                    .argc_override()
+                    .unwrap_or(self.host.args().len() as i128);
+                if a0 < 0 || i128::from(a0) >= argc {
+                    return Err(SysError::Einval);
+                }
+                let idx = usize::try_from(a0).map_err(|_| SysError::Einval)?;
+                let total = self.host.argv_len_override(idx).unwrap_or_else(|| {
+                    self.host.args().get(idx).map_or(0, |arg| arg.len() as i128)
+                });
+                if total < 0 || total > i128::from(H) {
+                    return Err(SysError::Eoverflow);
+                }
+                let written = total.min(i128::from(a2));
+                if written > 0 {
+                    let trit_len = written * 9;
+                    self.memory
+                        .check_range(i128::from(a1), trit_len, AccessKind::Write)
+                        .map_err(|_| SysError::Efault)?;
+                    if Self::ranges_overlap(i128::from(a1), trit_len, resp_start, 81) {
+                        return Err(SysError::Einval);
+                    }
+                    let bytes = self.host.args()[idx].as_bytes()[..written as usize].to_vec();
+                    let memory = self.memory_mut();
+                    for (i, byte) in bytes.into_iter().enumerate() {
+                        memory
+                            .write_int_unchecked(a1 + (i as i64) * 9, Width::W9, i64::from(byte))
+                            .expect("u8 fits W9");
+                    }
+                }
+                Ok((written as i64, total as i64))
+            }
+            // 9 SYS_READ(fd, buf, count, mode)
+            9 => {
+                let (fd, buf, count, mode) = (a0, a1, a2, a3);
+                if count < 0 || !matches!(mode, 0 | 1) {
+                    return Err(SysError::Einval);
+                }
+                if mode == 1 && count % 5 != 0 {
+                    return Err(SysError::Einval);
+                }
+                let trit_len = if mode == 0 {
+                    i128::from(count) * 9
+                } else {
+                    i128::from(count)
+                };
+                let byte_len = if mode == 0 { count } else { count / 5 };
+                if count > 0 {
+                    self.memory
+                        .check_range(i128::from(buf), trit_len, AccessKind::Write)
+                        .map_err(|_| SysError::Efault)?;
+                    if Self::ranges_overlap(i128::from(buf), trit_len, resp_start, 81) {
+                        return Err(SysError::Einval);
+                    }
+                }
+                let cap = usize::try_from(byte_len).map_err(|_| SysError::Enomem)?;
+                let mut raw = vec![0u8; cap];
+                let read_bytes = self.host.read(fd, &mut raw)?;
+                if mode == 0 {
+                    let memory = self.memory_mut();
+                    for (i, &byte) in raw[..read_bytes].iter().enumerate() {
+                        memory
+                            .write_int_unchecked(buf + (i as i64) * 9, Width::W9, i64::from(byte))
+                            .expect("u8 fits W9");
+                    }
+                    Ok((read_bytes as i64, 0))
+                } else {
+                    let mut trits = Vec::with_capacity(read_bytes * 5);
+                    for &byte in &raw[..read_bytes] {
+                        let block = core::unpack_5trits(byte).map_err(|_| SysError::Eio)?;
+                        trits.extend_from_slice(&block);
+                    }
+                    if !trits.is_empty() {
+                        self.memory_mut().write_trits_unchecked(buf, &trits);
+                    }
+                    Ok(((read_bytes * 5) as i64, 0))
+                }
+            }
+            // 10 SYS_WRITE(fd, buf, count, mode)
+            10 => {
+                let (fd, buf, count, mode) = (a0, a1, a2, a3);
+                if count < 0 || !matches!(mode, 0 | 1) {
+                    return Err(SysError::Einval);
+                }
+                if mode == 1 && count % 5 != 0 {
+                    return Err(SysError::Einval);
+                }
+                let trit_len = if mode == 0 {
+                    i128::from(count) * 9
+                } else {
+                    i128::from(count)
+                };
+                if count > 0 {
+                    self.memory
+                        .check_range(i128::from(buf), trit_len, AccessKind::Read)
+                        .map_err(|_| SysError::Efault)?;
+                }
+                let raw = if count == 0 {
+                    Vec::new()
+                } else if mode == 0 {
+                    let n = usize::try_from(count).map_err(|_| SysError::Enomem)?;
+                    let mut bytes = Vec::with_capacity(n);
+                    let memory = self.memory_mut();
+                    for i in 0..n {
+                        let val =
+                            memory.read_int_exclusive_unchecked(buf + (i as i64) * 9, Width::W9);
+                        if !(0..=255).contains(&val) {
+                            return Err(SysError::Einval);
+                        }
+                        bytes.push(val as u8);
+                    }
+                    bytes
+                } else {
+                    let n = usize::try_from(count).map_err(|_| SysError::Enomem)?;
+                    let mut trits = vec![0; n];
+                    self.memory_mut()
+                        .read_trits_into_exclusive_unchecked(buf, &mut trits);
+                    trits
+                        .as_chunks::<5>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(core::pack_5trits)
+                        .collect()
+                };
+                let written_bytes = self.host.write(fd, &raw)?;
+                if mode == 0 {
+                    Ok((written_bytes as i64, 0))
+                } else {
+                    Ok(((written_bytes * 5) as i64, 0))
+                }
+            }
+            // 11 SYS_OPEN(path_buf, path_len, flags, dir_id)
+            11 => {
+                let (path_buf, path_len, flag_word, dir_id) = (a0, a1, a2, a3);
+                if path_len < 1 {
+                    return Err(SysError::Einval);
+                }
+                let flags = OpenFlags::from_word(flag_word)?;
+                let trit_len = i128::from(path_len) * 9;
+                self.memory
+                    .check_range(i128::from(path_buf), trit_len, AccessKind::Read)
+                    .map_err(|_| SysError::Efault)?;
+                let n = usize::try_from(path_len).map_err(|_| SysError::Enomem)?;
+                let mut bytes = Vec::with_capacity(n);
+                let memory = self.memory_mut();
+                for i in 0..n {
+                    let val =
+                        memory.read_int_exclusive_unchecked(path_buf + (i as i64) * 9, Width::W9);
+                    if !(0..=255).contains(&val) {
+                        return Err(SysError::Einval);
+                    }
+                    bytes.push(val as u8);
+                }
+                let path = String::from_utf8(bytes).map_err(|_| SysError::Einval)?;
+                let fd = self.host.open(dir_id, &path, flags)?;
+                Ok((fd, 0))
+            }
+            // 12 SYS_CLOSE(fd)
+            12 => {
+                self.host.close(a0)?;
+                Ok((0, 0))
+            }
+            // 13 SYS_SEEK(fd, offset_bytes, whence)
+            13 => {
+                let whence = SeekWhence::from_word(a2)?;
+                let pos = self.host.seek(a0, a1, whence)?;
+                Ok((pos, 0))
+            }
+            // 14 SYS_STAT(fd)
+            14 => {
+                let stat = self.host.stat(a0)?;
+                Ok((stat.size, stat.kind as i64))
+            }
+            // 18 SYS_MEM_MAP(hint, len, perms, flags)
+            18 => {
+                let perms = Permissions::from_syscall_word(a2).ok_or(SysError::Einval)?;
+                let fixed = match a3 {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(SysError::Einval),
+                };
+                let addr = self.memory_mut().map_region(a0, a1, perms, fixed)?;
+                Ok((addr, 0))
+            }
+            // 19 SYS_MEM_UNMAP(addr, len)
+            19 => {
+                if a1 >= 1 && Self::ranges_overlap(i128::from(a0), i128::from(a1), resp_start, 81) {
+                    return Err(SysError::Einval);
+                }
+                self.memory_mut().unmap_region(a0, a1)?;
+                Ok((0, 0))
+            }
+            // 20 SYS_MEM_PROTECT(addr, len, perms)
+            20 => {
+                let perms = Permissions::from_syscall_word(a2).ok_or(SysError::Einval)?;
+                if !perms.write
+                    && a1 >= 1
+                    && Self::ranges_overlap(i128::from(a0), i128::from(a1), resp_start, 81)
+                {
+                    return Err(SysError::Einval);
+                }
+                self.memory_mut().protect_region(a0, a1, perms)?;
+                Ok((0, 0))
+            }
+            _ => Err(SysError::Enosys),
+        }
     }
 
     fn wake_joiners(&mut self) {
@@ -375,7 +692,14 @@ impl Vm {
             plan.commit(MemoryAccess::Exclusive(self.memory_mut()));
             plan.control
         });
-        if self.apply_control(index, control) {
+        if let Ok(Control::Syscall {
+            resp_addr,
+            req,
+            next_pc,
+        }) = control
+        {
+            self.execute_syscall(index, resp_addr, req, next_pc);
+        } else if self.apply_control(index, control) {
             self.wake_joiners();
         }
         self.cursor = (index + 1) % self.controllers.len();

@@ -59,7 +59,7 @@ macro_rules! define_opcodes {
             $($($extension,)*)*
         }
 
-        pub static OPCODE_SPECS: [OpcodeSpec; 60] = [
+        pub static OPCODE_SPECS: [OpcodeSpec; 61] = [
             $(OpcodeSpec {
                 opcode: Opcode::$name,
                 mnemonic: stringify!($name),
@@ -149,6 +149,7 @@ define_opcodes! {
     NOP = 72, System, false, [];
     HALT = 73, System, false, [];
     TRAP = 74, System, false, [I27];
+    SYSCALL = 75, System, false, [A, A];
     @Float = FLOAT_OPCODE_ID {
         FADD = 0, [A, A, A, Q];
         FSUB = 1, [A, A, A, Q];
@@ -548,7 +549,7 @@ mod tests {
                 63,
                 "JMP:j JAL:aj BR3:attt BRS:ATTT BRCMP:AATTT",
             ),
-            (System, 72, "NOP: HALT: TRAP:i"),
+            (System, 72, "NOP: HALT: TRAP:i SYSCALL:aa"),
         ];
         let mut checked = 0;
         let addresses = address_forms();
@@ -627,7 +628,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(checked, 40);
+        assert_eq!(checked, 41);
     }
 
     #[test]
@@ -696,7 +697,7 @@ mod tests {
                 reserved += 1;
             }
         }
-        assert_eq!(reserved, 39);
+        assert_eq!(reserved, 38);
         assert_eq!(Opcode::from_id(CONCURRENCY_OPCODE_ID), None);
         assert_eq!(Opcode::from_id(80), None);
         for spec in OPCODE_SPECS.iter().filter(|spec| spec.subop.is_none()) {
@@ -812,7 +813,7 @@ mod tests {
             (AddrDesc::IndirectPcRelative27(-12), 2, -12),
             (AddrDesc::Absolute27(H), -4, H),
         ];
-        assert_eq!(OPCODE_SPECS.len(), 60);
+        assert_eq!(OPCODE_SPECS.len(), 61);
         assert_eq!(
             OPCODE_SPECS
                 .iter()

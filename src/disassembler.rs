@@ -197,7 +197,7 @@ mod tests {
                 .iter()
                 .filter(|spec| spec.subop.is_none())
                 .count(),
-            40
+            41
         );
         for spec in OPCODE_SPECS {
             use InstructionMode::{Float, Int};

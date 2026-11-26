@@ -9,6 +9,10 @@ use crate::core::{
     encode_balanced_into, validate_trit, CoreError, Trit, Width, BANK_SIZE, H, N,
     PACKED_BANK_BYTES, ZERO_PACKED_BYTE,
 };
+use crate::host::SysError;
+
+/// Preferred starting address (`+3^18`) for `SYS_MEM_MAP(MAP_ANY)`.
+pub const DYNAMIC_MAP_BASE: i64 = 387_420_489;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Permissions {
@@ -42,6 +46,30 @@ impl Permissions {
             AccessKind::Write => self.write,
             AccessKind::Exec => self.exec,
         }
+    }
+
+    /// Decodes the P2 3-trit syscall permission word `r + 3*w + 9*x` (`r,w,x in {0,1}`).
+    pub fn from_syscall_word(mut word: i64) -> Option<Self> {
+        if word < 0 {
+            return None;
+        }
+        let mut bits = [false; 3];
+        for slot in &mut bits {
+            let digit = word % 3;
+            if digit > 1 {
+                return None;
+            }
+            *slot = digit == 1;
+            word /= 3;
+        }
+        if word != 0 {
+            return None;
+        }
+        Some(Self {
+            read: bits[0],
+            write: bits[1],
+            exec: bits[2],
+        })
     }
 }
 
@@ -208,6 +236,29 @@ impl PackedBank {
         assert!(end <= BANK_SIZE as usize / 5);
         start..end
     }
+
+    fn zero_range(&mut self, mut offset: usize, mut len: usize) {
+        assert!(offset <= BANK_SIZE as usize && len <= BANK_SIZE as usize - offset);
+        while !offset.is_multiple_of(5) && len > 0 {
+            self.set(offset, 0);
+            offset += 1;
+            len -= 1;
+        }
+        let max_full = (BANK_SIZE as usize / 5) * 5;
+        let aligned_end = (offset + len).min(max_full);
+        let full_bytes = aligned_end.saturating_sub(offset) / 5;
+        if full_bytes > 0 {
+            let range = Self::block_range(offset, full_bytes);
+            self.bytes[range].fill(ZERO_PACKED_BYTE);
+            offset += full_bytes * 5;
+            len -= full_bytes * 5;
+        }
+        while len > 0 {
+            self.set(offset, 0);
+            offset += 1;
+            len -= 1;
+        }
+    }
 }
 
 const BANK_SHARDS: usize = 64;
@@ -260,6 +311,233 @@ impl Memory {
             }
         }
         self.regions.insert(index, region);
+        Ok(())
+    }
+
+    fn valid_syscall_range(addr: i64, len: i64) -> bool {
+        if len < 1 {
+            return false;
+        }
+        let start = i128::from(addr);
+        let end = start + i128::from(len);
+        start >= -i128::from(H) && end <= i128::from(H) + 1
+    }
+
+    fn is_fully_mapped(&self, start: i64, len: i64) -> bool {
+        let end = start + len;
+        let index = self.regions.partition_point(|region| region.end() <= start);
+        let mut cursor = start;
+        for region in &self.regions[index..] {
+            if region.start > cursor {
+                return false;
+            }
+            cursor = region.end();
+            if cursor >= end {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn find_gap(&self, window_start: i64, window_end: i64, len: i64) -> Option<i64> {
+        if window_end - window_start < len {
+            return None;
+        }
+        let mut cursor = window_start;
+        let index = self
+            .regions
+            .partition_point(|region| region.end() <= cursor);
+        for region in &self.regions[index..] {
+            if region.start >= window_end {
+                break;
+            }
+            if region.start > cursor && region.start - cursor >= len {
+                return Some(cursor);
+            }
+            cursor = cursor.max(region.end());
+            if cursor >= window_end {
+                return None;
+            }
+        }
+        (window_end - cursor >= len).then_some(cursor)
+    }
+
+    fn coalesce_regions(&mut self) {
+        let mut write = 0;
+        for read in 0..self.regions.len() {
+            let region = self.regions[read];
+            if write > 0 {
+                let prev = &mut self.regions[write - 1];
+                if prev.end() == region.start && prev.perms == region.perms {
+                    prev.len += region.len;
+                    continue;
+                }
+            }
+            self.regions[write] = region;
+            write += 1;
+        }
+        self.regions.truncate(write);
+    }
+
+    /// Dynamically maps a new zero-initialized sparse region (`SYS_MEM_MAP`).
+    pub fn map_region(
+        &mut self,
+        hint: i64,
+        len: i64,
+        perms: Permissions,
+        fixed: bool,
+    ) -> Result<i64, SysError> {
+        if len < 1 {
+            return Err(SysError::Einval);
+        }
+        let start = if fixed {
+            if !Self::valid_syscall_range(hint, len) {
+                return Err(SysError::Einval);
+            }
+            let end = hint + len;
+            let index = self.regions.partition_point(|region| region.end() <= hint);
+            if self
+                .regions
+                .get(index)
+                .is_some_and(|region| region.start < end)
+            {
+                return Err(SysError::Eacces);
+            }
+            hint
+        } else {
+            // MAP_ANY never includes ATI NULL (-H).
+            if i128::from(len) > i128::from(H) * 2 {
+                return Err(SysError::Enomem);
+            }
+            self.find_gap(DYNAMIC_MAP_BASE, H + 1, len)
+                .or_else(|| self.find_gap(-H + 1, H + 1, len))
+                .ok_or(SysError::Enomem)?
+        };
+        let index = self.regions.partition_point(|region| region.start < start);
+        self.regions
+            .insert(index, MemoryRegion { start, len, perms });
+        Ok(start)
+    }
+
+    /// Dynamically unmaps an exact mapped subrange and clears/reclaims underlying Banks (`SYS_MEM_UNMAP`).
+    pub fn unmap_region(&mut self, addr: i64, len: i64) -> Result<(), SysError> {
+        if !Self::valid_syscall_range(addr, len) || !self.is_fully_mapped(addr, len) {
+            return Err(SysError::Einval);
+        }
+        let end = addr + len;
+        let mut updated = Vec::with_capacity(self.regions.len() + 1);
+        for &region in &self.regions {
+            if region.end() <= addr || region.start >= end {
+                updated.push(region);
+                continue;
+            }
+            if region.start < addr {
+                updated.push(MemoryRegion {
+                    start: region.start,
+                    len: addr - region.start,
+                    perms: region.perms,
+                });
+            }
+            if region.end() > end {
+                updated.push(MemoryRegion {
+                    start: end,
+                    len: region.end() - end,
+                    perms: region.perms,
+                });
+            }
+        }
+        self.regions = updated;
+
+        for bank_id in Self::bank_range(addr, len) {
+            let bank_start = -H + bank_id * BANK_SIZE;
+            let bank_end = bank_start + BANK_SIZE;
+            let idx = self
+                .regions
+                .partition_point(|region| region.end() <= bank_start);
+            let still_mapped = self
+                .regions
+                .get(idx)
+                .is_some_and(|region| region.start < bank_end);
+            if !still_mapped {
+                self.shard_mut(bank_id)
+                    .banks
+                    .get_mut()
+                    .unwrap()
+                    .remove(&bank_id);
+            } else if let Some(bank) = self.exclusive_bank(bank_id, false) {
+                let clear_start = addr.max(bank_start);
+                let clear_end = end.min(bank_end);
+                bank.zero_range(
+                    (clear_start - bank_start) as usize,
+                    (clear_end - clear_start) as usize,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Dynamically updates permissions for an exact mapped subrange (`SYS_MEM_PROTECT`).
+    pub fn protect_region(
+        &mut self,
+        addr: i64,
+        len: i64,
+        perms: Permissions,
+    ) -> Result<(), SysError> {
+        if !Self::valid_syscall_range(addr, len) || !self.is_fully_mapped(addr, len) {
+            return Err(SysError::Einval);
+        }
+        let end = addr + len;
+        let mut updated = Vec::with_capacity(self.regions.len() + 2);
+        let mut inserted = false;
+        for &region in &self.regions {
+            if region.end() <= addr {
+                updated.push(region);
+                continue;
+            }
+            if region.start >= end {
+                if !inserted {
+                    updated.push(MemoryRegion {
+                        start: addr,
+                        len,
+                        perms,
+                    });
+                    inserted = true;
+                }
+                updated.push(region);
+                continue;
+            }
+            if region.start < addr {
+                updated.push(MemoryRegion {
+                    start: region.start,
+                    len: addr - region.start,
+                    perms: region.perms,
+                });
+            }
+            if !inserted {
+                updated.push(MemoryRegion {
+                    start: addr,
+                    len,
+                    perms,
+                });
+                inserted = true;
+            }
+            if region.end() > end {
+                updated.push(MemoryRegion {
+                    start: end,
+                    len: region.end() - end,
+                    perms: region.perms,
+                });
+            }
+        }
+        if !inserted {
+            updated.push(MemoryRegion {
+                start: addr,
+                len,
+                perms,
+            });
+        }
+        self.regions = updated;
+        self.coalesce_regions();
         Ok(())
     }
 

@@ -3,20 +3,22 @@
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use crate::assembler::assemble_to_bytes;
 use crate::core::decode_balanced_int;
 use crate::disassembler::{disassemble_bytes, trit_chars};
+use crate::host::{MountedDir, StdHost};
 use crate::tef::TefProgram;
-use crate::vm::{ExecState, Fault, FaultDetail, ScheduleMode};
+use crate::vm::{ExecState, Fault, FaultDetail, ScheduleMode, Vm};
 
 const HELP: &str = "\
 Usage:
   btvm assemble <input.tasm> -o <output.tef>
   btvm disassemble <input.tef> -o <output.tasm>
-  btvm run <input.tef> [--schedule <round-robin|parallel>] [--memory <address>:<length>]...
+  btvm run <input.tef> [--schedule <round-robin|parallel>] [--dir <path>]... [--ro-dir <path>]... [--memory <address>:<length>]... [-- <prog_args>...]
   btvm --help
 ";
 
@@ -31,6 +33,22 @@ struct Options {
     output: Option<PathBuf>,
     memory: Vec<(i128, usize)>,
     schedule: ScheduleMode,
+    dirs: Vec<(PathBuf, bool)>,
+    prog_args: Vec<String>,
+}
+
+#[derive(Clone, Default)]
+struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
+
+impl Write for SharedBuffer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 impl Command {
@@ -48,7 +66,15 @@ impl Command {
         let mut output = None;
         let mut memory = Vec::new();
         let mut schedule = None;
+        let mut dirs = Vec::new();
+        let mut prog_args = Vec::new();
         while let Some(arg) = args.next() {
+            if matches!(self, Self::Run) && arg == "--" {
+                for rest in args {
+                    prog_args.push(rest.to_string_lossy().into_owned());
+                }
+                break;
+            }
             match arg.to_str() {
                 Some("-o") if !matches!(self, Self::Run) => {
                     if output.is_some() {
@@ -63,6 +89,20 @@ impl Command {
                 Some("--memory") if matches!(self, Self::Run) => {
                     let range = args.next().ok_or("--memory requires <address>:<length>")?;
                     memory.push(parse_range(&range)?);
+                }
+                Some("--dir") if matches!(self, Self::Run) => {
+                    let path = args
+                        .next()
+                        .filter(|path| !looks_like_option(path))
+                        .ok_or("--dir requires a directory path")?;
+                    dirs.push((PathBuf::from(path), false));
+                }
+                Some("--ro-dir") if matches!(self, Self::Run) => {
+                    let path = args
+                        .next()
+                        .filter(|path| !looks_like_option(path))
+                        .ok_or("--ro-dir requires a directory path")?;
+                    dirs.push((PathBuf::from(path), true));
                 }
                 Some("--schedule") if matches!(self, Self::Run) => {
                     if schedule.is_some() {
@@ -90,20 +130,26 @@ impl Command {
             output,
             memory,
             schedule: schedule.unwrap_or_default(),
+            dirs,
+            prog_args,
         })
     }
 
     fn execute(
         &self,
         options: Options,
+        stdin: Option<Box<dyn Read>>,
         out: &mut dyn Write,
         err: &mut dyn Write,
+        live_stdio: bool,
     ) -> Result<i32, Box<dyn Error>> {
         let Options {
             input,
             output,
             memory,
             schedule,
+            dirs,
+            prog_args,
         } = options;
         match self {
             Self::Assemble => {
@@ -118,54 +164,122 @@ impl Command {
             }
             Self::Run => {
                 let program = TefProgram::from_bytes(&read_file(&input)?)?;
-                let mut vm = program.load_vm()?;
+                let mut mounted = Vec::with_capacity(dirs.len());
+                for (path, read_only) in dirs {
+                    let dir = MountedDir::open(&path, read_only)
+                        .map_err(|e| file_error("open directory", &path, e))?;
+                    mounted.push(dir);
+                }
+                let guest_out = SharedBuffer::default();
+                let guest_err = SharedBuffer::default();
+                let host = if live_stdio {
+                    StdHost::stdio(mounted, prog_args)
+                } else {
+                    StdHost::new(
+                        stdin.unwrap_or_else(|| Box::new(io::empty())),
+                        Box::new(guest_out.clone()),
+                        Box::new(guest_err.clone()),
+                        mounted,
+                        prog_args,
+                    )
+                };
+                let mut vm = Vm::load_with_host(&program, Box::new(host))?;
                 vm.set_schedule_mode(schedule);
                 let state = vm.run();
-                writeln!(out, "PC={}", vm.pc())?;
-                writeln!(out, "EXEC={} ({state:?})", exec_number(state))?;
-                if let Some(fault) = vm.fault() {
-                    write_fault(out, fault)?;
-                    writeln!(out)?;
+                if !live_stdio {
+                    out.write_all(&guest_out.0.lock().unwrap())?;
+                    err.write_all(&guest_err.0.lock().unwrap())?;
                 }
-                if vm.controllers().len() > 1 {
-                    for controller in vm.controllers() {
-                        let state = controller.exec_state();
-                        write!(
-                            out,
-                            "Controller {}: PC={} EXEC={} ({state:?})",
-                            controller.id(),
-                            controller.pc(),
-                            exec_number(state)
-                        )?;
-                        if let Some(fault) = controller.fault() {
-                            write!(out, " ")?;
-                            write_fault(out, fault)?;
-                        }
-                        writeln!(out)?;
+                let used_syscall = vm.syscalls_executed() > 0;
+                // Keep Guest stdout strictly free of VM diagnostics when SYSCALL is used.
+                let mut memory_failed = false;
+                if used_syscall {
+                    if vm.any_faulted() {
+                        write_diagnostics(err, &vm, state)?;
                     }
-                }
-                let mut failed = vm.any_faulted();
-                for (address, length) in memory {
-                    match vm.inspect_memory(address, length) {
-                        Ok(trits) => {
-                            let end = address + length as i128 - 1;
-                            let sequence: String = trit_chars(&trits).collect();
-                            write!(out, "Memory [{address}..={end}]: {sequence}")?;
-                            if let Ok(value) = decode_balanced_int(&trits) {
-                                write!(out, " (value={value})")?;
-                            }
-                            writeln!(out)?;
+                    for (address, length) in memory {
+                        if !write_memory_view(err, None, &vm, address, length)? {
+                            memory_failed = true;
                         }
-                        Err(error) => {
-                            writeln!(err, "btvm: --memory {address}:{length}: {error}")?;
-                            failed = true;
+                    }
+                } else {
+                    write_diagnostics(out, &vm, state)?;
+                    for (address, length) in memory {
+                        if !write_memory_view(out, Some(err), &vm, address, length)? {
+                            memory_failed = true;
                         }
                     }
                 }
-                return Ok(i32::from(failed));
+                if let Some(code) = vm.exit_code() {
+                    if code == 0 {
+                        return Ok(i32::from(memory_failed));
+                    }
+                    let mapped = (code & 0xFF) as i32;
+                    return Ok(if mapped == 0 { 1 } else { mapped });
+                }
+                return Ok(i32::from(vm.any_faulted() || memory_failed));
             }
         }
         Ok(0)
+    }
+}
+
+fn write_diagnostics(out: &mut dyn Write, vm: &Vm, state: ExecState) -> io::Result<()> {
+    writeln!(out, "PC={}", vm.pc())?;
+    writeln!(out, "EXEC={} ({state:?})", exec_number(state))?;
+    if let Some(code) = vm.exit_code() {
+        writeln!(out, "ExitCode={code}")?;
+    }
+    if let Some(fault) = vm.fault() {
+        write_fault(out, fault)?;
+        writeln!(out)?;
+    }
+    if vm.controllers().len() > 1 {
+        for controller in vm.controllers() {
+            let state = controller.exec_state();
+            write!(
+                out,
+                "Controller {}: PC={} EXEC={} ({state:?})",
+                controller.id(),
+                controller.pc(),
+                exec_number(state)
+            )?;
+            if let Some(fault) = controller.fault() {
+                write!(out, " ")?;
+                write_fault(out, fault)?;
+            }
+            writeln!(out)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_memory_view(
+    out: &mut dyn Write,
+    err: Option<&mut dyn Write>,
+    vm: &Vm,
+    address: i128,
+    length: usize,
+) -> io::Result<bool> {
+    match vm.inspect_memory(address, length) {
+        Ok(trits) => {
+            let end = address + length as i128 - 1;
+            let sequence: String = trit_chars(&trits).collect();
+            write!(out, "Memory [{address}..={end}]: {sequence}")?;
+            if let Ok(value) = decode_balanced_int(&trits) {
+                write!(out, " (value={value})")?;
+            }
+            writeln!(out)?;
+            Ok(true)
+        }
+        Err(error) => {
+            if let Some(target) = err {
+                writeln!(target, "btvm: --memory {address}:{length}: {error}")?;
+            } else {
+                writeln!(out, "btvm: --memory {address}:{length}: {error}")?;
+            }
+            Ok(false)
+        }
     }
 }
 
@@ -194,7 +308,7 @@ fn exec_number(state: ExecState) -> &'static str {
     }
 }
 
-fn write_fault(out: &mut dyn Write, fault: &Fault) -> std::io::Result<()> {
+fn write_fault(out: &mut dyn Write, fault: &Fault) -> io::Result<()> {
     write!(out, "Fault={:?} at PC={}", fault.kind, fault.pc)?;
     match fault.detail {
         Some(FaultDetail::Address(value)) => write!(out, " address={value}"),
@@ -204,7 +318,7 @@ fn write_fault(out: &mut dyn Write, fault: &Fault) -> std::io::Result<()> {
     }
 }
 
-fn file_error(action: &str, path: &Path, error: std::io::Error) -> String {
+fn file_error(action: &str, path: &Path, error: io::Error) -> String {
     format!("could not {action} '{}': {error}", path.display())
 }
 
@@ -216,6 +330,65 @@ fn write_file(path: &Path, data: impl AsRef<[u8]>) -> Result<(), String> {
     fs::write(path, data).map_err(|error| file_error("write", path, error))
 }
 
+fn parse_cli<I, S>(args: I) -> Result<Option<(Command, Options)>, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut args = args.into_iter().map(|arg| arg.as_ref().to_owned());
+    let Some(first) = args.next() else {
+        return Err(String::new());
+    };
+    if first == "--help" {
+        return Ok(None);
+    }
+    let command = Command::parse(&first)?;
+    let rest: Vec<_> = args.collect();
+    let check_help_until = if matches!(command, Command::Run) {
+        rest.iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(rest.len())
+    } else {
+        rest.len()
+    };
+    if rest[..check_help_until].iter().any(|arg| arg == "--help") {
+        return Ok(None);
+    }
+    command
+        .options(rest.into_iter())
+        .map(|options| Some((command, options)))
+}
+
+/// Runs the CLI binary connected directly to host `stdin`/`stdout`/`stderr`.
+pub fn run_cli<I, S>(args: I) -> i32
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut out = io::stdout();
+    let mut err = io::stderr();
+    match parse_cli(args) {
+        Ok(None) => i32::from(out.write_all(HELP.as_bytes()).is_err()),
+        Ok(Some((command, options))) => {
+            match command.execute(options, None, &mut out, &mut err, true) {
+                Ok(status) => status,
+                Err(error) => {
+                    let _ = writeln!(err, "btvm: {error}");
+                    1
+                }
+            }
+        }
+        Err(error) => {
+            if error.is_empty() {
+                let _ = err.write_all(HELP.as_bytes());
+            } else {
+                let _ = writeln!(err, "btvm: {error}\n{HELP}");
+            }
+            2
+        }
+    }
+}
+
 /// Runs with command-line arguments after the executable name.
 /// Returns 0 on success, 1 on execution or I/O failure, and 2 on usage errors.
 pub fn run_args<I, S>(args: I, out: &mut dyn Write, err: &mut dyn Write) -> i32
@@ -223,36 +396,38 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let mut args = args.into_iter().map(|arg| arg.as_ref().to_owned());
-    let Some(first) = args.next() else {
-        let _ = err.write_all(HELP.as_bytes());
-        return 2;
-    };
-    if first == "--help" {
-        return i32::from(out.write_all(HELP.as_bytes()).is_err());
-    }
-    let options = Command::parse(&first).and_then(|command| {
-        let args: Vec<_> = args.collect();
-        if args.iter().any(|arg| arg == "--help") {
-            return Ok(None);
+    run_args_with_stdin(args, Box::new(io::empty()), out, err)
+}
+
+/// Runs with custom injected stdin bytes in addition to output writers.
+pub fn run_args_with_stdin<I, S>(
+    args: I,
+    stdin: Box<dyn Read>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    match parse_cli(args) {
+        Ok(None) => i32::from(out.write_all(HELP.as_bytes()).is_err()),
+        Ok(Some((command, options))) => {
+            match command.execute(options, Some(stdin), out, err, false) {
+                Ok(status) => status,
+                Err(error) => {
+                    let _ = writeln!(err, "btvm: {error}");
+                    1
+                }
+            }
         }
-        command
-            .options(args.into_iter())
-            .map(|options| Some((command, options)))
-    });
-    let (command, options) = match options {
-        Ok(None) => return i32::from(out.write_all(HELP.as_bytes()).is_err()),
-        Ok(Some(parsed)) => parsed,
         Err(error) => {
-            let _ = writeln!(err, "btvm: {error}\n{HELP}");
-            return 2;
-        }
-    };
-    match command.execute(options, out, err) {
-        Ok(status) => status,
-        Err(error) => {
-            let _ = writeln!(err, "btvm: {error}");
-            1
+            if error.is_empty() {
+                let _ = err.write_all(HELP.as_bytes());
+            } else {
+                let _ = writeln!(err, "btvm: {error}\n{HELP}");
+            }
+            2
         }
     }
 }
@@ -390,6 +565,8 @@ mod tests {
             vec!["run", "input.tef", "--memory", "one:3"],
             vec!["run", "input.tef", "--memory", "1:0"],
             vec!["run", "input.tef", "--memory", "1:-2"],
+            vec!["run", "input.tef", "--dir"],
+            vec!["run", "input.tef", "--ro-dir"],
             vec!["run", "a.tef", "b.tef"],
         ] {
             let (status, out, err) = invoke(args);

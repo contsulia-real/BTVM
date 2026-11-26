@@ -1,0 +1,165 @@
+; P2 sandboxed I/O, dynamic memory, and dual-mode (9T UTF-8 + 1T packed trit) demo.
+.equ SYS_EXIT, 0
+.equ SYS_ARGC, 2
+.equ SYS_ARGV, 3
+.equ SYS_READ, 9
+.equ SYS_WRITE, 10
+.equ SYS_OPEN, 11
+.equ SYS_CLOSE, 12
+.equ SYS_SEEK, 13
+.equ SYS_STAT, 14
+.equ SYS_MEM_MAP, 18
+.equ SYS_MEM_UNMAP, 19
+
+.equ O_RW_CREATE_TRUNC, 40 ; O_READ(1) + O_WRITE(3) + O_CREATE(9) + O_TRUNC(27)
+.equ PERM_RW, 4            ; R(1) + W(3)
+.equ NULL_PTR, -3812798742493
+
+.entry main
+.segment text, 0, rx
+main:
+    ; 1. Dynamically map 2000T RW region and anchor FP at its base (ATI root frame).
+    FILL.27 [req], SYS_MEM_MAP, 1
+    FILL.27 [req+27], 0, 1
+    FILL.27 [req+54], 2000, 1
+    FILL.27 [req+81], PERM_RW, 1
+    FILL.27 [req+108], 0, 1
+    SYSCALL [resp], [req]
+    COPY [dyn_base], [resp+27], 27
+    SETFP [[dyn_base]]
+    FILL.27 [FP], NULL_PTR, 1
+    FILL.27 [FP+27], NULL_PTR, 1
+    ADD.27 [dyn_buf], [dyn_base], [off54], 1
+
+    ; 2. Read CLI argument count and arg[0].
+    FILL.27 [req], SYS_ARGC, 1
+    SYSCALL [resp], [req]
+    COPY [argc_out], [resp+27], 27
+
+    FILL.27 [req], SYS_ARGV, 1
+    FILL.27 [req+27], 0, 1
+    FILL.27 [req+54], argv_buf, 1
+    FILL.27 [req+81], 20, 1
+    SYSCALL [resp], [req]
+    COPY [argv_len], [resp+27], 27
+
+    ; 3. Open sandboxed UTF-8 text file "hello.txt", write "BTVM:" + arg[0] + "\n".
+    FILL.27 [req], SYS_OPEN, 1
+    FILL.27 [req+27], path_txt, 1
+    FILL.27 [req+54], 9, 1
+    FILL.27 [req+81], O_RW_CREATE_TRUNC, 1
+    FILL.27 [req+108], 0, 1
+    SYSCALL [resp], [req]
+    COPY [fd_txt], [resp+27], 27
+
+    FILL.27 [req], SYS_WRITE, 1
+    COPY [req+27], [fd_txt], 27
+    FILL.27 [req+54], prefix, 1
+    FILL.27 [req+81], 5, 1
+    FILL.27 [req+108], 0, 1
+    SYSCALL [resp], [req]
+
+    FILL.27 [req+54], argv_buf, 1
+    COPY [req+81], [argv_len], 27
+    SYSCALL [resp], [req]
+
+    FILL.27 [req+54], nl, 1
+    FILL.27 [req+81], 1, 1
+    SYSCALL [resp], [req]
+
+    ; 4. STAT + SEEK(0) + READ into dynamic buffer + WRITE to stdout + CLOSE.
+    FILL.27 [req], SYS_STAT, 1
+    COPY [req+27], [fd_txt], 27
+    SYSCALL [resp], [req]
+    COPY [stat_sz], [resp+27], 27
+
+    FILL.27 [req], SYS_SEEK, 1
+    COPY [req+27], [fd_txt], 27
+    FILL.27 [req+54], 0, 1
+    FILL.27 [req+81], 0, 1
+    SYSCALL [resp], [req]
+
+    FILL.27 [req], SYS_READ, 1
+    COPY [req+27], [fd_txt], 27
+    COPY [req+54], [dyn_buf], 27
+    COPY [req+81], [stat_sz], 27
+    FILL.27 [req+108], 0, 1
+    SYSCALL [resp], [req]
+
+    FILL.27 [req], SYS_WRITE, 1
+    FILL.27 [req+27], 1, 1
+    COPY [req+54], [dyn_buf], 27
+    COPY [req+81], [stat_sz], 27
+    FILL.27 [req+108], 0, 1
+    SYSCALL [resp], [req]
+
+    FILL.27 [req], SYS_CLOSE, 1
+    COPY [req+27], [fd_txt], 27
+    SYSCALL [resp], [req]
+
+    ; 5. Open "weights.trit", round-trip 15 trits (3 packed bytes) in TRIT mode (+1).
+    FILL.27 [req], SYS_OPEN, 1
+    FILL.27 [req+27], path_trit, 1
+    FILL.27 [req+54], 12, 1
+    FILL.27 [req+81], O_RW_CREATE_TRUNC, 1
+    FILL.27 [req+108], 0, 1
+    SYSCALL [resp], [req]
+    COPY [fd_trit], [resp+27], 27
+
+    FILL.27 [req], SYS_WRITE, 1
+    COPY [req+27], [fd_trit], 27
+    FILL.27 [req+54], trit_payload, 1
+    FILL.27 [req+81], 15, 1
+    FILL.27 [req+108], 1, 1
+    SYSCALL [resp], [req]
+
+    FILL.27 [req], SYS_SEEK, 1
+    COPY [req+27], [fd_trit], 27
+    FILL.27 [req+54], 0, 1
+    FILL.27 [req+81], 0, 1
+    SYSCALL [resp], [req]
+
+    FILL.27 [req], SYS_READ, 1
+    COPY [req+27], [fd_trit], 27
+    FILL.27 [req+54], trit_out, 1
+    FILL.27 [req+81], 15, 1
+    FILL.27 [req+108], 1, 1
+    SYSCALL [resp], [req]
+    COPY [trit_read_cnt], [resp+27], 27
+
+    FILL.27 [req], SYS_CLOSE, 1
+    COPY [req+27], [fd_trit], 27
+    SYSCALL [resp], [req]
+
+    ; 6. Unmap dynamic region and exit cleanly with code 0.
+    FILL.27 [req], SYS_MEM_UNMAP, 1
+    COPY [req+27], [dyn_base], 27
+    FILL.27 [req+54], 2000, 1
+    SYSCALL [resp], [req]
+
+    FILL.27 [req], SYS_EXIT, 1
+    FILL.27 [req+27], 0, 1
+    SYSCALL [resp], [req]
+    HALT
+
+.segment data, 10000, rw
+req: .reserve 135
+resp: .reserve 81
+dyn_base: .reserve 27
+dyn_buf: .reserve 27
+fd_txt: .reserve 27
+fd_trit: .reserve 27
+stat_sz: .reserve 27
+trit_read_cnt: .reserve 27
+trit_out: .reserve 15
+argc_out: .reserve 27
+argv_len: .reserve 27
+argv_buf: .reserve 180
+
+.segment ro, 14000, r
+off54: .word 54
+path_txt: .utf8 "hello.txt"
+path_trit: .utf8 "weights.trit"
+trit_payload: .trits "+-0+-00++---++0"
+prefix: .utf8 "BTVM:"
+nl: .utf8 "\n"

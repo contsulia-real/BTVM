@@ -175,3 +175,29 @@ fn ati_recursive_parallel() {
         }
     }
 }
+
+#[test]
+fn p2_sandbox_io() {
+    use btvm::host::MemoryHost;
+
+    let program = assemble_example(include_str!("../examples/p2_sandbox_io.tasm"));
+    for mode in [RoundRobin, BankParallel] {
+        let mut host = MemoryHost::new();
+        let dir = host.mount_dir(false);
+        assert_eq!(dir, 0);
+        host.set_args(vec!["ternary".into()]);
+        let mut vm = Vm::load_with_host(&program, Box::new(host)).unwrap();
+        vm.set_schedule_mode(mode);
+        assert_eq!(vm.run(), ExecState::Halted);
+        assert_eq!(vm.exit_code(), Some(0));
+        assert!(!vm.any_faulted());
+        // Verify stat_sz == 13 ("BTVM:ternary\n"), trit_read_cnt == 15, trit_out matches payload.
+        ints(&vm, 10324, 27, &[13, 15]);
+        trits(
+            &vm,
+            10378,
+            &[1, -1, 0, 1, -1, 0, 0, 1, 1, -1, -1, -1, 1, 1, 0],
+        );
+        ints(&vm, 10393, 27, &[1, 7]);
+    }
+}

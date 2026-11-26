@@ -497,7 +497,9 @@ fn each_of_the_40_tasm_instructions_has_an_observable_execution_result() {
         ("TRAP -9", 0, 0),
     ];
     assert_eq!(cases.len(), 40);
-    let p0_specs = OPCODE_SPECS.iter().filter(|spec| spec.subop.is_none());
+    let p0_specs = OPCODE_SPECS
+        .iter()
+        .filter(|spec| spec.subop.is_none() && spec.opcode != btvm::isa::Opcode::SYSCALL);
     assert_eq!(cases.len(), p0_specs.clone().count());
     for ((instruction, mut d, e), spec) in cases.into_iter().zip(p0_specs) {
         let mnemonic = instruction.split(['.', ' ']).next().unwrap();

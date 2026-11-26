@@ -1,8 +1,4 @@
 fn main() {
-    let status = btvm::cli::run_args(
-        std::env::args_os().skip(1),
-        &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
-    );
+    let status = btvm::cli::run_cli(std::env::args_os().skip(1));
     std::process::exit(status);
 }
