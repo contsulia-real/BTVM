@@ -710,3 +710,222 @@ fn inline_asm_indirect_field_preaddressing_syscall_and_barrier() {
     .is_err());
     assert!(tril::check("struct P { pub val a: i27, pub val b: i27 }\nfunc f(p: P) -> i27 { var r: i27 = 0; unsafe { asm { COPY [r], [[p.b]], 27 } }; return r }\nfunc main() -> i27 { return 0 }").is_err());
 }
+
+fn assert_ownership_program(program: &str, expected: i64) {
+    let source = format!(
+        "var log: i27 = 0
+         struct Res {{
+             val id: i27
+             func drop(var self) -> unit {{ log = log * 10 + self.id }}
+         }}
+         {program}"
+    );
+    let (code, state, _) = run_tril(&source);
+    assert_eq!(state, ExecState::Halted);
+    assert_eq!(code, expected, "{program}");
+}
+
+#[test]
+fn ownership_short_circuit_and_vector_receiver_temporaries() {
+    assert_ownership_program(
+        "
+        val initial_len: i27 = [Res { id: 5 }, Res { id: 6 }].len()
+        val initial_log: i27 = log
+        func inspect(r: Res) -> bool { return r.id > 0 }
+        func main() -> i27 {
+            if initial_len != 2 or initial_log != 65 { return -3 }
+            log = 0
+            val a = false and inspect(Res { id: 7 })
+            val b = true and inspect(Res { id: 7 })
+            val c = true or inspect(Res { id: 8 })
+            val d = false or inspect(Res { id: 8 })
+            if a or not b or not c or not d or log != 78 { return -1 }
+            log = 0
+            var i = 0
+            while i < 3 {
+                val x = (i != 1) and inspect(Res { id: 7 })
+                val y = (i != 1) or inspect(Res { id: 8 })
+                i += 1
+            }
+            val n = [Res { id: 3 }, Res { id: 4 }].len()
+            if n != 2 { return -2 }
+            return log
+        }
+        ",
+        78743,
+    );
+}
+
+#[test]
+fn ownership_return_unwinds_temporaries_and_partial_construction() {
+    assert_ownership_program(
+        "
+        struct Pair { val first: Res, val second: Res }
+        struct Nested { val first: Res, val pair: Pair }
+        enum Choice { Pair(val a: Res, val b: Res) }
+        func read(r: Res) -> i27 { return r.id }
+        func take(move a: Res, move b: Res) -> i27 { log = 9; return 9 }
+        func binary() -> i27 {
+            val local = Res { id: 1 }
+            return read(Res { id: 2 }) + (if true { return 0; 9 } else { 9 })
+        }
+        func nested() -> i27 {
+            val outer = Nested {
+                first: Res { id: 1 },
+                pair: Pair {
+                    first: Res { id: 2 },
+                    second: Res { id: if true { return 0; 9 } else { 9 } }
+                }
+            }
+            return -1
+        }
+        func variant() -> i27 {
+            val c = Choice.Pair(Res { id: 3 }, Res { id: if true { return 0; 9 } else { 9 } })
+            return -1
+        }
+        func vector() -> i27 {
+            val v = [Res { id: 4 }, Res { id: 5 }, Res { id: if true { return 0; 9 } else { 9 } }]
+            return -1
+        }
+        func call_args() -> i27 {
+            return take(Res { id: 6 }, Res { id: if true { return 0; 9 } else { 9 } })
+        }
+        func main() -> i27 {
+            if binary() != 0 or log != 21 { return -1 }
+            log = 0
+            if nested() != 0 or log != 21 { return -2 }
+            log = 0
+            if variant() != 0 or log != 3 { return -3 }
+            log = 0
+            if vector() != 0 or log != 54 { return -4 }
+            log = 0
+            if call_args() != 0 or log != 6 { return -5 }
+            return 100
+        }
+        ",
+        100,
+    );
+}
+
+#[test]
+fn ownership_loop_exits_unwind_partial_values_and_outer_temporaries() {
+    assert_ownership_program(
+        "
+        struct Pair { val first: Res, val second: Res }
+        func read(r: Res) -> i27 { return r.id }
+        func run() -> i27 {
+            val keep = Res { id: 9 }
+            var i = 0
+            loop {
+                i += 1
+                val x = read(Res { id: 1 }) + Pair {
+                    first: Res { id: 2 },
+                    second: Res { id: if i == 1 { continue; 0 } else { break; 0 } }
+                }.first.id
+            }
+            if log != 2121 { return -1 }
+            return 0
+        }
+        func main() -> i27 {
+            if run() != 0 { return -2 }
+            return log
+        }
+        ",
+        21219,
+    );
+}
+
+#[test]
+fn ownership_match_arm_results_precede_body_and_pattern_drops() {
+    assert_ownership_program(
+        "
+        enum Choice { Some(val a: Res, val b: Res), Empty }
+        func moved() -> i27 {
+            val saved = match true {
+                true -> { val r = Res { id: 8 }; move r }
+                false -> Res { id: 9 }
+            }
+            if log != 0 { return -1 }
+            return saved.id
+        }
+        func main() -> i27 {
+            val b = match true {
+                true -> { val r = Res { id: 7 }; log }
+                false -> 0
+            }
+            if b != 0 or log != 7 { return -1 }
+            log = 0
+            val t = match 0t+ {
+                0t- -> 0
+                0t0 -> 0
+                0t+ -> { val r = Res { id: 6 }; log }
+            }
+            if t != 0 or log != 6 { return -2 }
+            log = 0
+            val choice = Choice.Some(Res { id: 1 }, Res { id: 2 })
+            val e = match move choice {
+                Choice.Some(bound, _) -> { val r = Res { id: 3 }; log }
+                Choice.Empty -> 0
+            }
+            if e != 2 or log != 231 { return -3 }
+            log = 0
+            if moved() != 8 or log != 8 { return -4 }
+            return 100
+        }
+        ",
+        100,
+    );
+}
+
+#[test]
+fn ownership_replacement_through_var_parameters_projections_and_pointers() {
+    assert_ownership_program(
+        "
+        struct Wrap { var r: Res }
+        func replace(var r: Res) -> unit { r = Res { id: 2 } }
+        func make_from_borrow(r: Res, n: i27) -> Res {
+            log = log * 10 + 9
+            return Res { id: r.id + n }
+        }
+        func replace_from_borrow(var r: Res) -> unit { r = make_from_borrow(r, 3) }
+        func borrowed() -> i27 {
+            var r = Res { id: 1 }
+            replace(r)
+            if log != 1 or r.id != 2 { return -1 }
+            replace_from_borrow(r)
+            if log != 192 { return -2 }
+            return r.id
+        }
+        func pointers() -> i27 {
+            var r = Res { id: 3 }
+            var w = Wrap { r: Res { id: 4 } }
+            unsafe {
+                val p = var_ptr_of(r)
+                *p = Res { id: 2 }
+                val wp = var_ptr_of(w)
+                (*wp).r = Res { id: 2 }
+            }
+            if log != 34 { return -1 }
+            return r.id + w.r.id
+        }
+        func index_from(r: Res) -> i27 { return r.id - 8 }
+        func projections() -> i27 {
+            var w = Wrap { r: Res { id: 6 } }
+            var v = [Res { id: 7 }]
+            w.r = Res { id: 1 }
+            v[index_from(Res { id: 8 })] = Res { id: 2 }
+            if log != 678 { return -1 }
+            return w.r.id + v[0].id
+        }
+        func main() -> i27 {
+            if borrowed() != 5 or log != 1925 { return -1 }
+            log = 0
+            if pointers() != 4 or log != 3422 { return -2 }
+            log = 0
+            if projections() != 3 or log != 67821 { return -3 }
+            return 100
+        }
+        ",
+        100,
+    );
+}
