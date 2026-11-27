@@ -221,10 +221,10 @@ Tril 是专为 **BTVM 存算一体（TCIM）无通用寄存器架构**设计的*
 
 - **拥有型变量重新赋值顺序（`x = expr`，`x` 为 `Move` 类型）**：必须严格按以下顺序执行——**先将 `expr` 完整求值至独立临时槽 → 再对旧 `x` 执行 `Drop` → 最后将新值移动到 `x`**，彻底避免在 `x = x.concat("!")` 或类似自引用右值尚未读完旧 `x` 时提前释放底层内存。
 
-### 5.2 独占可变借用与 `var func` 签名显式性
+### 5.2 独占可变借用与显式 `self` / `var self` 签名
 
 - 同一作用域活期内针对同一对象：允许多个只读借用；至多存在一个 `var` 可写借用（严禁 `update(x, x)` 别名与写/读重叠）；禁止借用逃逸出其被借用对象的生命周期；`for var x in list` 迭代期间锁定 `list`（禁止并发修改、增删或移动）。
-- **方法可写性显式入签名**：任何修改 `self`（或其字段）的方法**必须在 `struct`、`extend` 与 `interface` 声明中显式写为 `var func`**；调用者仅从签名即可校验。
+- **方法可写性显式入签名与显式 `self`**：实例方法首参必须显式写明 `self`（只读）或 `var self`（可写）；任何修改 `self`（或其字段）的方法**必须在 `struct`、`extend` 与 `interface` 声明中显式写为 `func m(var self, ...)`**，且方法体内访问自身字段或方法**必须显式写 `self.field` / `self.method()`**，调用者仅从签名即可校验。不带 `self` 参数的结构体内/扩展函数为静态关联函数（通过 `Type.func_name(...)` 调用）。
 
 ### 5.3 借用型接口与防悬垂约定
 
@@ -253,7 +253,7 @@ Tril 是专为 **BTVM 存算一体（TCIM）无通用寄存器架构**设计的*
 
 ### 6.2 虚表布局与精确 `SETFP` 前解址 `JAL` 序列
 
-- 每个 `(ConcreteType, Interface)` 在 TEF `.ro` 段生成静态虚表：按接口声明顺序每方法占 `27T` 入口地址；`self` 为间接 `27T` 对象地址，`var func` 接口方法仅可在持有 `var Interface` 时调用。
+- 每个 `(ConcreteType, Interface)` 在 TEF `.ro` 段生成静态虚表：按接口声明顺序每方法占 `27T` 入口地址；`self` 为间接 `27T` 对象地址，`var self` 接口方法仅可在持有 `var Interface` 时调用。
 - **精确调用序列（严禁使用跨控制器共享全局槽，遵循 BTVM §9.2 跳转寻址）**：
   ```asm
   ; 1. 仍在当前 FP 下从胖指针虚表读出入口地址，写入子帧接口区预留的 27T 隐藏目标槽 [FP - child_frame_size + target_offset]
@@ -297,7 +297,7 @@ Tril 是专为 **BTVM 存算一体（TCIM）无通用寄存器架构**设计的*
 | 阶段 | 核心实现范围 | 阶段可运行验收目标 |
 |---|---|---|
 | **P3-A1** | Lexer（含 `0t` 最长匹配、上下文换行、硬关键字）、LL+Pratt Parser（4 种调用 AST + 13 级优先级 + 消歧）、Resolver、标量类型、确定初始化、基础控制流与纯 `trit` 常量三路 `match` 子集、**Place-based `TCIM-MIR` 标量子集**、原生 ATI 标量调用、基础静态栈帧与极简 `crt0`、TASM 发射 | **标量端到端闭环**：真实编译并执行含循环、算术、三向分支与函数的 `main() -> i27` `.tef` 程序 |
-| **P3-A2** | `struct`、`enum`、完整 `match`（常量/枚举/三向/谓词）、`var` 标量/复合形参（`27T` 地址槽）、`var func`/扩展方法/自动中缀、**统一间接复合 ABI 与 `sret`（含别名临时槽）**、递归与基于保护区宽度的精确栈探针 | 编译运行复合结构体、方法/扩展中缀、谓词 `match` 与递归程序 |
+| **P3-A2** | `struct`、`enum`、完整 `match`（常量/枚举/三向/谓词）、`var` 标量/复合形参（`27T` 地址槽）、显式 `self`/`var self`/扩展方法/自动中缀、**统一间接复合 ABI 与 `sret`（含别名临时槽）**、递归与基于保护区宽度的精确栈探针 | 编译运行复合结构体、方法/扩展中缀、谓词 `match` 与递归程序 |
 | **P3-A3** | 在既有 Place-based MIR 上扩展定长 `vec<T, N>`、向量目标传播与安全复用、静态临时槽活跃性分析、原生归约（`sum`/`dot`/`tdot`/`select3`，含 `N=0` 跳过与 `TDOT` 换序） | 验证 `d = (a + b) * c` 零临时复用、`eval_width` 分离与精确别名 |
 | **P3-A4** | 完整 `Move`/`Borrow`/`Drop`（含显式 `move` 与重赋值析构序）、`ptr<T>`/`ptr<T>?`（`-H` null）、`unsafe { asm { ... } }`（含间接字段预寻址与 `AsmBarrier`）、`Result<i27, Error>` 入口、固定 81T `string` 与 `list<T>`、最小沙箱 `std`（`env`/`fs`/`io.print_str`/`io.print_i27` 等具体函数） | **P3-A 闭环验收**：沙箱读写文件、`list<T>` + `vec<T, N>` 融合与 `tdot` 归约、RAII 释放并输出至 `STDOUT`（`btvm --schedule parallel` 通过） |
 | **P3-B** | 用户自定义全量单态化泛型、`interface` RO 虚表与 `SETFP` 前解址动态分发、栈打包同/异构可变参数（`...T` / `...Display` 完整 `println`）、结构化并发（`std.parallel` 与父控子栈回收）及完整 `std` | 编译并运行完整版 Tril 语言特性与标准库验收套件 |

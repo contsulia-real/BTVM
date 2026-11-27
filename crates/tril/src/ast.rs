@@ -43,9 +43,15 @@ pub struct Param {
     pub span: Span,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelfParam {
+    Val,
+    Var,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FuncDecl {
-    pub is_var_method: bool,
+    pub self_param: Option<SelfParam>,
     pub name: String,
     pub receiver: Option<String>,
     pub params: Vec<Param>,

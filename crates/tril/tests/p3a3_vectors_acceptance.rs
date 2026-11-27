@@ -387,8 +387,8 @@ fn rejects_a3_invalid_vector_programs() {
         "func main() -> i27 { val v: vec<i27, -1> = []; return 0 }",
         // Verify PlaceRoot import used cleanly
         "func main() -> i27 { val x: vec<i27, 2> = [1, 2, 3]; return 0 }",
-        // Immutable value cannot invoke `var func` method even with indexed/complex receiver
-        "var func i27.bump(n: i27) -> unit { self += n }\nfunc main() -> i27 { val v: vec<i27, 2> = [1, 2]; v[0].bump(1); return 0 }",
+        // Immutable value cannot invoke `var self` method even with indexed/complex receiver
+        "func i27.bump(var self, n: i27) -> unit { self += n }\nfunc main() -> i27 { val v: vec<i27, 2> = [1, 2]; v[0].bump(1); return 0 }",
     ];
     for bad in invalid_cases {
         assert!(
@@ -432,9 +432,9 @@ fn p3a3_review_fixes_len_side_effects_single_check_and_large_global() {
     assert_eq!(tstate, ExecState::Faulted);
     assert_eq!(tvm.fault().unwrap().kind, FaultKind::SoftwareTrap);
 
-    // 2. `var func` receiver and `cmp` receiver must not be typechecked twice (single deferred `val` init).
+    // 2. `var self` method receiver and `cmp` receiver must not be typechecked twice (single deferred `val` init).
     let single_check_src = "
-        var func i27.bump(n: i27) -> unit {
+        func i27.bump(var self, n: i27) -> unit {
             self += n
         }
 

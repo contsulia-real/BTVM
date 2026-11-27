@@ -42,40 +42,45 @@ fn structs_methods_extensions_infix_and_headers() {
             var h: i9
             var color: Color
 
-            var func fill(new_color: Color) -> unit {
-                color = new_color
+            func origin() -> Rectangle {
+                return Rectangle {
+                    x: 10,
+                    y: 4,
+                    w: 5,
+                    h: 6,
+                    color: Color { hue: 1, sat: 2, light: 3 },
+                }
             }
 
-            var func move_x(dx: i9) -> unit {
-                x += dx
+            func fill(var self, new_color: Color) -> unit {
+                self.color = new_color
             }
 
-            func area() -> i27 {
-                return (w as i27) * (h as i27)
+            func move_x(var self, dx: i9) -> unit {
+                self.x += dx
+            }
+
+            func area(self) -> i27 {
+                return (self.w as i27) * (self.h as i27)
             }
         }
 
-        func i27.clamp_max(limit: i27) -> i27 {
+        func i27.clamp_max(self, limit: i27) -> i27 {
             if self > limit {
                 return limit
             }
             return self
         }
 
-        var func i9.bump(d: i9) -> unit {
+        func i9.bump(var self, d: i9) -> unit {
             self += d
         }
 
         val DEFAULT_COLOR: Color = Color { hue: 1, sat: 2, light: 3 }
 
         func main() -> i27 {
-            var rect: Rectangle = Rectangle {
-                x: 10,
-                y: 4,
-                w: 5,
-                h: 6,
-                color: DEFAULT_COLOR,
-            }
+            var rect: Rectangle = Rectangle.origin()
+            val _def: Color = DEFAULT_COLOR
             rect move_x 5
             rect move_x (-2)
             rect.fill(Color { hue: 7, sat: 8, light: 9 })
@@ -380,11 +385,13 @@ fn rejects_a2_cycle_borrow_mutability_match_and_header_errors() {
         // Overlapping mutable `var` borrows rejected (same var, parent+child, var method + field)
         "func swap(var a: i27, var b: i27) -> unit {}\nfunc main() -> i27 { var x: i27 = 1; swap(x, x); return x }",
         "struct P { var x: i27, var y: i27 }\nfunc f(var p: P, q: i27) -> unit {}\nfunc main() -> i27 { var r: P = P { x: 1, y: 2 }; f(r, r.x); return 0 }",
-        "struct C { var v: i27 }\nstruct R { var c: C, var func set_c(nc: C) -> unit { c = nc } }\nfunc main() -> i27 { var r: R = R { c: C { v: 1 } }; r.set_c(r.c); return 0 }",
-        // Mutating immutable `val` field / calling `var func` on `val` receiver / mutating field inside `func`
+        "struct C { var v: i27 }\nstruct R { var c: C, func set_c(var self, nc: C) -> unit { self.c = nc } }\nfunc main() -> i27 { var r: R = R { c: C { v: 1 } }; r.set_c(r.c); return 0 }",
+        // Mutating immutable `val` field / calling `var self` method on `val` receiver / mutating field inside `self` method / omitting `self.`
         "struct P { val x: i27 }\nfunc main() -> i27 { var p: P = P { x: 1 }; p.x = 2; return 0 }",
-        "struct P { var x: i27, var func bump() -> unit { x += 1 } }\nfunc main() -> i27 { val p: P = P { x: 1 }; p.bump(); return 0 }",
-        "struct P { var x: i27, func bad() -> unit { x += 1 } }\nfunc main() -> i27 { return 0 }",
+        "struct P { var x: i27, func bump(var self) -> unit { self.x += 1 } }\nfunc main() -> i27 { val p: P = P { x: 1 }; p.bump(); return 0 }",
+        "struct P { var x: i27, func bad(self) -> unit { self.x += 1 } }\nfunc main() -> i27 { return 0 }",
+        "struct P { var x: i27, func bad_implicit(self) -> i27 { return x } }\nfunc main() -> i27 { return 0 }",
+        "struct P { var x: i27, var func legacy() -> unit {} }\nfunc main() -> i27 { return 0 }",
         // Match rules: non-exhaustive, duplicate variant, predicate without `_`, invalid predicate sig, payload enum `==`
         "enum E { A, B }\nfunc main() -> i27 { val e: E = E.A; return match e { E.A -> 1 } }",
         "enum E { A, B }\nfunc main() -> i27 { val e: E = E.A; return match e { E.A -> 1, E.A -> 2, E.B -> 3 } }",
@@ -392,7 +399,7 @@ fn rejects_a2_cycle_borrow_mutability_match_and_header_errors() {
         "func p(var x: i27) -> bool { return x > 0 }\nfunc main() -> i27 { return match 1 { p -> 1, _ -> 0 } }",
         "enum Shape { Pt, Circ(val r: i27) }\nfunc main() -> i27 { val a: Shape = Shape.Pt; if a == Shape.Pt { return 1 }; return 0 }",
         // Infix call arity violation (method has 0 or 2 explicit args)
-        "struct P { val x: i27, func bad(a: i27, b: i27) -> i27 { return a + b } }\nfunc main() -> i27 { val p: P = P { x: 1 }; return p bad 2 }",
+        "struct P { val x: i27, func bad(self, a: i27, b: i27) -> i27 { return a + b } }\nfunc main() -> i27 { val p: P = P { x: 1 }; return p bad 2 }",
         // Struct literal missing/duplicate field
         "struct P { val x: i27, val y: i27 }\nfunc main() -> i27 { val p: P = P { x: 1 }; return p.x }",
         "struct P { val x: i27, val y: i27 }\nfunc main() -> i27 { val p: P = P { x: 1, x: 2, y: 3 }; return p.x }",

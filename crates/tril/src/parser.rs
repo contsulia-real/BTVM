@@ -103,11 +103,7 @@ impl Parser {
             match self.peek().kind {
                 TokenKind::Kw(Kw::Struct) => items.push(TopItem::Struct(self.parse_struct()?)),
                 TokenKind::Kw(Kw::Enum) => items.push(TopItem::Enum(self.parse_enum()?)),
-                TokenKind::Kw(Kw::Func) => items.push(TopItem::Func(self.parse_func(false, true)?)),
-                TokenKind::Kw(Kw::Var) if self.peek_at(1).kind == TokenKind::Kw(Kw::Func) => {
-                    self.advance();
-                    items.push(TopItem::Func(self.parse_func(true, true)?));
-                }
+                TokenKind::Kw(Kw::Func) => items.push(TopItem::Func(self.parse_func(true)?)),
                 TokenKind::Kw(Kw::Val) | TokenKind::Kw(Kw::Var) => {
                     items.push(TopItem::Binding(self.parse_binding()?));
                     self.consume_stmt_sep()?;
@@ -115,7 +111,7 @@ impl Parser {
                 _ => {
                     return Err(CompileError::new(
                         self.peek().span,
-                        "expected top-level `struct`, `enum`, `func`, `var func`, `val`, or `var` declaration",
+                        "expected top-level `struct`, `enum`, `func`, `val`, or `var` declaration",
                     ));
                 }
             }
@@ -224,11 +220,7 @@ impl Parser {
                     ));
                 }
                 TokenKind::Kw(Kw::Func) => {
-                    methods.push(self.parse_func(false, false)?);
-                }
-                TokenKind::Kw(Kw::Var) if self.peek_at(1).kind == TokenKind::Kw(Kw::Func) => {
-                    self.advance();
-                    methods.push(self.parse_func(true, false)?);
+                    methods.push(self.parse_func(false)?);
                 }
                 TokenKind::Kw(Kw::Val | Kw::Var) => {
                     fields.push(self.parse_field_decl()?);
@@ -236,7 +228,7 @@ impl Parser {
                 _ => {
                     return Err(CompileError::new(
                         self.peek().span,
-                        "expected field (`val`/`var`) or method (`func`/`var func`) in struct",
+                        "expected field (`val`/`var`) or method (`func`) in struct",
                     ));
                 }
             }
@@ -305,11 +297,7 @@ impl Parser {
         }
     }
 
-    fn parse_func(
-        &mut self,
-        is_var_method: bool,
-        allow_receiver: bool,
-    ) -> Result<FuncDecl, CompileError> {
+    fn parse_func(&mut self, allow_receiver: bool) -> Result<FuncDecl, CompileError> {
         let fn_tok = self.expect(TokenKind::Kw(Kw::Func), "expected 'func'")?;
         let (first_name, first_span) = self.expect_ident("expected function name")?;
         let (receiver, name) = if self.peek().kind == TokenKind::Dot {
@@ -327,6 +315,49 @@ impl Parser {
             (None, first_name)
         };
         self.expect(TokenKind::LParen, "expected '(' after function name")?;
+        let mut self_param = None;
+        match &self.peek().kind {
+            TokenKind::Ident(s) if s == "self" => {
+                let tok = self.advance();
+                if self.peek().kind == TokenKind::Colon {
+                    return Err(CompileError::new(
+                        tok.span,
+                        "method receiver `self` must omit explicit `: Type`",
+                    ));
+                }
+                self_param = Some(SelfParam::Val);
+            }
+            TokenKind::Kw(Kw::Var) if matches!(&self.peek_at(1).kind, TokenKind::Ident(s) if s == "self") =>
+            {
+                self.advance();
+                let stok = self.advance();
+                if self.peek().kind == TokenKind::Colon {
+                    return Err(CompileError::new(
+                        stok.span,
+                        "method receiver `var self` must omit explicit `: Type`",
+                    ));
+                }
+                self_param = Some(SelfParam::Var);
+            }
+            TokenKind::Kw(Kw::Val) if matches!(&self.peek_at(1).kind, TokenKind::Ident(s) if s == "self") =>
+            {
+                return Err(CompileError::new(
+                    self.peek().span,
+                    "method receivers default to `self`; omit `val` or use `var self`",
+                ));
+            }
+            _ => {}
+        }
+        if self_param.is_some() {
+            if self.peek().kind == TokenKind::Comma {
+                self.advance();
+            } else if self.peek().kind != TokenKind::RParen {
+                return Err(CompileError::new(
+                    self.peek().span,
+                    "expected ',' or ')' after `self` parameter",
+                ));
+            }
+        }
         let mut params = Vec::new();
         while self.peek().kind != TokenKind::RParen {
             let p_start = self.peek().span;
@@ -366,7 +397,7 @@ impl Parser {
         let body = self.parse_block()?;
         let span = fn_tok.span.merge(body.span);
         Ok(FuncDecl {
-            is_var_method,
+            self_param,
             name,
             receiver,
             params,
@@ -453,7 +484,7 @@ impl Parser {
             TokenKind::Kw(Kw::Val) | TokenKind::Kw(Kw::Var) => {
                 Ok(Stmt::Binding(self.parse_binding()?))
             }
-            TokenKind::Kw(Kw::Func) => Ok(Stmt::LocalFunc(self.parse_func(false, false)?)),
+            TokenKind::Kw(Kw::Func) => Ok(Stmt::LocalFunc(self.parse_func(false)?)),
             TokenKind::Kw(Kw::If) => self.parse_if_stmt(),
             TokenKind::Kw(Kw::While) => self.parse_while_stmt(),
             TokenKind::Kw(Kw::Loop) => self.parse_loop_stmt(),
@@ -1578,12 +1609,12 @@ mod tests {
                 var x: i9
                 var y: i9
                 var color: Color
-                var func move_x(dx: i9) -> unit {
-                    x += dx
+                func move_x(var self, dx: i9) -> unit {
+                    self.x += dx
                 }
-                func area() -> i27 { return 0 }
+                func area(self) -> i27 { return 0 }
             }
-            var func i9.bump(d: i9) -> unit {
+            func i9.bump(var self, d: i9) -> unit {
                 self += d
             }
             enum Shape {
@@ -1606,6 +1637,11 @@ mod tests {
         ";
         let prog = parse(tokenize(src).unwrap()).unwrap();
         assert_eq!(prog.items.len(), 5);
+        // `var func` syntax must be rejected
+        assert!(parse(
+            tokenize("struct BadM { var x: i9, var func bump() -> unit { self.x += 1 } }").unwrap()
+        )
+        .is_err());
         // Same-line struct without comma must fail
         assert!(parse(tokenize("struct Bad { val a: i9 val b: i9 }").unwrap()).is_err());
         // Control header struct literal without parens stops at '{' and fails expecting '}' / body

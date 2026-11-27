@@ -118,7 +118,6 @@ struct PendingMethod<'a> {
     id: FuncId,
     sig: FuncSig,
     decl: &'a FuncDecl,
-    self_ty: Type,
 }
 
 pub fn check_program(program: &Program) -> Result<TypedProgram, CompileError> {
@@ -130,6 +129,7 @@ pub fn check_program(program: &Program) -> Result<TypedProgram, CompileError> {
         funcs: Vec::new(),
         top_funcs: HashMap::new(),
         methods: HashMap::new(),
+        static_methods: HashMap::new(),
     };
 
     // Pass 0a: Register composite type names (struct & enum).
@@ -300,7 +300,11 @@ pub fn check_program(program: &Program) -> Result<TypedProgram, CompileError> {
                     ),
                 ));
             }
-            if checker.methods.contains_key(&(self_ty, m.name.clone())) {
+            if checker.methods.contains_key(&(self_ty, m.name.clone()))
+                || checker
+                    .static_methods
+                    .contains_key(&(self_ty, m.name.clone()))
+            {
                 return Err(CompileError::new(
                     m.span,
                     format!("duplicate method '{}' on struct '{}'", m.name, st_decl.name),
@@ -308,15 +312,16 @@ pub fn check_program(program: &Program) -> Result<TypedProgram, CompileError> {
             }
             let sig = checker.register_method_sig(self_ty, &st_decl.name, m, "__m")?;
             let id = sig.id;
-            checker
-                .methods
-                .insert((self_ty, m.name.clone()), sig.clone());
-            pending_methods.push(PendingMethod {
-                id,
-                sig,
-                decl: m,
-                self_ty,
-            });
+            if m.self_param.is_some() {
+                checker
+                    .methods
+                    .insert((self_ty, m.name.clone()), sig.clone());
+            } else {
+                checker
+                    .static_methods
+                    .insert((self_ty, m.name.clone()), sig.clone());
+            }
+            pending_methods.push(PendingMethod { id, sig, decl: m });
         }
     }
 
@@ -347,7 +352,11 @@ pub fn check_program(program: &Program) -> Result<TypedProgram, CompileError> {
                             ));
                         }
                     }
-                    if checker.methods.contains_key(&(recv_ty, decl.name.clone())) {
+                    if checker.methods.contains_key(&(recv_ty, decl.name.clone()))
+                        || checker
+                            .static_methods
+                            .contains_key(&(recv_ty, decl.name.clone()))
+                    {
                         return Err(CompileError::new(
                             decl.span,
                             format!("duplicate method '{}.{}'", recv_name, decl.name),
@@ -355,20 +364,21 @@ pub fn check_program(program: &Program) -> Result<TypedProgram, CompileError> {
                     }
                     let sig = checker.register_method_sig(recv_ty, recv_name, decl, "__ext")?;
                     let id = sig.id;
-                    checker
-                        .methods
-                        .insert((recv_ty, decl.name.clone()), sig.clone());
-                    pending_methods.push(PendingMethod {
-                        id,
-                        sig,
-                        decl,
-                        self_ty: recv_ty,
-                    });
+                    if decl.self_param.is_some() {
+                        checker
+                            .methods
+                            .insert((recv_ty, decl.name.clone()), sig.clone());
+                    } else {
+                        checker
+                            .static_methods
+                            .insert((recv_ty, decl.name.clone()), sig.clone());
+                    }
+                    pending_methods.push(PendingMethod { id, sig, decl });
                 } else {
-                    if decl.is_var_method {
+                    if decl.self_param.is_some() {
                         return Err(CompileError::new(
                             decl.span,
-                            "only struct or extension methods can be declared `var func`",
+                            "`self` parameter is only allowed in struct or extension methods",
                         ));
                     }
                     if checker.type_names.contains_key(&decl.name)
@@ -382,6 +392,12 @@ pub fn check_program(program: &Program) -> Result<TypedProgram, CompileError> {
                     }
                     let mut params = Vec::with_capacity(decl.params.len());
                     for p in &decl.params {
+                        if p.name == "self" {
+                            return Err(CompileError::new(
+                                p.span,
+                                "`self` parameter is only allowed in struct or extension methods",
+                            ));
+                        }
                         let ty =
                             resolve_type(&p.ty, &checker.type_names, &mut checker.types, true)?;
                         params.push((p.is_var, p.name.clone(), ty));
@@ -469,10 +485,10 @@ pub fn check_program(program: &Program) -> Result<TypedProgram, CompileError> {
     // Pass 2: Check all functions and methods.
     for (id, decl) in top_func_decls {
         let sig = checker.top_funcs[&decl.name].clone();
-        checker.check_func_body(id, &sig, decl, &[], None)?;
+        checker.check_func_body(id, &sig, decl, &[])?;
     }
     for pm in pending_methods {
-        checker.check_func_body(pm.id, &pm.sig, pm.decl, &[], Some(pm.self_ty))?;
+        checker.check_func_body(pm.id, &pm.sig, pm.decl, &[])?;
     }
 
     let funcs: Vec<TypedFunc> = checker
@@ -740,6 +756,7 @@ struct Checker {
     funcs: Vec<Option<TypedFunc>>,
     top_funcs: HashMap<String, FuncSig>,
     methods: HashMap<(Type, String), FuncSig>,
+    static_methods: HashMap<(Type, String), FuncSig>,
 }
 
 impl Checker {
@@ -750,13 +767,16 @@ impl Checker {
         decl: &FuncDecl,
         prefix: &str,
     ) -> Result<FuncSig, CompileError> {
-        let mut params = Vec::with_capacity(decl.params.len() + 1);
-        params.push((decl.is_var_method, "self".to_string(), recv_ty));
+        let mut params =
+            Vec::with_capacity(decl.params.len() + usize::from(decl.self_param.is_some()));
+        if let Some(sp) = decl.self_param {
+            params.push((sp == SelfParam::Var, "self".to_string(), recv_ty));
+        }
         for p in &decl.params {
             if p.name == "self" {
                 return Err(CompileError::new(
                     p.span,
-                    "method parameter cannot be named 'self'",
+                    "method receiver `self` must be the first parameter",
                 ));
             }
             let ty = resolve_type(&p.ty, &self.type_names, &mut self.types, true)?;
@@ -784,6 +804,7 @@ impl Checker {
             all_funcs: &mut funcs_scratch,
             top_funcs: &self.top_funcs,
             methods: &self.methods,
+            static_methods: &self.static_methods,
             local_scopes: vec![HashMap::new()],
             func_scopes: vec![HashMap::new()],
             locals: Vec::new(),
@@ -792,7 +813,6 @@ impl Checker {
             loop_stack: Vec::new(),
             reachable: true,
             in_global_init: true,
-            self_var: None,
             symbol_prefix: "__global",
         };
         let checked = fn_ctx.check_expr(expr, Some(target))?;
@@ -806,7 +826,6 @@ impl Checker {
         sig: &FuncSig,
         decl: &FuncDecl,
         outer_funcs: &[HashMap<String, FuncSig>],
-        self_ty: Option<Type>,
     ) -> Result<(), CompileError> {
         let mut func_scopes = outer_funcs.to_vec();
         func_scopes.push(HashMap::new());
@@ -817,6 +836,7 @@ impl Checker {
             all_funcs: &mut self.funcs,
             top_funcs: &self.top_funcs,
             methods: &self.methods,
+            static_methods: &self.static_methods,
             local_scopes: vec![HashMap::new()],
             func_scopes,
             locals: Vec::new(),
@@ -825,12 +845,11 @@ impl Checker {
             loop_stack: Vec::new(),
             reachable: true,
             in_global_init: false,
-            self_var: None,
             symbol_prefix: &sig.symbol,
         };
 
         let mut param_ids = Vec::with_capacity(sig.params.len());
-        for (idx, (p_is_var, pname, pty)) in sig.params.iter().enumerate() {
+        for (p_is_var, pname, pty) in &sig.params {
             if *pty == Type::Unit {
                 return Err(CompileError::new(
                     decl.span,
@@ -862,9 +881,6 @@ impl Checker {
             );
             fn_ctx.init.mark_init(pid);
             param_ids.push(pid);
-            if idx == 0 && self_ty.is_some() {
-                fn_ctx.self_var = Some((pid, *pty, *p_is_var));
-            }
         }
 
         let typed_body = fn_ctx.check_block(&decl.body)?;
@@ -900,6 +916,7 @@ struct FnChecker<'a> {
     all_funcs: &'a mut Vec<Option<TypedFunc>>,
     top_funcs: &'a HashMap<String, FuncSig>,
     methods: &'a HashMap<(Type, String), FuncSig>,
+    static_methods: &'a HashMap<(Type, String), FuncSig>,
     local_scopes: Vec<HashMap<String, VarEntry>>,
     func_scopes: Vec<HashMap<String, FuncSig>>,
     locals: Vec<TypedVar>,
@@ -908,7 +925,6 @@ struct FnChecker<'a> {
     loop_stack: Vec<LoopFlow>,
     reachable: bool,
     in_global_init: bool,
-    self_var: Option<(VarId, Type, bool)>,
     symbol_prefix: &'a str,
 }
 
@@ -931,19 +947,6 @@ impl<'a> FnChecker<'a> {
         None
     }
 
-    fn lookup_self_field(&self, name: &str) -> Option<(VarId, usize, &FieldDef, bool)> {
-        let (sid_var, ty, self_is_var) = self.self_var?;
-        let Type::Struct(sid) = ty else {
-            return None;
-        };
-        self.types.structs[sid.0]
-            .fields
-            .iter()
-            .enumerate()
-            .find(|(_, f)| f.name == name)
-            .map(|(idx, f)| (sid_var, idx, f, self_is_var))
-    }
-
     fn lookup_func(&self, name: &str) -> Option<FuncSig> {
         for scope in self.func_scopes.iter().rev() {
             if let Some(sig) = scope.get(name) {
@@ -955,7 +958,6 @@ impl<'a> FnChecker<'a> {
 
     fn has_value(&self, name: &str) -> bool {
         self.lookup_local_only(name).is_some()
-            || self.lookup_self_field(name).is_some()
             || self.globals.contains_key(name)
             || self.lookup_func(name).is_some()
     }
@@ -983,10 +985,10 @@ impl<'a> FnChecker<'a> {
                         "local functions are not allowed in global initializers",
                     ));
                 }
-                if decl.receiver.is_some() || decl.is_var_method {
+                if decl.receiver.is_some() || decl.self_param.is_some() {
                     return Err(CompileError::new(
                         decl.span,
-                        "local functions cannot have receivers or `var func` modifier",
+                        "local functions cannot have receivers or `self` parameter",
                     ));
                 }
                 if self.name_in_current_scope(&decl.name) {
@@ -997,6 +999,12 @@ impl<'a> FnChecker<'a> {
                 }
                 let mut params = Vec::new();
                 for p in &decl.params {
+                    if p.name == "self" {
+                        return Err(CompileError::new(
+                            p.span,
+                            "local functions cannot have `self` parameter",
+                        ));
+                    }
                     params.push((
                         p.is_var,
                         p.name.clone(),
@@ -1036,6 +1044,7 @@ impl<'a> FnChecker<'a> {
                     all_funcs: self.all_funcs,
                     top_funcs: self.top_funcs,
                     methods: self.methods,
+                    static_methods: self.static_methods,
                     local_scopes: vec![HashMap::new()],
                     func_scopes: self.func_scopes.clone(),
                     locals: Vec::new(),
@@ -1044,7 +1053,6 @@ impl<'a> FnChecker<'a> {
                     loop_stack: Vec::new(),
                     reachable: true,
                     in_global_init: false,
-                    self_var: None,
                     symbol_prefix: &sig.symbol.clone(),
                 };
                 let mut param_ids = Vec::new();
@@ -1126,12 +1134,6 @@ impl<'a> FnChecker<'a> {
         let (root_id, root_is_global, root_is_var, mut cur_ty, mut all_fields_var) =
             if let Some(entry) = self.lookup_local_only(&target.base) {
                 (entry.id, false, entry.is_var, entry.ty, true)
-            } else if let Some((self_id, fidx, fdef, self_is_var)) =
-                self.lookup_self_field(&target.base)
-            {
-                path_steps.push(PathStep::Field(fidx));
-                place_steps.push(TypedPlaceStep::StaticOffset(fdef.offset_trits));
-                (self_id, false, self_is_var, fdef.ty, fdef.is_var)
             } else if let Some(entry) = self.globals.get(&target.base) {
                 (entry.id, true, entry.is_var, entry.ty, true)
             } else {
@@ -2959,25 +2961,6 @@ impl<'a> FnChecker<'a> {
                         span: expr.span,
                     });
                 }
-                if let Some((self_id, fidx, fdef, _)) = self.lookup_self_field(name) {
-                    let self_ty = self.self_var.unwrap().1;
-                    return Ok(TypedExpr {
-                        kind: TypedExprKind::FieldAccess {
-                            base: Box::new(TypedExpr {
-                                kind: TypedExprKind::Var {
-                                    id: self_id,
-                                    is_global: false,
-                                },
-                                ty: self_ty,
-                                span: expr.span,
-                            }),
-                            field_idx: fidx,
-                            offset_trits: fdef.offset_trits,
-                        },
-                        ty: fdef.ty,
-                        span: expr.span,
-                    });
-                }
                 let entry = self.globals.get(name).cloned().ok_or_else(|| {
                     CompileError::new(expr.span, format!("unknown identifier '{name}'"))
                 })?;
@@ -3118,46 +3101,66 @@ impl<'a> FnChecker<'a> {
                         "generic calls are deferred to P3-B",
                     ));
                 }
-                if let ExprKind::Ident(ename) = &target.kind {
-                    if !self.has_value(ename) {
-                        if let Some(&Type::Enum(eid)) = self.type_names.get(ename) {
-                            let vdef = self.types.enums[eid.0]
-                                .variants
-                                .iter()
-                                .enumerate()
-                                .find(|(_, v)| &v.name == member)
-                                .map(|(idx, v)| (idx, v.clone()));
-                            let Some((vidx, vdef)) = vdef else {
-                                return Err(CompileError::new(
+                if let ExprKind::Ident(tname) = &target.kind {
+                    if !self.has_value(tname) {
+                        if let Ok(recv_ty) =
+                            resolve_receiver_type(tname, self.type_names, expr.span)
+                        {
+                            if let Some(sig) =
+                                self.static_methods.get(&(recv_ty, member.clone())).cloned()
+                            {
+                                let arg_refs: Vec<&Expr> = args.iter().collect();
+                                return self.check_call_with_args(
+                                    &sig,
+                                    &format!("{tname}.{member}"),
+                                    &arg_refs,
+                                    None,
                                     expr.span,
-                                    format!("enum '{ename}' has no variant '{member}'"),
-                                ));
-                            };
-                            if args.len() != vdef.fields.len() {
-                                return Err(CompileError::new(
-                                    expr.span,
-                                    format!(
-                                        "variant '{ename}.{member}' expects {} argument(s), found {}",
-                                        vdef.fields.len(),
-                                        args.len()
-                                    ),
-                                ));
+                                );
                             }
-                            let mut typed_args = Vec::with_capacity(args.len());
-                            for (a, fdef) in args.iter().zip(&vdef.fields) {
-                                let checked = self.check_expr(a, Some(fdef.ty))?;
-                                let coerced = self.coerce_to(checked, fdef.ty, a.span)?;
-                                typed_args.push((fdef.offset_trits, coerced));
+                            if let Type::Enum(eid) = recv_ty {
+                                let vdef = self.types.enums[eid.0]
+                                    .variants
+                                    .iter()
+                                    .enumerate()
+                                    .find(|(_, v)| &v.name == member)
+                                    .map(|(idx, v)| (idx, v.clone()));
+                                let Some((vidx, vdef)) = vdef else {
+                                    return Err(CompileError::new(
+                                        expr.span,
+                                        format!("enum '{tname}' has no variant '{member}'"),
+                                    ));
+                                };
+                                if args.len() != vdef.fields.len() {
+                                    return Err(CompileError::new(
+                                        expr.span,
+                                        format!(
+                                            "variant '{tname}.{member}' expects {} argument(s), found {}",
+                                            vdef.fields.len(),
+                                            args.len()
+                                        ),
+                                    ));
+                                }
+                                let mut typed_args = Vec::with_capacity(args.len());
+                                for (a, fdef) in args.iter().zip(&vdef.fields) {
+                                    let checked = self.check_expr(a, Some(fdef.ty))?;
+                                    let coerced = self.coerce_to(checked, fdef.ty, a.span)?;
+                                    typed_args.push((fdef.offset_trits, coerced));
+                                }
+                                return Ok(TypedExpr {
+                                    kind: TypedExprKind::EnumConstruct {
+                                        enum_id: eid,
+                                        variant_idx: vidx,
+                                        args: typed_args,
+                                    },
+                                    ty: Type::Enum(eid),
+                                    span: expr.span,
+                                });
                             }
-                            return Ok(TypedExpr {
-                                kind: TypedExprKind::EnumConstruct {
-                                    enum_id: eid,
-                                    variant_idx: vidx,
-                                    args: typed_args,
-                                },
-                                ty: Type::Enum(eid),
-                                span: expr.span,
-                            });
+                            return Err(CompileError::new(
+                                expr.span,
+                                format!("type `{tname}` has no associated function '{member}'"),
+                            ));
                         }
                     }
                 }
@@ -3616,15 +3619,6 @@ impl<'a> FnChecker<'a> {
         if let Some(sig) = self.lookup_func(name) {
             let arg_refs: Vec<&Expr> = args.iter().collect();
             return self.check_call_with_args(&sig, name, &arg_refs, None, span);
-        }
-        if let Some((_, self_ty, _)) = self.self_var {
-            if self.methods.contains_key(&(self_ty, name.to_string())) {
-                let self_expr = Expr {
-                    kind: ExprKind::Ident("self".to_string()),
-                    span,
-                };
-                return self.check_method_call(&self_expr, name, args, span, false);
-            }
         }
         if name == "select3" {
             return self.check_select3_builtin(args, hint, span);
