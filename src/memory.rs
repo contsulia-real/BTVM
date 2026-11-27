@@ -485,9 +485,9 @@ impl Memory {
     }
 
     /// Validates that all `count` 9T trytes starting at `start` lie in `0..=255`,
-    /// visiting only physically allocated Banks so huge sparse ranges complete in O(allocated).
+    /// visiting only physically allocated Banks with zero heap allocation.
     pub(crate) fn validate_byte_trytes_exclusive(
-        &mut self,
+        &self,
         start: i64,
         count: i64,
     ) -> Result<(), SysError> {
@@ -497,27 +497,56 @@ impl Memory {
         let end = start + count * 9;
         let bank_range = Self::bank_range(start, count * 9);
         let (first_bank, last_bank) = (*bank_range.start(), *bank_range.end());
-        let mut active_banks = Vec::new();
-        for shard in self.banks.iter_mut() {
-            let map = shard.banks.get_mut().unwrap();
-            for &bank_id in map.keys() {
-                if (first_bank..=last_bank).contains(&bank_id) {
-                    active_banks.push(bank_id);
+        let mut trits = [0_i8; 9];
+        for shard in self.banks.iter() {
+            let map = shard.banks.read().unwrap();
+            for (&bank_id, bank_lock) in map.iter() {
+                if bank_id < first_bank || bank_id > last_bank {
+                    continue;
                 }
-            }
-        }
-        active_banks.sort_unstable();
-        for bank_id in active_banks {
-            let bank_start = -H + bank_id * BANK_SIZE;
-            let bank_end = bank_start + BANK_SIZE;
-            let lo = start.max(bank_start);
-            let hi = end.min(bank_end);
-            let first_idx = (lo - start) / 9;
-            let last_idx = (hi - 1 - start) / 9;
-            for i in first_idx..=last_idx {
-                let val = self.read_int_exclusive_unchecked(start + i * 9, Width::W9);
-                if !(0..=255).contains(&val) {
-                    return Err(SysError::Einval);
+                let bank = bank_lock.read().unwrap();
+                let bank_start = -H + bank_id * BANK_SIZE;
+                let bank_end = bank_start + BANK_SIZE;
+                let lo = start.max(bank_start);
+                let hi = end.min(bank_end);
+                let first_idx = (lo - start) / 9;
+                let last_idx = (hi - 1 - start) / 9;
+                for i in first_idx..=last_idx {
+                    let tryte_start = start + i * 9;
+                    if tryte_start >= bank_start && tryte_start + 9 <= bank_end {
+                        bank.read_slice((tryte_start - bank_start) as usize, &mut trits);
+                    } else if tryte_start < bank_start {
+                        // Left part lies in bank_id - 1 (guaranteed distinct shard).
+                        let left_len = (bank_start - tryte_start) as usize;
+                        let prev_id = bank_id - 1;
+                        if let Some(prev) = self.shard(prev_id).banks.read().unwrap().get(&prev_id)
+                        {
+                            prev.read()
+                                .unwrap()
+                                .read_slice(BANK_SIZE as usize - left_len, &mut trits[..left_len]);
+                        } else {
+                            trits[..left_len].fill(0);
+                        }
+                        bank.read_slice(0, &mut trits[left_len..]);
+                    } else {
+                        // Right part lies in bank_id + 1 (guaranteed distinct shard).
+                        let left_len = (bank_end - tryte_start) as usize;
+                        bank.read_slice(
+                            (tryte_start - bank_start) as usize,
+                            &mut trits[..left_len],
+                        );
+                        let next_id = bank_id + 1;
+                        if let Some(next) = self.shard(next_id).banks.read().unwrap().get(&next_id)
+                        {
+                            next.read().unwrap().read_slice(0, &mut trits[left_len..]);
+                        } else {
+                            trits[left_len..].fill(0);
+                        }
+                    }
+                    let val = crate::core::decode_int_unchecked(&trits);
+                    if !(0..=255).contains(&val) {
+                        return Err(SysError::Einval);
+                    }
                 }
             }
         }

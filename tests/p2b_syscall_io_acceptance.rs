@@ -999,6 +999,62 @@ fn memory_host_zero_len_write_after_seek_and_sparse_file_cap() {
 }
 
 #[test]
+fn memory_host_append_enomem_preserves_cursor() {
+    // Open an existing 10-byte file with O_WRITE | O_APPEND, SEEK_SET to 3,
+    // write 1 byte exceeding max_file_bytes=10 -> ENOMEM, then verify SEEK_CUR(0) is still 3!
+    let source = ".entry 0
+        .segment code, 0, rx
+        SYSCALL [r_open], [req_open]
+        COPY [req_seek+27], [r_open+27], 27
+        COPY [req_w+27], [r_open+27], 27
+        COPY [req_cur+27], [r_open+27], 27
+        SYSCALL [r_seek], [req_seek]
+        SYSCALL [r_w], [req_w]
+        SYSCALL [r_cur], [req_cur]
+        HALT
+        .segment data, 4000, rw
+        r_open: .zero 81
+        r_seek: .zero 81
+        r_w: .zero 81
+        r_cur: .zero 81
+        one_byte: .tryte 65
+        ; O_READ(1) + O_WRITE(3) + O_APPEND(81) = 85
+        req_open: .word 11
+        .word p_file
+        .word 10
+        .word 85
+        .word 0
+        req_seek: .word 13
+        .word 0
+        .word 3
+        .word 0
+        .word 0
+        req_w: .word 10
+        .word 0
+        .word one_byte
+        .word 1
+        .word 0
+        req_cur: .word 13
+        .word 0
+        .word 0
+        .word 1
+        .word 0
+        .segment ro, 10000, r
+        p_file: .utf8 \"append.bin\"";
+    let image = build(source);
+    let mut host = MemoryHost::new();
+    let dir = host.mount_dir(false);
+    host.insert_file(dir, "append.bin", vec![b'x'; 10]).unwrap();
+    host.set_max_file_bytes(10);
+    let mut vm = Vm::load_with_host(&image, Box::new(host)).unwrap();
+    assert_eq!(vm.run(), ExecState::Halted);
+    assert!(!vm.any_faulted());
+    assert_eq!(resp(&vm, 4000 + 81), (0, 3, 0)); // SEEK_SET 3
+    assert_eq!(resp(&vm, 4000 + 2 * 81), (SysError::Enomem.code(), 0, 0)); // APPEND past cap -> ENOMEM
+    assert_eq!(resp(&vm, 4000 + 3 * 81), (0, 3, 0)); // Cursor MUST still be 3!
+}
+
+#[test]
 fn custom_host_out_of_range_returns_eoverflow_and_bad_read_len_returns_eio() {
     use btvm::host::{ClockId, FileKind, Host, SeekWhence, Stat, Timestamp};
 

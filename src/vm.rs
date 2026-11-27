@@ -403,21 +403,35 @@ impl Vm {
                     if Self::ranges_overlap(i128::from(a1), trit_len, resp_start, 81) {
                         return Err(SysError::Einval);
                     }
-                    let cap = usize::try_from(target).map_err(|_| SysError::Enomem)?;
-                    let mut bytes = Vec::new();
-                    bytes.try_reserve_exact(cap).map_err(|_| SysError::Enomem)?;
-                    bytes.resize(cap, 0);
-                    let copied = self.host.copy_argv(a0, &mut bytes)?;
-                    if copied > bytes.len() {
-                        return Err(SysError::Eio);
+                    let total_target = usize::try_from(target).map_err(|_| SysError::Enomem)?;
+                    let buf_cap = total_target.min(IO_CHUNK_BYTES);
+                    let mut bytes = vec![0u8; buf_cap];
+                    let mut offset = 0_usize;
+                    while offset < total_target {
+                        let chunk = (total_target - offset).min(buf_cap);
+                        let copied = self.host.copy_argv(a0, offset, &mut bytes[..chunk])?;
+                        if copied > chunk {
+                            return Err(SysError::Eio);
+                        }
+                        if copied == 0 {
+                            break;
+                        }
+                        let memory = self.memory_mut();
+                        for (i, &byte) in bytes[..copied].iter().enumerate() {
+                            memory
+                                .write_int_unchecked(
+                                    a1 + ((offset + i) as i64) * 9,
+                                    Width::W9,
+                                    i64::from(byte),
+                                )
+                                .expect("u8 fits W9");
+                        }
+                        offset += copied;
+                        if copied < chunk {
+                            break;
+                        }
                     }
-                    let memory = self.memory_mut();
-                    for (i, &byte) in bytes[..copied].iter().enumerate() {
-                        memory
-                            .write_int_unchecked(a1 + (i as i64) * 9, Width::W9, i64::from(byte))
-                            .expect("u8 fits W9");
-                    }
-                    written = copied as i64;
+                    written = offset as i64;
                 }
                 Ok((written, total))
             }
@@ -494,9 +508,8 @@ impl Vm {
                 }
                 if mode == 0 && count > 0 {
                     // Validate every tryte in [0..count) before writing a single host byte,
-                    // skipping unallocated sparse Banks in O(1) without huge allocations.
-                    self.memory_mut()
-                        .validate_byte_trytes_exclusive(buf, count)?;
+                    // skipping unallocated sparse Banks with zero heap allocation.
+                    self.memory.validate_byte_trytes_exclusive(buf, count)?;
                 }
                 let chunk_bytes = byte_len.min(IO_CHUNK_BYTES as i64) as usize;
                 let raw = if chunk_bytes == 0 {

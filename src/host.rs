@@ -244,13 +244,18 @@ pub trait Host {
         Ok(len as i64)
     }
 
-    /// Copies up to `dst.len()` UTF-8 bytes of argument `index` into `dst`.
-    fn copy_argv(&self, index: i64, dst: &mut [u8]) -> Result<usize, SysError> {
+    /// Copies up to `dst.len()` UTF-8 bytes of argument `index` starting at byte `offset`.
+    fn copy_argv(&self, index: i64, offset: usize, dst: &mut [u8]) -> Result<usize, SysError> {
         let total = self.argv_len(index)?;
         let idx = usize::try_from(index).map_err(|_| SysError::Einval)?;
         let bytes = self.args().get(idx).ok_or(SysError::Einval)?.as_bytes();
-        let n = dst.len().min(bytes.len()).min(total as usize);
-        dst[..n].copy_from_slice(&bytes[..n]);
+        let avail = bytes.len().min(total as usize);
+        if offset >= avail || dst.is_empty() {
+            return Ok(0);
+        }
+        let slice = &bytes[offset..avail];
+        let n = dst.len().min(slice.len());
+        dst[..n].copy_from_slice(&slice[..n]);
         Ok(n)
     }
 }
@@ -508,10 +513,11 @@ impl Host for MemoryHost {
                     return Ok(0);
                 }
                 let data = self.dirs[*dir_id].files.get_mut(key).ok_or(SysError::Eio)?;
-                if *append {
-                    *pos = data.len() as u64;
-                }
-                let start = usize::try_from(*pos).map_err(|_| SysError::Enomem)?;
+                let start = if *append {
+                    data.len()
+                } else {
+                    usize::try_from(*pos).map_err(|_| SysError::Enomem)?
+                };
                 let end = start.checked_add(buf.len()).ok_or(SysError::Enomem)?;
                 if end > self.max_file_bytes {
                     return Err(SysError::Enomem);
