@@ -345,3 +345,182 @@ fn tric_cli_binary_builds_emits_and_executes() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn mir_eval_order_and_side_effects_preserve_semantics() {
+    // 1. Target alias with side-effecting call: `g = (1 + 2) + read_g()` must yield 13, not 6.
+    let src1 = "
+        var g: i27 = 10
+
+        func read_g() -> i27 {
+            return g
+        }
+
+        func main() -> i27 {
+            g = (1 + 2) + read_g()
+            return g
+        }
+    ";
+    let (code1, state1, vm1) = run_tril(src1);
+    assert_eq!(state1, ExecState::Halted);
+    assert!(!vm1.any_faulted());
+    assert_eq!(code1, 13);
+
+    // 2. Binary LHS read before mutating RHS call: `g + change()` must yield 3, not 11.
+    let src2 = "
+        var g: i27 = 1
+
+        func change() -> i27 {
+            g = 9
+            return 2
+        }
+
+        func main() -> i27 {
+            return g + change()
+        }
+    ";
+    let (code2, state2, vm2) = run_tril(src2);
+    assert_eq!(state2, ExecState::Halted);
+    assert!(!vm2.any_faulted());
+    assert_eq!(code2, 3);
+
+    // 3. Call argument pinning across later mutating argument: `pair_sum(g, change())` -> 3.
+    let src3 = "
+        var g: i27 = 1
+
+        func change() -> i27 {
+            g = 9
+            return 2
+        }
+
+        func pair_sum(a: i27, b: i27) -> i27 {
+            return a + b
+        }
+
+        func main() -> i27 {
+            return pair_sum(g, change())
+        }
+    ";
+    let (code3, state3, vm3) = run_tril(src3);
+    assert_eq!(state3, ExecState::Halted);
+    assert!(!vm3.any_faulted());
+    assert_eq!(code3, 3);
+
+    // 4. Local `var` mutation inside RHS `if` expression block does not corrupt already-evaluated LHS.
+    let src4 = "
+        func main() -> i27 {
+            var x: i27 = 1
+            val r: i27 = x + (if true { x = 9; 2 } else { 0 })
+            return r
+        }
+    ";
+    let (code4, state4, vm4) = run_tril(src4);
+    assert_eq!(state4, ExecState::Halted);
+    assert!(!vm4.any_faulted());
+    assert_eq!(code4, 3);
+
+    // 5. Loop `break` inside RHS prevents premature overwrite of LHS target `x`.
+    let src5 = "
+        func main() -> i27 {
+            var x: i27 = 10
+            loop {
+                x = (1 + 2) + (if true { break; 5 } else { 6 })
+            }
+            return x
+        }
+    ";
+    let (code5, state5, vm5) = run_tril(src5);
+    assert_eq!(state5, ExecState::Halted);
+    assert!(!vm5.any_faulted());
+    assert_eq!(code5, 10);
+}
+
+#[test]
+fn unparenthesized_prefix_calls_accept_literals() {
+    let src = "
+        func add_one(x: i27) -> i27 {
+            return x + 1
+        }
+
+        func eval_trit(t: trit) -> i27 {
+            return t as i27
+        }
+
+        func bool_to_i27(b: bool) -> i27 {
+            return (b to trit) as i27
+        }
+
+        func trunc_f54(f: f54) -> i27 {
+            return f to i27
+        }
+
+        func main() -> i27 {
+            val a: i27 = add_one 42
+            val b: i27 = eval_trit 0t+
+            val c: i27 = bool_to_i27 true
+            val d: i27 = trunc_f54 1.5
+            // 43 + 1 + 1 + 1 = 46
+            return a + b + c + d
+        }
+    ";
+    let (code, state, vm) = run_tril(src);
+    assert_eq!(state, ExecState::Halted);
+    assert!(!vm.any_faulted());
+    assert_eq!(code, 46);
+}
+
+#[test]
+fn loop_short_circuit_and_global_init_order_enforcement() {
+    // Legal loop-break initialization and ordered global reference.
+    let valid_var_loop = "
+        val BASE: i27 = 10
+        val DERIVED: i27 = BASE + 5
+        func main() -> i27 {
+            var x: i27
+            loop {
+                x = 7
+                break
+            }
+            return x + DERIVED
+        }
+    ";
+    let (code1, state1, _) = run_tril(valid_var_loop);
+    assert_eq!(state1, ExecState::Halted);
+    assert_eq!(code1, 22);
+
+    let valid_val_loop = "
+        func main() -> i27 {
+            val x: i27
+            loop {
+                x = 7
+                break
+            }
+            return x
+        }
+    ";
+    let (code2, state2, _) = run_tril(valid_val_loop);
+    assert_eq!(state2, ExecState::Halted);
+    assert_eq!(code2, 7);
+
+    let invalid_cases = [
+        // Loop back-edge double assignment to `val x`
+        "func main() -> i27 { val x: i27; var n: i27 = 0; while n < 2 { x = 1; n += 1 }; x = 2; return x }",
+        // `while` break-only init read after loop
+        "func main() -> i27 { var x: i27; var n: i27 = 0; while n < 2 { if n == 1 { x = 1; break }; n += 1 }; return x }",
+        // `while` break-only init of `val x` followed by assignment after loop
+        "func main() -> i27 { val x: i27; var n: i27 = 0; while n < 2 { if n == 1 { x = 1; break }; n += 1 }; x = 2; return 0 }",
+        // `while` continue path re-initializes `val x`
+        "func main() -> i27 { val x: i27; var n: i27 = 0; while n < 2 { x = 1; n += 1; if n == 1 { continue } }; return 0 }",
+        // Short-circuit `false and (...)` does NOT guarantee initialization
+        "func main() -> i27 { var x: i27; val ok: bool = false and (if true { x = 1; true } else { x = 2; true }); if ok { return x }; return x }",
+        // Short-circuit `true and (...)` MAY initialize `val x`, forbidding later assignment
+        "func main() -> i27 { val x: i27; val ok: bool = true and (if true { x = 1; true } else { x = 2; true }); x = 3; return x }",
+        // Global initializer cannot call functions (prevents reading later uninitialized globals)
+        "func get_ready() -> bool { return ready }\nval seen: bool = get_ready()\nval ready: bool = true\nfunc main() -> i27 { return 0 }",
+        // Global initializer cannot mutate earlier globals
+        "var g: i27 = 1\nval h: i27 = if true { g = 2; 3 } else { 4 }\nfunc main() -> i27 { return g + h }",
+    ];
+    for bad in invalid_cases {
+        assert!(tril::check(bad).is_err(), "expected error for:\n{bad}");
+    }
+}

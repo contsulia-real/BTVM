@@ -1,6 +1,6 @@
 //! Lowers Typed HIR into Place-based TCIM-MIR (§7, P3-A1 scalar subset).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use btvm::btf::DecodedFloat;
 
@@ -18,6 +18,8 @@ pub fn lower_program(prog: &TypedProgram) -> MirProgram {
         });
     }
 
+    let global_is_var: Vec<bool> = prog.globals.iter().map(|g| g.is_var).collect();
+
     let mut mir_funcs =
         Vec::with_capacity(prog.funcs.len() + usize::from(!prog.globals.is_empty()));
     let func_ios: Vec<(Type, Vec<Type>)> = prog
@@ -32,12 +34,18 @@ pub fn lower_program(prog: &TypedProgram) -> MirProgram {
         .collect();
 
     for f in &prog.funcs {
-        mir_funcs.push(lower_func(f, &func_ios, &globals));
+        mir_funcs.push(lower_func(f, &func_ios, &globals, &global_is_var));
     }
 
     if !prog.globals.is_empty() {
         let init_id = FuncId(mir_funcs.len());
-        mir_funcs.push(lower_global_init(init_id, prog, &func_ios, &globals));
+        mir_funcs.push(lower_global_init(
+            init_id,
+            prog,
+            &func_ios,
+            &globals,
+            &global_is_var,
+        ));
     }
 
     MirProgram {
@@ -62,12 +70,16 @@ fn lower_global_init(
     prog: &TypedProgram,
     func_ios: &[(Type, Vec<Type>)],
     globals: &[MirGlobal],
+    global_is_var: &[bool],
 ) -> MirFunc {
     let mut ctx = LowerCtx {
         func_ios,
         globals,
+        global_is_var,
         param_index: HashMap::new(),
         local_places: HashMap::new(),
+        local_is_var: HashMap::new(),
+        temp_locals: HashSet::new(),
         locals: Vec::new(),
         locals_trits: 0,
         blocks: vec![BasicBlock {
@@ -104,15 +116,23 @@ fn lower_global_init(
     }
 }
 
-fn lower_func(f: &TypedFunc, func_ios: &[(Type, Vec<Type>)], globals: &[MirGlobal]) -> MirFunc {
+fn lower_func(
+    f: &TypedFunc,
+    func_ios: &[(Type, Vec<Type>)],
+    globals: &[MirGlobal],
+    global_is_var: &[bool],
+) -> MirFunc {
     let param_tys: Vec<Type> = f.params.iter().map(|pid| f.locals[pid.0].ty).collect();
     let (params, io_size) = compute_io_layout(f.return_type, &param_tys);
 
     let mut ctx = LowerCtx {
         func_ios,
         globals,
+        global_is_var,
         param_index: HashMap::new(),
         local_places: HashMap::new(),
+        local_is_var: HashMap::new(),
+        temp_locals: HashSet::new(),
         locals: Vec::new(),
         locals_trits: 0,
         blocks: vec![BasicBlock {
@@ -132,6 +152,9 @@ fn lower_func(f: &TypedFunc, func_ios: &[(Type, Vec<Type>)], globals: &[MirGloba
     for v in &f.locals {
         if !v.is_param {
             let p = ctx.alloc_local(v.name.clone(), v.ty);
+            if let PlaceRoot::Local(lid) = p.root {
+                ctx.local_is_var.insert(lid, v.is_var);
+            }
             ctx.local_places.insert(v.id, p);
         }
     }
@@ -156,8 +179,11 @@ fn lower_func(f: &TypedFunc, func_ios: &[(Type, Vec<Type>)], globals: &[MirGloba
 struct LowerCtx<'a> {
     func_ios: &'a [(Type, Vec<Type>)],
     globals: &'a [MirGlobal],
+    global_is_var: &'a [bool],
     param_index: HashMap<VarId, usize>,
     local_places: HashMap<VarId, Place>,
+    local_is_var: HashMap<LocalId, bool>,
+    temp_locals: HashSet<LocalId>,
     locals: Vec<MirLocal>,
     locals_trits: i64,
     blocks: Vec<BasicBlock>,
@@ -185,7 +211,16 @@ impl<'a> LowerCtx<'a> {
     fn new_temp(&mut self, ty: Type) -> Place {
         let idx = self.temp_counter;
         self.temp_counter += 1;
-        self.alloc_local(format!("__t{idx}"), ty)
+        let p = self.alloc_local(format!("__t{idx}"), ty);
+        if let PlaceRoot::Local(lid) = p.root {
+            self.local_is_var.insert(lid, false);
+            self.temp_locals.insert(lid);
+        }
+        p
+    }
+
+    fn is_temp_place(&self, place: Place) -> bool {
+        matches!(place.root, PlaceRoot::Local(lid) if self.temp_locals.contains(&lid))
     }
 
     fn new_block(&mut self) -> BlockId {
@@ -408,7 +443,7 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    fn expr_reads_place(&self, expr: &TypedExpr, place: Place) -> bool {
+    fn expr_may_read_place(&self, expr: &TypedExpr, place: Place) -> bool {
         match &expr.kind {
             TypedExprKind::IntConst(_)
             | TypedExprKind::TritConst(_)
@@ -418,13 +453,14 @@ impl<'a> LowerCtx<'a> {
                 self.var_place(*id, *is_global, expr.ty) == place
             }
             TypedExprKind::Unary { expr: inner, .. } | TypedExprKind::Cast { expr: inner, .. } => {
-                self.expr_reads_place(inner, place)
+                self.expr_may_read_place(inner, place)
             }
             TypedExprKind::Binary { lhs, rhs, .. } => {
-                self.expr_reads_place(lhs, place) || self.expr_reads_place(rhs, place)
+                self.expr_may_read_place(lhs, place) || self.expr_may_read_place(rhs, place)
             }
             TypedExprKind::Call { args, .. } => {
-                args.iter().any(|a| self.expr_reads_place(a, place))
+                matches!(place.root, PlaceRoot::Global(_))
+                    || args.iter().any(|a| self.expr_may_read_place(a, place))
             }
             TypedExprKind::IfExpr {
                 cond,
@@ -433,19 +469,109 @@ impl<'a> LowerCtx<'a> {
                 else_block,
                 else_val,
             } => {
-                self.expr_reads_place(cond, place)
-                    || block_reads_place(self, then_block, place)
-                    || self.expr_reads_place(then_val, place)
-                    || block_reads_place(self, else_block, place)
-                    || self.expr_reads_place(else_val, place)
+                self.expr_may_read_place(cond, place)
+                    || block_may_read_place(self, then_block, place)
+                    || self.expr_may_read_place(then_val, place)
+                    || block_may_read_place(self, else_block, place)
+                    || self.expr_may_read_place(else_val, place)
             }
             TypedExprKind::MatchExpr { scrutinee, arms } => {
-                self.expr_reads_place(scrutinee, place)
+                self.expr_may_read_place(scrutinee, place)
                     || arms.iter().any(|a| {
-                        block_reads_place(self, &a.body, place)
+                        block_may_read_place(self, &a.body, place)
                             || a.result
                                 .as_ref()
-                                .is_some_and(|r| self.expr_reads_place(r, place))
+                                .is_some_and(|r| self.expr_may_read_place(r, place))
+                    })
+            }
+        }
+    }
+
+    fn expr_may_mutate_place(&self, expr: &TypedExpr, place: Place) -> bool {
+        match place.root {
+            PlaceRoot::Global(idx) if !self.global_is_var[idx] => return false,
+            PlaceRoot::Local(lid) if !self.local_is_var.get(&lid).copied().unwrap_or(false) => {
+                return false
+            }
+            PlaceRoot::Param(_) | PlaceRoot::ReturnSlot => return false,
+            PlaceRoot::Global(_) | PlaceRoot::Local(_) => {}
+        }
+        match &expr.kind {
+            TypedExprKind::IntConst(_)
+            | TypedExprKind::TritConst(_)
+            | TypedExprKind::BoolConst(_)
+            | TypedExprKind::FloatConst(_)
+            | TypedExprKind::Var { .. } => false,
+            TypedExprKind::Unary { expr: inner, .. } | TypedExprKind::Cast { expr: inner, .. } => {
+                self.expr_may_mutate_place(inner, place)
+            }
+            TypedExprKind::Binary { lhs, rhs, .. } => {
+                self.expr_may_mutate_place(lhs, place) || self.expr_may_mutate_place(rhs, place)
+            }
+            TypedExprKind::Call { args, .. } => {
+                matches!(place.root, PlaceRoot::Global(_))
+                    || args.iter().any(|a| self.expr_may_mutate_place(a, place))
+            }
+            TypedExprKind::IfExpr {
+                cond,
+                then_block,
+                then_val,
+                else_block,
+                else_val,
+            } => {
+                self.expr_may_mutate_place(cond, place)
+                    || block_may_mutate_place(self, then_block, place)
+                    || self.expr_may_mutate_place(then_val, place)
+                    || block_may_mutate_place(self, else_block, place)
+                    || self.expr_may_mutate_place(else_val, place)
+            }
+            TypedExprKind::MatchExpr { scrutinee, arms } => {
+                self.expr_may_mutate_place(scrutinee, place)
+                    || arms.iter().any(|a| {
+                        block_may_mutate_place(self, &a.body, place)
+                            || a.result
+                                .as_ref()
+                                .is_some_and(|r| self.expr_may_mutate_place(r, place))
+                    })
+            }
+        }
+    }
+
+    fn expr_has_control_or_side_effects(&self, expr: &TypedExpr) -> bool {
+        match &expr.kind {
+            TypedExprKind::IntConst(_)
+            | TypedExprKind::TritConst(_)
+            | TypedExprKind::BoolConst(_)
+            | TypedExprKind::FloatConst(_)
+            | TypedExprKind::Var { .. } => false,
+            TypedExprKind::Unary { expr: inner, .. } | TypedExprKind::Cast { expr: inner, .. } => {
+                self.expr_has_control_or_side_effects(inner)
+            }
+            TypedExprKind::Binary { lhs, rhs, .. } => {
+                self.expr_has_control_or_side_effects(lhs)
+                    || self.expr_has_control_or_side_effects(rhs)
+            }
+            TypedExprKind::Call { .. } => true,
+            TypedExprKind::IfExpr {
+                cond,
+                then_block,
+                then_val,
+                else_block,
+                else_val,
+            } => {
+                self.expr_has_control_or_side_effects(cond)
+                    || block_has_control_or_side_effects(self, then_block)
+                    || self.expr_has_control_or_side_effects(then_val)
+                    || block_has_control_or_side_effects(self, else_block)
+                    || self.expr_has_control_or_side_effects(else_val)
+            }
+            TypedExprKind::MatchExpr { scrutinee, arms } => {
+                self.expr_has_control_or_side_effects(scrutinee)
+                    || arms.iter().any(|a| {
+                        block_has_control_or_side_effects(self, &a.body)
+                            || a.result
+                                .as_ref()
+                                .is_some_and(|r| self.expr_has_control_or_side_effects(r))
                     })
             }
         }
@@ -495,7 +621,13 @@ impl<'a> LowerCtx<'a> {
             }
             TypedExprKind::Unary { op, expr: inner } => {
                 let d = self.alloc_dst(dst, expr.ty);
-                let src = self.lower_expr(inner, Some(d));
+                let inner_dst =
+                    if !self.is_temp_place(d) && self.expr_has_control_or_side_effects(inner) {
+                        None
+                    } else {
+                        Some(d)
+                    };
+                let src = self.lower_expr(inner, inner_dst);
                 self.emit(MirStmt::Unary {
                     dst: d,
                     op: *op,
@@ -550,8 +682,12 @@ impl<'a> LowerCtx<'a> {
                 }
 
                 let d = self.alloc_dst(dst, expr.ty);
-                // Destination propagation: reuse `d` for `lhs` ONLY if `rhs` does NOT read `d`.
-                let l_dst = if !self.expr_reads_place(rhs, d)
+                let rhs_has_effects = self.expr_has_control_or_side_effects(rhs);
+                let safe_d_target = self.is_temp_place(d) || !rhs_has_effects;
+                // Destination propagation: reuse `d` for `lhs` ONLY if `rhs` cannot read `d`
+                // and cannot abort/side-effect before `d` should be written.
+                let l_dst = if safe_d_target
+                    && !self.expr_may_read_place(rhs, d)
                     && lhs.ty == d.ty
                     && !matches!(lhs.kind, TypedExprKind::Var { .. })
                 {
@@ -559,13 +695,24 @@ impl<'a> LowerCtx<'a> {
                 } else {
                     None
                 };
-                let l = self.lower_expr(lhs, l_dst);
-                let r_dst =
-                    if rhs.ty == d.ty && l != d && !matches!(rhs.kind, TypedExprKind::Var { .. }) {
-                        Some(d)
-                    } else {
-                        None
-                    };
+                let mut l = self.lower_expr(lhs, l_dst);
+                if self.expr_may_mutate_place(rhs, l) {
+                    let pinned = self.new_temp(l.ty);
+                    self.emit(MirStmt::Copy {
+                        dst: pinned,
+                        src: l,
+                    });
+                    l = pinned;
+                }
+                let r_dst = if safe_d_target
+                    && rhs.ty == d.ty
+                    && l != d
+                    && !matches!(rhs.kind, TypedExprKind::Var { .. })
+                {
+                    Some(d)
+                } else {
+                    None
+                };
                 let r = self.lower_expr(rhs, r_dst);
                 self.emit(MirStmt::Binary {
                     dst: d,
@@ -583,7 +730,13 @@ impl<'a> LowerCtx<'a> {
                 let d = self.alloc_dst(dst, expr.ty);
                 let to_ty = expr.ty;
                 if *from_ty == to_ty {
-                    let s = self.lower_expr(inner, Some(d));
+                    let inner_dst =
+                        if !self.is_temp_place(d) && self.expr_has_control_or_side_effects(inner) {
+                            None
+                        } else {
+                            Some(d)
+                        };
+                    let s = self.lower_expr(inner, inner_dst);
                     if s != d {
                         self.emit(MirStmt::Copy { dst: d, src: s });
                     }
@@ -611,8 +764,20 @@ impl<'a> LowerCtx<'a> {
             }
             TypedExprKind::Call { func, args } => {
                 let mut arg_places = Vec::with_capacity(args.len());
-                for arg in args {
-                    arg_places.push(self.lower_expr(arg, None));
+                for (i, arg) in args.iter().enumerate() {
+                    let mut p = self.lower_expr(arg, None);
+                    if args[i + 1..]
+                        .iter()
+                        .any(|later| self.expr_may_mutate_place(later, p))
+                    {
+                        let pinned = self.new_temp(p.ty);
+                        self.emit(MirStmt::Copy {
+                            dst: pinned,
+                            src: p,
+                        });
+                        p = pinned;
+                    }
+                    arg_places.push(p);
                 }
                 let ret_ty = self.func_ios[func.0].0;
                 let call_dst = if ret_ty == Type::Unit {
@@ -675,11 +840,11 @@ impl<'a> LowerCtx<'a> {
     }
 }
 
-fn block_reads_place(ctx: &LowerCtx<'_>, block: &TypedBlock, place: Place) -> bool {
+fn block_may_read_place(ctx: &LowerCtx<'_>, block: &TypedBlock, place: Place) -> bool {
     for stmt in &block.stmts {
         match stmt {
             TypedStmt::Assign { value, .. } | TypedStmt::Expr(value) => {
-                if ctx.expr_reads_place(value, place) {
+                if ctx.expr_may_read_place(value, place) {
                     return true;
                 }
             }
@@ -688,38 +853,157 @@ fn block_reads_place(ctx: &LowerCtx<'_>, block: &TypedBlock, place: Place) -> bo
                 then_block,
                 else_block,
             } => {
-                if ctx.expr_reads_place(cond, place)
-                    || block_reads_place(ctx, then_block, place)
+                if ctx.expr_may_read_place(cond, place)
+                    || block_may_read_place(ctx, then_block, place)
                     || else_block
                         .as_ref()
-                        .is_some_and(|eb| block_reads_place(ctx, eb, place))
+                        .is_some_and(|eb| block_may_read_place(ctx, eb, place))
                 {
                     return true;
                 }
             }
             TypedStmt::While { cond, body } => {
-                if ctx.expr_reads_place(cond, place) || block_reads_place(ctx, body, place) {
+                if ctx.expr_may_read_place(cond, place) || block_may_read_place(ctx, body, place) {
                     return true;
                 }
             }
             TypedStmt::Loop { body } => {
-                if block_reads_place(ctx, body, place) {
+                if block_may_read_place(ctx, body, place) {
                     return true;
                 }
             }
             TypedStmt::Match { scrutinee, arms } => {
-                if ctx.expr_reads_place(scrutinee, place)
-                    || arms.iter().any(|a| block_reads_place(ctx, &a.body, place))
+                if ctx.expr_may_read_place(scrutinee, place)
+                    || arms
+                        .iter()
+                        .any(|a| block_may_read_place(ctx, &a.body, place))
                 {
                     return true;
                 }
             }
             TypedStmt::Return { value: Some(v) } => {
-                if ctx.expr_reads_place(v, place) {
+                if ctx.expr_may_read_place(v, place) {
                     return true;
                 }
             }
             TypedStmt::Break | TypedStmt::Continue | TypedStmt::Return { value: None } => {}
+        }
+    }
+    false
+}
+
+fn block_may_mutate_place(ctx: &LowerCtx<'_>, block: &TypedBlock, place: Place) -> bool {
+    for stmt in &block.stmts {
+        match stmt {
+            TypedStmt::Assign {
+                target,
+                is_global,
+                value,
+            } => {
+                if ctx.var_place(*target, *is_global, value.ty) == place
+                    || ctx.expr_may_mutate_place(value, place)
+                {
+                    return true;
+                }
+            }
+            TypedStmt::Expr(value) => {
+                if ctx.expr_may_mutate_place(value, place) {
+                    return true;
+                }
+            }
+            TypedStmt::If {
+                cond,
+                then_block,
+                else_block,
+            } => {
+                if ctx.expr_may_mutate_place(cond, place)
+                    || block_may_mutate_place(ctx, then_block, place)
+                    || else_block
+                        .as_ref()
+                        .is_some_and(|eb| block_may_mutate_place(ctx, eb, place))
+                {
+                    return true;
+                }
+            }
+            TypedStmt::While { cond, body } => {
+                if ctx.expr_may_mutate_place(cond, place)
+                    || block_may_mutate_place(ctx, body, place)
+                {
+                    return true;
+                }
+            }
+            TypedStmt::Loop { body } => {
+                if block_may_mutate_place(ctx, body, place) {
+                    return true;
+                }
+            }
+            TypedStmt::Match { scrutinee, arms } => {
+                if ctx.expr_may_mutate_place(scrutinee, place)
+                    || arms
+                        .iter()
+                        .any(|a| block_may_mutate_place(ctx, &a.body, place))
+                {
+                    return true;
+                }
+            }
+            TypedStmt::Return { value: Some(v) } => {
+                if ctx.expr_may_mutate_place(v, place) {
+                    return true;
+                }
+            }
+            TypedStmt::Break | TypedStmt::Continue | TypedStmt::Return { value: None } => {}
+        }
+    }
+    false
+}
+
+fn block_has_control_or_side_effects(ctx: &LowerCtx<'_>, block: &TypedBlock) -> bool {
+    for stmt in &block.stmts {
+        match stmt {
+            TypedStmt::Assign { .. }
+            | TypedStmt::Return { .. }
+            | TypedStmt::Break
+            | TypedStmt::Continue => return true,
+            TypedStmt::Expr(value) => {
+                if ctx.expr_has_control_or_side_effects(value) {
+                    return true;
+                }
+            }
+            TypedStmt::If {
+                cond,
+                then_block,
+                else_block,
+            } => {
+                if ctx.expr_has_control_or_side_effects(cond)
+                    || block_has_control_or_side_effects(ctx, then_block)
+                    || else_block
+                        .as_ref()
+                        .is_some_and(|eb| block_has_control_or_side_effects(ctx, eb))
+                {
+                    return true;
+                }
+            }
+            TypedStmt::While { cond, body } => {
+                if ctx.expr_has_control_or_side_effects(cond)
+                    || block_has_control_or_side_effects(ctx, body)
+                {
+                    return true;
+                }
+            }
+            TypedStmt::Loop { body } => {
+                if block_has_control_or_side_effects(ctx, body) {
+                    return true;
+                }
+            }
+            TypedStmt::Match { scrutinee, arms } => {
+                if ctx.expr_has_control_or_side_effects(scrutinee)
+                    || arms
+                        .iter()
+                        .any(|a| block_has_control_or_side_effects(ctx, &a.body))
+                {
+                    return true;
+                }
+            }
         }
     }
     false

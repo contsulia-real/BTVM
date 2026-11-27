@@ -275,13 +275,15 @@ pub fn parse_decimal_btf(
     let trimmed = trimmed_end.trim_start_matches('0');
     let sign = if negative { -1 } else { 1 };
 
-    // Fast magnitude bounds check before constructing large powers of 10:
-    // 10^k ~= 3^(k * 2.0959). e_max <= 9841, e_min - 45 >= -9886.
-    let approx_ternary_mag = (trimmed.len() as i128 - 1) * 2 + i128::from(dec_exp) * 21 / 10;
-    if approx_ternary_mag > i128::from(format.e_max()) + 100 {
+    // Proven integer-only magnitude bounds check using 3^209 < 10^100 < 3^210.
+    // Let dec_order = (trimmed.len() - 1) + dec_exp, so 10^dec_order <= V < 10^(dec_order + 1).
+    let dec_order = (trimmed.len() as i128 - 1) + i128::from(dec_exp);
+    let max_ternary_exp = i128::from(format.e_max()) + 1;
+    if dec_order > 0 && dec_order.saturating_mul(209) >= max_ternary_exp * 100 {
         return Ok(DecodedFloat::Inf(sign));
     }
-    if approx_ternary_mag < i128::from(format.e_min() - format.precision() as i32) - 100 {
+    let min_ternary_exp = i128::from(format.e_min() - format.precision() as i32 - 1);
+    if dec_order + 1 < 0 && (-(dec_order + 1)).saturating_mul(209) >= (-min_ternary_exp) * 100 {
         return Ok(DecodedFloat::Zero);
     }
 
@@ -290,9 +292,13 @@ pub fn parse_decimal_btf(
         mant.mul_add_u32(10, u32::from(ch - b'0'));
     }
     let (num, den) = if dec_exp >= 0 {
-        (mant.mul(&BigUint::pow(10, dec_exp as u32)), BigUint::one())
+        let pow =
+            u32::try_from(dec_exp).map_err(|_| format!("float exponent too large in '{raw}'"))?;
+        (mant.mul(&BigUint::pow(10, pow)), BigUint::one())
     } else {
-        (mant, BigUint::pow(10, (-dec_exp) as u32))
+        let pow =
+            u32::try_from(-dec_exp).map_err(|_| format!("float exponent too large in '{raw}'"))?;
+        (mant, BigUint::pow(10, pow))
     };
 
     Ok(round_rational(sign, num, den, format))
@@ -424,5 +430,21 @@ mod tests {
         ));
         let twice = btvm::btf::fadd(one_point_5, one_point_5, FloatFormat::Float54);
         assert_eq!(btvm::btf::ftoi(twice).unwrap(), 3);
+    }
+
+    #[test]
+    fn long_significant_digits_do_not_falsely_underflow_or_overflow() {
+        // 2000-digit literal near 10^-160 is well within Float27 subnormal/normal range (> 3^-384),
+        // unlike the earlier approximate truncation bug.
+        let tiny_2000 = format!("1.{}e-160", "0".repeat(1998) + "5");
+        let parsed_tiny = parse_decimal_btf(&tiny_2000, false, FloatFormat::Float27).unwrap();
+        let ref_tiny = parse_decimal_btf("1e-160", false, FloatFormat::Float27).unwrap();
+        assert!(matches!(parsed_tiny, DecodedFloat::Finite { sign: 1, .. }));
+        assert_eq!(parsed_tiny, ref_tiny);
+
+        // 2000-digit literal near 10^173 is finite in Float27 (max finite ~ 3^365 * 0.5 ~ 1.46e174? wait: 3^364 * (3/2) ~ 2.19e173).
+        let huge_2000 = format!("1.{}e173", "0".repeat(1998) + "1");
+        let parsed_huge = parse_decimal_btf(&huge_2000, false, FloatFormat::Float27).unwrap();
+        assert!(matches!(parsed_huge, DecodedFloat::Finite { sign: 1, .. }));
     }
 }

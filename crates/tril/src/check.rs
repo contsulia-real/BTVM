@@ -27,7 +27,7 @@ struct FuncSig {
     return_type: Type,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct InitState {
     must: HashSet<VarId>,
     may: HashSet<VarId>,
@@ -52,6 +52,26 @@ impl InitState {
             may: self.may.union(&other.may).copied().collect(),
         }
     }
+
+    fn join_all(states: &[InitState]) -> Self {
+        assert!(!states.is_empty());
+        let mut acc = states[0].clone();
+        for s in &states[1..] {
+            acc = acc.intersect(s);
+        }
+        acc
+    }
+
+    fn retain_below(&mut self, limit: usize) {
+        self.must.retain(|id| id.0 < limit);
+        self.may.retain(|id| id.0 < limit);
+    }
+}
+
+#[derive(Clone, Default)]
+struct LoopFlow {
+    break_inits: Vec<InitState>,
+    continue_inits: Vec<InitState>,
 }
 
 pub fn check_program(program: &Program) -> Result<TypedProgram, CompileError> {
@@ -197,7 +217,7 @@ struct Checker {
 
 impl Checker {
     fn check_global_init(&self, expr: &Expr, target: Type) -> Result<TypedExpr, CompileError> {
-        // Globals can reference previously declared globals or constant expressions.
+        // Globals can reference previously declared globals or pure constant expressions.
         let mut fn_ctx = FnChecker {
             globals: &self.global_names,
             all_funcs: &mut Vec::new(),
@@ -207,7 +227,9 @@ impl Checker {
             locals: Vec::new(),
             init: InitState::new(),
             return_type: Type::Unit,
-            loop_depth: 0,
+            loop_stack: Vec::new(),
+            reachable: true,
+            in_global_init: true,
             symbol_prefix: "__global",
         };
         let checked = fn_ctx.check_expr(expr, Some(target))?;
@@ -232,7 +254,9 @@ impl Checker {
             locals: Vec::new(),
             init: InitState::new(),
             return_type: sig.return_type,
-            loop_depth: 0,
+            loop_stack: Vec::new(),
+            reachable: true,
+            in_global_init: false,
             symbol_prefix: &sig.symbol,
         };
 
@@ -271,7 +295,8 @@ impl Checker {
             param_ids.push(pid);
         }
 
-        let (typed_body, always_returns) = fn_ctx.check_block(&decl.body)?;
+        let typed_body = fn_ctx.check_block(&decl.body)?;
+        let always_returns = !fn_ctx.reachable;
         if sig.return_type != Type::Unit && !always_returns {
             return Err(CompileError::new(
                 decl.span,
@@ -305,7 +330,9 @@ struct FnChecker<'a> {
     locals: Vec<TypedVar>,
     init: InitState,
     return_type: Type,
-    loop_depth: usize,
+    loop_stack: Vec<LoopFlow>,
+    reachable: bool,
+    in_global_init: bool,
     symbol_prefix: &'a str,
 }
 
@@ -338,15 +365,20 @@ impl<'a> FnChecker<'a> {
                 .is_some_and(|s| s.contains_key(name))
     }
 
-    fn check_block(&mut self, block: &Block) -> Result<(TypedBlock, bool), CompileError> {
+    fn check_block(&mut self, block: &Block) -> Result<TypedBlock, CompileError> {
         self.local_scopes.push(HashMap::new());
         self.func_scopes.push(HashMap::new());
         let mut stmts = Vec::new();
-        let mut returns = false;
 
         // First register nested local functions inside this block so mutual/forward local calls work cleanly.
         for stmt in &block.stmts {
             if let Stmt::LocalFunc(decl) = stmt {
+                if self.in_global_init {
+                    return Err(CompileError::new(
+                        decl.span,
+                        "local functions are not allowed in global initializers",
+                    ));
+                }
                 if decl.receiver.is_some() {
                     return Err(CompileError::new(
                         decl.span,
@@ -405,7 +437,9 @@ impl<'a> FnChecker<'a> {
                     locals: Vec::new(),
                     init: InitState::new(),
                     return_type: sig.return_type,
-                    loop_depth: 0,
+                    loop_stack: Vec::new(),
+                    reachable: true,
+                    in_global_init: false,
                     symbol_prefix: &sig.symbol.clone(),
                 };
                 let mut param_ids = Vec::new();
@@ -430,7 +464,8 @@ impl<'a> FnChecker<'a> {
                     nested.init.mark_init(pid);
                     param_ids.push(pid);
                 }
-                let (body, always_ret) = nested.check_block(&decl.body)?;
+                let body = nested.check_block(&decl.body)?;
+                let always_ret = !nested.reachable;
                 if sig.return_type != Type::Unit && !always_ret {
                     return Err(CompileError::new(
                         decl.span,
@@ -456,21 +491,18 @@ impl<'a> FnChecker<'a> {
             if matches!(stmt, Stmt::LocalFunc(_)) {
                 continue;
             }
-            let (checked, stmt_returns) = self.check_stmt(stmt)?;
+            let checked = self.check_stmt(stmt)?;
             stmts.extend(checked);
-            if stmt_returns {
-                returns = true;
-            }
         }
 
         self.func_scopes.pop();
         self.local_scopes.pop();
-        Ok((TypedBlock { stmts }, returns))
+        Ok(TypedBlock { stmts })
     }
 
-    fn check_stmt(&mut self, stmt: &Stmt) -> Result<(Vec<TypedStmt>, bool), CompileError> {
+    fn check_stmt(&mut self, stmt: &Stmt) -> Result<Vec<TypedStmt>, CompileError> {
         match stmt {
-            Stmt::LocalFunc(_) => Ok((Vec::new(), false)),
+            Stmt::LocalFunc(_) => Ok(Vec::new()),
             Stmt::Binding(bind) => {
                 if self.name_in_current_scope(&bind.name) {
                     return Err(CompileError::new(
@@ -532,7 +564,7 @@ impl<'a> FnChecker<'a> {
                     }
                 };
                 let _ = ty;
-                Ok((out, false))
+                Ok(out)
             }
             Stmt::Assign {
                 target,
@@ -543,6 +575,12 @@ impl<'a> FnChecker<'a> {
                 let entry = self.lookup_var(target).cloned().ok_or_else(|| {
                     CompileError::new(*span, format!("unknown variable '{target}'"))
                 })?;
+                if self.in_global_init && entry.is_global {
+                    return Err(CompileError::new(
+                        *span,
+                        "assignments to globals are not allowed in global initializers",
+                    ));
+                }
                 if *op == AssignOp::Assign {
                     if !entry.is_var && (entry.is_global || self.init.may.contains(&entry.id)) {
                         return Err(CompileError::new(
@@ -553,14 +591,11 @@ impl<'a> FnChecker<'a> {
                     let e = self.check_expr(value, Some(entry.ty))?;
                     let coerced = self.coerce_to(e, entry.ty, *span)?;
                     self.init.mark_init(entry.id);
-                    Ok((
-                        vec![TypedStmt::Assign {
-                            target: entry.id,
-                            is_global: entry.is_global,
-                            value: coerced,
-                        }],
-                        false,
-                    ))
+                    Ok(vec![TypedStmt::Assign {
+                        target: entry.id,
+                        is_global: entry.is_global,
+                        value: coerced,
+                    }])
                 } else {
                     if !entry.is_var {
                         return Err(CompileError::new(
@@ -606,14 +641,11 @@ impl<'a> FnChecker<'a> {
                         ty: entry.ty,
                         span: *span,
                     };
-                    Ok((
-                        vec![TypedStmt::Assign {
-                            target: entry.id,
-                            is_global: entry.is_global,
-                            value: combined,
-                        }],
-                        false,
-                    ))
+                    Ok(vec![TypedStmt::Assign {
+                        target: entry.id,
+                        is_global: entry.is_global,
+                        value: combined,
+                    }])
                 }
             }
             Stmt::If {
@@ -629,71 +661,194 @@ impl<'a> FnChecker<'a> {
                         format!("`if` condition must be `bool`, found `{}`", c.ty.name()),
                     ));
                 }
-                let saved_init = self.init.clone();
-                let (tb, then_ret) = self.check_block(then_block)?;
+                let after_cond_init = self.init.clone();
+                let after_cond_reach = self.reachable;
+                let tb = self.check_block(then_block)?;
                 let then_init = self.init.clone();
-                self.init = saved_init.clone();
-                let (eb_opt, else_ret, else_init) = match else_branch {
+                let then_reach = self.reachable;
+
+                self.init = after_cond_init.clone();
+                self.reachable = after_cond_reach;
+                let (eb_opt, else_init, else_reach) = match else_branch {
                     Some(ElseBranch::Block(b)) => {
-                        let (eb, er) = self.check_block(b)?;
-                        (Some(eb), er, self.init.clone())
+                        let eb = self.check_block(b)?;
+                        (Some(eb), self.init.clone(), self.reachable)
                     }
                     Some(ElseBranch::ElseIf(elif)) => {
-                        let (es, er) = self.check_stmt(elif)?;
-                        (Some(TypedBlock { stmts: es }), er, self.init.clone())
+                        let es = self.check_stmt(elif)?;
+                        (
+                            Some(TypedBlock { stmts: es }),
+                            self.init.clone(),
+                            self.reachable,
+                        )
                     }
-                    None => (None, false, saved_init),
+                    None => (None, after_cond_init, after_cond_reach),
                 };
-                self.init = match (then_ret, else_ret) {
-                    (true, true) => then_init.intersect(&else_init),
-                    (true, false) => else_init,
-                    (false, true) => then_init,
-                    (false, false) => then_init.intersect(&else_init),
-                };
-                Ok((
-                    vec![TypedStmt::If {
-                        cond: c,
-                        then_block: tb,
-                        else_block: eb_opt,
-                    }],
-                    then_ret && else_ret,
-                ))
+                match (then_reach, else_reach) {
+                    (true, true) => {
+                        self.init = then_init.intersect(&else_init);
+                        self.reachable = true;
+                    }
+                    (true, false) => {
+                        self.init = then_init;
+                        self.reachable = true;
+                    }
+                    (false, true) => {
+                        self.init = else_init;
+                        self.reachable = true;
+                    }
+                    (false, false) => {
+                        self.init = then_init.intersect(&else_init);
+                        self.reachable = false;
+                    }
+                }
+                Ok(vec![TypedStmt::If {
+                    cond: c,
+                    then_block: tb,
+                    else_block: eb_opt,
+                }])
             }
             Stmt::While { cond, body, span } => {
-                let c = self.check_expr(cond, Some(Type::Bool))?;
-                if c.ty != Type::Bool {
-                    return Err(CompileError::new(
-                        *span,
-                        format!("`while` condition must be `bool`, found `{}`", c.ty.name()),
-                    ));
+                let mut entry_init = self.init.clone();
+                let entry_reach = self.reachable;
+                let saved_locals = self.locals.len();
+                let saved_funcs = self.all_funcs.len();
+                entry_init.retain_below(saved_locals);
+                let mut header_init = entry_init.clone();
+
+                loop {
+                    self.locals.truncate(saved_locals);
+                    self.all_funcs.truncate(saved_funcs);
+                    self.init = header_init.clone();
+                    self.reachable = entry_reach;
+
+                    let c = self.check_expr(cond, Some(Type::Bool))?;
+                    if c.ty != Type::Bool {
+                        return Err(CompileError::new(
+                            *span,
+                            format!("`while` condition must be `bool`, found `{}`", c.ty.name()),
+                        ));
+                    }
+                    let after_cond_init = self.init.clone();
+                    let after_cond_reach = self.reachable;
+
+                    self.loop_stack.push(LoopFlow::default());
+                    let tb = self.check_block(body)?;
+                    let mut flow = self.loop_stack.pop().unwrap();
+
+                    let mut back_edges = std::mem::take(&mut flow.continue_inits);
+                    if self.reachable {
+                        back_edges.push(self.init.clone());
+                    }
+                    for st in &mut back_edges {
+                        st.retain_below(saved_locals);
+                    }
+
+                    if !back_edges.is_empty() {
+                        let mut all = Vec::with_capacity(1 + back_edges.len());
+                        all.push(entry_init.clone());
+                        all.extend(back_edges);
+                        let next_header = InitState::join_all(&all);
+                        if next_header != header_init {
+                            header_init = next_header;
+                            continue;
+                        }
+                    }
+
+                    let mut exit_states = Vec::new();
+                    if after_cond_reach {
+                        let mut s = after_cond_init;
+                        s.retain_below(saved_locals);
+                        exit_states.push(s);
+                    }
+                    for mut brk in flow.break_inits {
+                        brk.retain_below(saved_locals);
+                        exit_states.push(brk);
+                    }
+                    if exit_states.is_empty() {
+                        self.reachable = false;
+                    } else {
+                        self.init = InitState::join_all(&exit_states);
+                        self.reachable = true;
+                    }
+                    return Ok(vec![TypedStmt::While { cond: c, body: tb }]);
                 }
-                let saved_init = self.init.clone();
-                self.loop_depth += 1;
-                let (tb, _) = self.check_block(body)?;
-                self.loop_depth -= 1;
-                self.init = saved_init;
-                Ok((vec![TypedStmt::While { cond: c, body: tb }], false))
             }
             Stmt::Loop { body, .. } => {
-                let saved_init = self.init.clone();
-                self.loop_depth += 1;
-                let (tb, _) = self.check_block(body)?;
-                self.loop_depth -= 1;
-                self.init = saved_init;
-                let has_break = block_has_break(body);
-                Ok((vec![TypedStmt::Loop { body: tb }], !has_break))
+                let mut entry_init = self.init.clone();
+                let entry_reach = self.reachable;
+                let saved_locals = self.locals.len();
+                let saved_funcs = self.all_funcs.len();
+                entry_init.retain_below(saved_locals);
+                let mut header_init = entry_init.clone();
+
+                loop {
+                    self.locals.truncate(saved_locals);
+                    self.all_funcs.truncate(saved_funcs);
+                    self.init = header_init.clone();
+                    self.reachable = entry_reach;
+
+                    self.loop_stack.push(LoopFlow::default());
+                    let tb = self.check_block(body)?;
+                    let mut flow = self.loop_stack.pop().unwrap();
+
+                    let mut back_edges = std::mem::take(&mut flow.continue_inits);
+                    if self.reachable {
+                        back_edges.push(self.init.clone());
+                    }
+                    for st in &mut back_edges {
+                        st.retain_below(saved_locals);
+                    }
+
+                    if !back_edges.is_empty() {
+                        let mut all = Vec::with_capacity(1 + back_edges.len());
+                        all.push(entry_init.clone());
+                        all.extend(back_edges);
+                        let next_header = InitState::join_all(&all);
+                        if next_header != header_init {
+                            header_init = next_header;
+                            continue;
+                        }
+                    }
+
+                    if flow.break_inits.is_empty() {
+                        self.reachable = false;
+                    } else {
+                        let mut exits = flow.break_inits;
+                        for s in &mut exits {
+                            s.retain_below(saved_locals);
+                        }
+                        self.init = InitState::join_all(&exits);
+                        self.reachable = entry_reach;
+                    }
+                    return Ok(vec![TypedStmt::Loop { body: tb }]);
+                }
             }
             Stmt::Break(span) => {
-                if self.loop_depth == 0 {
+                if self.loop_stack.is_empty() {
                     return Err(CompileError::new(*span, "`break` outside of loop"));
                 }
-                Ok((vec![TypedStmt::Break], false))
+                if self.reachable {
+                    let init = self.init.clone();
+                    self.loop_stack.last_mut().unwrap().break_inits.push(init);
+                }
+                self.reachable = false;
+                Ok(vec![TypedStmt::Break])
             }
             Stmt::Continue(span) => {
-                if self.loop_depth == 0 {
+                if self.loop_stack.is_empty() {
                     return Err(CompileError::new(*span, "`continue` outside of loop"));
                 }
-                Ok((vec![TypedStmt::Continue], false))
+                if self.reachable {
+                    let init = self.init.clone();
+                    self.loop_stack
+                        .last_mut()
+                        .unwrap()
+                        .continue_inits
+                        .push(init);
+                }
+                self.reachable = false;
+                Ok(vec![TypedStmt::Continue])
             }
             Stmt::Return { value, span } => {
                 let ret_val = match (self.return_type, value) {
@@ -715,15 +870,16 @@ impl<'a> FnChecker<'a> {
                         ));
                     }
                 };
-                Ok((vec![TypedStmt::Return { value: ret_val }], true))
+                self.reachable = false;
+                Ok(vec![TypedStmt::Return { value: ret_val }])
             }
             Stmt::Match(m) => {
-                let (scrutinee, arms, all_ret, _) = self.check_match(m, false)?;
-                Ok((vec![TypedStmt::Match { scrutinee, arms }], all_ret))
+                let (scrutinee, arms, _) = self.check_match(m, false)?;
+                Ok(vec![TypedStmt::Match { scrutinee, arms }])
             }
             Stmt::Expr { expr, .. } => {
                 let e = self.check_expr(expr, None)?;
-                Ok((vec![TypedStmt::Expr(e)], false))
+                Ok(vec![TypedStmt::Expr(e)])
             }
         }
     }
@@ -754,7 +910,7 @@ impl<'a> FnChecker<'a> {
         &mut self,
         m: &MatchNode,
         as_expr: bool,
-    ) -> Result<(TypedExpr, Vec<TypedMatchArm>, bool, Option<Type>), CompileError> {
+    ) -> Result<(TypedExpr, Vec<TypedMatchArm>, Option<Type>), CompileError> {
         let scr = self.check_expr(&m.scrutinee, Some(Type::Trit))?;
         if scr.ty != Type::Trit {
             return Err(CompileError::new(
@@ -768,9 +924,9 @@ impl<'a> FnChecker<'a> {
 
         let mut seen = [false; 3]; // -1 -> 0, 0 -> 1, +1 -> 2
         let mut saw_wildcard = false;
-        let saved_init = self.init.clone();
-        let mut merged_init: Option<InitState> = None;
-        let mut all_ret = !m.arms.is_empty();
+        let after_scr_init = self.init.clone();
+        let after_scr_reach = self.reachable;
+        let mut reachable_inits: Vec<InitState> = Vec::new();
         let mut result_ty: Option<Type> = None;
         let mut typed_arms = Vec::with_capacity(m.arms.len());
 
@@ -802,8 +958,9 @@ impl<'a> FnChecker<'a> {
                 }
             };
 
-            self.init = saved_init.clone();
-            let (body, arm_ret, arm_res) = match &arm.body {
+            self.init = after_scr_init.clone();
+            self.reachable = after_scr_reach;
+            let (body, arm_res) = match &arm.body {
                 MatchBody::Expr(e) => {
                     if as_expr {
                         let checked = self.check_expr(e, result_ty)?;
@@ -820,14 +977,13 @@ impl<'a> FnChecker<'a> {
                                 )
                             })?,
                         });
-                        (TypedBlock { stmts: Vec::new() }, false, Some(checked))
+                        (TypedBlock { stmts: Vec::new() }, Some(checked))
                     } else {
                         let checked = self.check_expr(e, None)?;
                         (
                             TypedBlock {
                                 stmts: vec![TypedStmt::Expr(checked)],
                             },
-                            false,
                             None,
                         )
                     }
@@ -839,16 +995,12 @@ impl<'a> FnChecker<'a> {
                             "expression `match` arms must be expressions in P3-A1",
                         ));
                     }
-                    let (tb, ret) = self.check_block(b)?;
-                    (tb, ret, None)
+                    let tb = self.check_block(b)?;
+                    (tb, None)
                 }
             };
-            all_ret &= arm_ret;
-            if !arm_ret {
-                merged_init = Some(match merged_init {
-                    None => self.init.clone(),
-                    Some(prev) => prev.intersect(&self.init),
-                });
+            if self.reachable {
+                reachable_inits.push(self.init.clone());
             }
             typed_arms.push(TypedMatchArm {
                 pattern: pat_val,
@@ -864,8 +1016,11 @@ impl<'a> FnChecker<'a> {
             ));
         }
 
-        if let Some(mi) = merged_init {
-            self.init = mi;
+        if !reachable_inits.is_empty() {
+            self.init = InitState::join_all(&reachable_inits);
+            self.reachable = true;
+        } else {
+            self.reachable = false;
         }
         if as_expr {
             let final_ty = result_ty.ok_or_else(|| {
@@ -878,7 +1033,7 @@ impl<'a> FnChecker<'a> {
                 }
             }
         }
-        Ok((scr, typed_arms, all_ret, result_ty))
+        Ok((scr, typed_arms, result_ty))
     }
 
     fn is_untyped_literal(expr: &Expr) -> bool {
@@ -1146,13 +1301,36 @@ impl<'a> FnChecker<'a> {
                         format!("`if` condition must be `bool`, found `{}`", c.ty.name()),
                     ));
                 }
-                let saved = self.init.clone();
+                let after_cond_init = self.init.clone();
+                let after_cond_reach = self.reachable;
                 let (mut tb, then_val) = self.check_value_block(then_block)?;
                 let then_init = self.init.clone();
-                self.init = saved;
+                let then_reach = self.reachable;
+
+                self.init = after_cond_init;
+                self.reachable = after_cond_reach;
                 let (mut eb, else_val) = self.check_value_block(else_block)?;
                 let else_init = self.init.clone();
-                self.init = then_init.intersect(&else_init);
+                let else_reach = self.reachable;
+
+                match (then_reach, else_reach) {
+                    (true, true) => {
+                        self.init = then_init.intersect(&else_init);
+                        self.reachable = true;
+                    }
+                    (true, false) => {
+                        self.init = then_init;
+                        self.reachable = true;
+                    }
+                    (false, true) => {
+                        self.init = else_init;
+                        self.reachable = true;
+                    }
+                    (false, false) => {
+                        self.init = then_init.intersect(&else_init);
+                        self.reachable = false;
+                    }
+                }
                 let ty = then_val.ty.unify_branch(else_val.ty).ok_or_else(|| {
                     CompileError::new(
                         expr.span,
@@ -1178,7 +1356,7 @@ impl<'a> FnChecker<'a> {
                 })
             }
             ExprKind::Match(m) => {
-                let (scr, arms, _, ty_opt) = self.check_match(m, true)?;
+                let (scr, arms, ty_opt) = self.check_match(m, true)?;
                 let ty = ty_opt.unwrap();
                 Ok(TypedExpr {
                     kind: TypedExprKind::MatchExpr {
@@ -1209,7 +1387,7 @@ impl<'a> FnChecker<'a> {
             ));
         }
         for s in &block.stmts[..len - 1] {
-            let (cs, _) = self.check_stmt(s)?;
+            let cs = self.check_stmt(s)?;
             stmts.extend(cs);
         }
         let val_expr = match &block.stmts[len - 1] {
@@ -1235,6 +1413,12 @@ impl<'a> FnChecker<'a> {
         args: &[Expr],
         span: Span,
     ) -> Result<TypedExpr, CompileError> {
+        if self.in_global_init {
+            return Err(CompileError::new(
+                span,
+                "function calls are not allowed in global initializers",
+            ));
+        }
         let sig = self
             .lookup_func(name)
             .ok_or_else(|| CompileError::new(span, format!("unknown function '{name}'")))?;
@@ -1270,6 +1454,37 @@ impl<'a> FnChecker<'a> {
         rhs: &Expr,
         span: Span,
     ) -> Result<TypedExpr, CompileError> {
+        if matches!(op, BinaryOp::BoolAnd | BinaryOp::BoolOr) {
+            let lt = self.check_expr(lhs, Some(Type::Bool))?;
+            let after_lhs_init = self.init.clone();
+            let after_lhs_reach = self.reachable;
+            let rt = self.check_expr(rhs, Some(Type::Bool))?;
+            if lt.ty != Type::Bool || rt.ty != Type::Bool {
+                return Err(CompileError::new(
+                    span,
+                    format!(
+                        "`and` / `&&` / `or` / `||` require `bool` operands, found `{}` and `{}`",
+                        lt.ty.name(),
+                        rt.ty.name()
+                    ),
+                ));
+            }
+            if self.reachable {
+                self.init = after_lhs_init.intersect(&self.init);
+            } else {
+                self.init = after_lhs_init;
+            }
+            self.reachable = after_lhs_reach;
+            return Ok(TypedExpr {
+                kind: TypedExprKind::Binary {
+                    op,
+                    lhs: Box::new(lt),
+                    rhs: Box::new(rt),
+                },
+                ty: Type::Bool,
+                span,
+            });
+        }
         // §4.2: Untyped literal checks peer operand's concrete type first!
         let (lt, rt) = if Self::is_untyped_literal(lhs) && !Self::is_untyped_literal(rhs) {
             let r = self.check_expr(rhs, None)?;
@@ -1399,25 +1614,7 @@ impl<'a> FnChecker<'a> {
                 })
             }
             BinaryOp::BoolAnd | BinaryOp::BoolOr => {
-                if lt.ty != Type::Bool || rt.ty != Type::Bool {
-                    return Err(CompileError::new(
-                        span,
-                        format!(
-                            "`and` / `&&` / `or` / `||` require `bool` operands, found `{}` and `{}`",
-                            lt.ty.name(),
-                            rt.ty.name()
-                        ),
-                    ));
-                }
-                Ok(TypedExpr {
-                    kind: TypedExprKind::Binary {
-                        op,
-                        lhs: Box::new(lt),
-                        rhs: Box::new(rt),
-                    },
-                    ty: Type::Bool,
-                    span,
-                })
+                unreachable!("short-circuit bool operators handled above")
             }
         }
     }
@@ -1565,54 +1762,4 @@ fn parse_bt_digits(raw: &str) -> Option<i128> {
         return None;
     }
     decode_balanced_int(&trits).ok()
-}
-
-fn block_has_break(block: &Block) -> bool {
-    for stmt in &block.stmts {
-        match stmt {
-            Stmt::Break(_) => return true,
-            Stmt::If {
-                then_block,
-                else_branch,
-                ..
-            } => {
-                if block_has_break(then_block) {
-                    return true;
-                }
-                match else_branch {
-                    Some(ElseBranch::Block(b)) if block_has_break(b) => return true,
-                    Some(ElseBranch::ElseIf(elif)) => {
-                        if let Stmt::If {
-                            then_block,
-                            else_branch,
-                            ..
-                        } = elif.as_ref()
-                        {
-                            if block_has_break(then_block) {
-                                return true;
-                            }
-                            if let Some(ElseBranch::Block(b)) = else_branch {
-                                if block_has_break(b) {
-                                    return true;
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            // Inner Loop/While breaks belong to inner loop, not outer Loop.
-            Stmt::Match(m) => {
-                for arm in &m.arms {
-                    if let MatchBody::Block(b) = &arm.body {
-                        if block_has_break(b) {
-                            return true;
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    false
 }

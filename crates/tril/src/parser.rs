@@ -513,13 +513,93 @@ impl Parser {
     // -------------------------------------------------------------------------
 
     fn parse_expr(&mut self, in_header: bool) -> Result<Expr, CompileError> {
-        // Check §2.5 PrefixCall / InfixCall before standard Pratt parsing.
-        // Note: `Atom` parses greedy `(` calls (including `f(x)`, `f (x)`),
-        // EXCEPT in `a b(c)` / `rect move_x (-5)` where `a` is an Atom followed by `Ident(b)`!
-        if self.starts_atom() && self.is_no_paren_call_ahead(in_header) {
-            return self.parse_no_paren_call(in_header);
+        if !self.starts_atom() {
+            return self.parse_pratt(13, in_header);
         }
-        self.parse_pratt(13, in_header)
+        let first = self.parse_atom(in_header)?;
+        match &self.peek().kind {
+            // Same-line `Atom Ident ...`: either `f env.arg(0)` / `f values[0]` (`PrefixCall`),
+            // `a b c` / `a b(c)` / `rect move_x (-5)` (`InfixCall`), or `f x` (`PrefixCall`).
+            TokenKind::Ident(_) => {
+                let (mid_name, mid_span) = self.expect_ident("expected identifier")?;
+                let expr = if matches!(self.peek().kind, TokenKind::Dot | TokenKind::LBracket)
+                    || (self.peek().kind == TokenKind::Lt
+                        && self.looks_like_generic_call_or_member())
+                {
+                    let rhs = self.parse_atom_from_ident(mid_name, mid_span, in_header)?;
+                    let ExprKind::Ident(callee) = first.kind else {
+                        return Err(CompileError::new(
+                            first.span,
+                            "prefix call callee must be a function name",
+                        ));
+                    };
+                    let span = first.span.merge(rhs.span);
+                    Expr {
+                        kind: ExprKind::PrefixCall {
+                            callee,
+                            arg: Box::new(rhs),
+                        },
+                        span,
+                    }
+                } else if self.starts_atom() {
+                    let rhs = self.parse_atom(in_header)?;
+                    let span = first.span.merge(rhs.span);
+                    Expr {
+                        kind: ExprKind::InfixCall {
+                            lhs: Box::new(first),
+                            method: mid_name,
+                            rhs: Box::new(rhs),
+                        },
+                        span,
+                    }
+                } else {
+                    let ExprKind::Ident(callee) = first.kind else {
+                        return Err(CompileError::new(
+                            first.span,
+                            "prefix call callee must be a function name",
+                        ));
+                    };
+                    let span = first.span.merge(mid_span);
+                    Expr {
+                        kind: ExprKind::PrefixCall {
+                            callee,
+                            arg: Box::new(Expr {
+                                kind: ExprKind::Ident(mid_name),
+                                span: mid_span,
+                            }),
+                        },
+                        span,
+                    }
+                };
+                self.ensure_no_paren_call_terminated()?;
+                Ok(expr)
+            }
+            // Same-line `Ident LiteralAtom`: `f 42`, `f 0t+`, `f true`, `f 1.5`, `f "hi"`, `f null`.
+            TokenKind::IntLit(_)
+            | TokenKind::TritLit { .. }
+            | TokenKind::FloatLit(_)
+            | TokenKind::StringLit(_)
+            | TokenKind::Kw(Kw::True | Kw::False | Kw::Null) => {
+                let ExprKind::Ident(callee) = first.kind else {
+                    return Err(CompileError::new(
+                        self.peek().span,
+                        "unexpected expression after value without operator",
+                    ));
+                };
+                let arg = self.parse_atom(in_header)?;
+                let span = first.span.merge(arg.span);
+                let expr = Expr {
+                    kind: ExprKind::PrefixCall {
+                        callee,
+                        arg: Box::new(arg),
+                    },
+                    span,
+                };
+                self.ensure_no_paren_call_terminated()?;
+                Ok(expr)
+            }
+            _ => self.parse_pratt_from(first, 13, in_header),
+        }
     }
 
     fn starts_atom(&self) -> bool {
@@ -535,128 +615,31 @@ impl Parser {
         )
     }
 
-    /// Returns true if an `Atom` parsed right now is immediately followed (with NO binary op)
-    /// by an unparenthesized call identifier (`f atom` or `a b rhs`).
-    fn is_no_paren_call_ahead(&self, in_header: bool) -> bool {
-        // Fast pure-syntax scan over the leading Atom without mutating self.pos.
-        let saved = self.pos;
-        let mut p = Parser {
-            tokens: self.tokens.clone(),
-            pos: saved,
-        };
-        if p.parse_atom(in_header).is_err() {
-            return false;
-        }
-        matches!(p.peek().kind, TokenKind::Ident(_))
-    }
-
-    fn parse_no_paren_call(&mut self, in_header: bool) -> Result<Expr, CompileError> {
-        let first = self.parse_atom(in_header)?;
-        // Must have `Ident` next per `is_no_paren_call_ahead`.
-        let (mid_name, mid_span) = self.expect_ident("expected identifier")?;
-
-        let result = match self.peek().kind {
-            // Case 1: `a b(c)` / `rect move_x (-5)` -> InfixCall(first, mid_name, paren_arg)
-            TokenKind::LParen => {
-                let rhs = self.parse_paren_only_expr()?;
-                let span = first.span.merge(rhs.span);
-                Expr {
-                    kind: ExprKind::InfixCall {
-                        lhs: Box::new(first),
-                        method: mid_name,
-                        rhs: Box::new(rhs),
-                    },
-                    span,
-                }
-            }
-            // Case 2: after `mid_name` comes `.` or `[` -> `mid_name` starts a postfix Atom (`f env.arg(0)` / `f values[0]`),
-            // UNLESS after finishing that Atom there is YET ANOTHER Atom? We forbid 3+ chained atoms;
-            // wait: what if `first` is `Ident` and `mid_name.rest` is `Atom` -> `PrefixCall`!
-            TokenKind::Dot | TokenKind::LBracket => {
-                let rhs = self.parse_atom_from_ident(mid_name, mid_span, in_header)?;
-                match first.kind {
-                    ExprKind::Ident(callee) => {
-                        let span = first.span.merge(rhs.span);
-                        Expr {
-                            kind: ExprKind::PrefixCall {
-                                callee,
-                                arg: Box::new(rhs),
-                            },
-                            span,
-                        }
-                    }
-                    _ => {
-                        return Err(CompileError::new(
-                            first.span,
-                            "prefix call callee must be a function name",
-                        ));
-                    }
-                }
-            }
-            // Case 3: after `mid_name` starts ANOTHER Atom (`a b c` / `a b 5` / `a b '!'`) -> InfixCall!
-            _ if self.starts_atom() => {
-                let rhs = self.parse_atom(in_header)?;
-                let span = first.span.merge(rhs.span);
-                Expr {
-                    kind: ExprKind::InfixCall {
-                        lhs: Box::new(first),
-                        method: mid_name,
-                        rhs: Box::new(rhs),
-                    },
-                    span,
-                }
-            }
-            // Case 4: `mid_name` itself is the trailing single Atom -> PrefixCall (`println msg`)!
-            _ => match first.kind {
-                ExprKind::Ident(callee) => {
-                    let span = first.span.merge(mid_span);
-                    Expr {
-                        kind: ExprKind::PrefixCall {
-                            callee,
-                            arg: Box::new(Expr {
-                                kind: ExprKind::Ident(mid_name),
-                                span: mid_span,
-                            }),
-                        },
-                        span,
-                    }
-                }
-                _ => {
-                    return Err(CompileError::new(
-                        first.span,
-                        "prefix call callee must be a function name",
-                    ));
-                }
-            },
-        };
-
-        // §2.5: PrefixCall and InfixCall cannot be nested or mixed unparenthesized with binary ops!
+    fn ensure_no_paren_call_terminated(&self) -> Result<(), CompileError> {
+        // §2.5: PrefixCall and InfixCall cannot be nested or mixed unparenthesized with binary ops.
         if self.peek_binary_op_level().is_some()
-            || matches!(
-                self.peek().kind,
-                TokenKind::Kw(Kw::As | Kw::To) | TokenKind::Ident(_)
-            )
+            || matches!(self.peek().kind, TokenKind::Kw(Kw::As | Kw::To))
+            || self.starts_atom()
         {
             return Err(CompileError::new(
                 self.peek().span,
                 "parentheses required when combining prefix/infix calls with operators",
             ));
         }
-        Ok(result)
-    }
-
-    fn parse_paren_only_expr(&mut self) -> Result<Expr, CompileError> {
-        let lp = self.expect(TokenKind::LParen, "expected '('")?;
-        let inner = self.parse_expr(false)?;
-        let rp = self.expect(TokenKind::RParen, "expected ')'")?;
-        Ok(Expr {
-            kind: inner.kind,
-            span: lp.span.merge(rp.span),
-        })
+        Ok(())
     }
 
     fn parse_pratt(&mut self, max_prec: u8, in_header: bool) -> Result<Expr, CompileError> {
-        let mut lhs = self.parse_unary(in_header)?;
+        let lhs = self.parse_unary(in_header)?;
+        self.parse_pratt_from(lhs, max_prec, in_header)
+    }
+
+    fn parse_pratt_from(
+        &mut self,
+        mut lhs: Expr,
+        max_prec: u8,
+        in_header: bool,
+    ) -> Result<Expr, CompileError> {
         // Check chained comparisons (level 7 & 8 are non-associative).
         let mut last_cmp = false;
 
@@ -1137,12 +1120,42 @@ mod tests {
             parse_expr_str("f(g(x))").unwrap().kind,
             ExprKind::Call { .. }
         ));
+        assert!(matches!(
+            parse_expr_str("f 42").unwrap().kind,
+            ExprKind::PrefixCall { .. }
+        ));
+        assert!(matches!(
+            parse_expr_str("f 0t+").unwrap().kind,
+            ExprKind::PrefixCall { .. }
+        ));
+        assert!(matches!(
+            parse_expr_str("f true").unwrap().kind,
+            ExprKind::PrefixCall { .. }
+        ));
+        assert!(matches!(
+            parse_expr_str("f 1.5").unwrap().kind,
+            ExprKind::PrefixCall { .. }
+        ));
+        assert!(matches!(
+            parse_expr_str("f \"hi\"").unwrap().kind,
+            ExprKind::PrefixCall { .. }
+        ));
+        assert!(matches!(
+            parse_expr_str("f null").unwrap().kind,
+            ExprKind::PrefixCall { .. }
+        ));
+        assert!(matches!(
+            parse_expr_str("a b 5").unwrap().kind,
+            ExprKind::InfixCall { .. }
+        ));
     }
 
     #[test]
     fn enforces_precedence_and_rejects_chains_and_unparen_mixing() {
         assert!(parse_expr_str("a < b < c").is_err());
         assert!(parse_expr_str("println x + 1").is_err());
+        assert!(parse_expr_str("f 42 + 1").is_err());
+        assert!(parse_expr_str("f 42 43").is_err());
         assert!(parse_expr_str("a dot b + 1").is_err());
         assert!(parse_expr_str("(a dot b) + 1").is_ok());
         assert!(parse(tokenize("func main() -> i27 { return (a = 1) }").unwrap()).is_err());
