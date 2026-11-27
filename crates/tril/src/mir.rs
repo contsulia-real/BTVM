@@ -1,4 +1,4 @@
-//! Place-based TCIM-MIR for Tril v0.1 (§7, P3-A1 scalar subset).
+//! Place-based TCIM-MIR for Tril v0.1 (§7, P3-A2: field projections, indirect ABI, sret).
 
 use std::fmt;
 
@@ -6,7 +6,7 @@ use btvm::btf::DecodedFloat;
 
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::hir::FuncId;
-use crate::types::Type;
+use crate::types::{Type, TypeRegistry};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct BlockId(pub usize);
@@ -18,14 +18,17 @@ pub struct LocalId(pub usize);
 pub enum PlaceRoot {
     Local(LocalId),
     Param(usize),
+    IndirectParam(usize),
+    SretPtr,
     ReturnSlot,
     Global(usize),
 }
 
-/// Memory location in BTVM's TCIM storage model (projection-ready for P3-A2/A3).
+/// Memory location in BTVM's TCIM storage model (root slot + Trit field projection).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Place {
     pub root: PlaceRoot,
+    pub offset_trits: i64,
     pub ty: Type,
 }
 
@@ -33,6 +36,7 @@ impl Place {
     pub const fn local(id: LocalId, ty: Type) -> Self {
         Self {
             root: PlaceRoot::Local(id),
+            offset_trits: 0,
             ty,
         }
     }
@@ -40,6 +44,23 @@ impl Place {
     pub const fn param(idx: usize, ty: Type) -> Self {
         Self {
             root: PlaceRoot::Param(idx),
+            offset_trits: 0,
+            ty,
+        }
+    }
+
+    pub const fn indirect_param(idx: usize, ty: Type) -> Self {
+        Self {
+            root: PlaceRoot::IndirectParam(idx),
+            offset_trits: 0,
+            ty,
+        }
+    }
+
+    pub const fn sret_ptr(ty: Type) -> Self {
+        Self {
+            root: PlaceRoot::SretPtr,
+            offset_trits: 0,
             ty,
         }
     }
@@ -47,6 +68,7 @@ impl Place {
     pub const fn return_slot(ty: Type) -> Self {
         Self {
             root: PlaceRoot::ReturnSlot,
+            offset_trits: 0,
             ty,
         }
     }
@@ -54,6 +76,15 @@ impl Place {
     pub const fn global(idx: usize, ty: Type) -> Self {
         Self {
             root: PlaceRoot::Global(idx),
+            offset_trits: 0,
+            ty,
+        }
+    }
+
+    pub const fn project(self, delta: i64, ty: Type) -> Self {
+        Self {
+            root: self.root,
+            offset_trits: self.offset_trits + delta,
             ty,
         }
     }
@@ -61,6 +92,7 @@ impl Place {
 
 #[derive(Clone, Debug)]
 pub struct MirProgram {
+    pub types: TypeRegistry,
     pub globals: Vec<MirGlobal>,
     pub funcs: Vec<MirFunc>,
     pub main_id: FuncId,
@@ -82,10 +114,18 @@ pub struct MirLocal {
 }
 
 #[derive(Clone, Debug)]
+pub struct MirParam {
+    pub ty: Type,
+    pub is_indirect: bool,
+    pub fp_offset: i64,
+}
+
+#[derive(Clone, Debug)]
 pub struct MirFunc {
     pub id: FuncId,
     pub symbol: String,
-    pub params: Vec<(Type, i64)>, // (type, positive FP offset >= 54 + ret_width)
+    pub has_sret: bool,
+    pub params: Vec<MirParam>,
     pub return_type: Type,
     pub io_size: i64,
     pub locals: Vec<MirLocal>,
@@ -98,6 +138,12 @@ pub struct BasicBlock {
     pub id: BlockId,
     pub stmts: Vec<MirStmt>,
     pub term: MirTerm,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum CallArg {
+    ByValue(Place),
+    ByAddr(Place),
 }
 
 #[derive(Clone, Debug)]
@@ -117,6 +163,11 @@ pub enum MirStmt {
     ConstFloat {
         dst: Place,
         value: DecodedFloat,
+    },
+    ZeroRange {
+        dst: Place,
+        offset_trits: i64,
+        len_trits: u32,
     },
     Copy {
         dst: Place,
@@ -151,6 +202,11 @@ pub enum MirStmt {
         op: UnaryOp,
         src: Place,
     },
+    Cmp3 {
+        dst: Place,
+        lhs: Place,
+        rhs: Place,
+    },
     Binary {
         dst: Place,
         op: BinaryOp,
@@ -160,7 +216,7 @@ pub enum MirStmt {
     Call {
         dst: Option<Place>,
         func: FuncId,
-        args: Vec<Place>,
+        args: Vec<CallArg>,
     },
 }
 
@@ -184,27 +240,39 @@ pub enum MirTerm {
 impl fmt::Display for Place {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.root {
-            PlaceRoot::Local(id) => write!(f, "_l{}:{}", id.0, self.ty.name()),
-            PlaceRoot::Param(i) => write!(f, "_p{i}:{}", self.ty.name()),
-            PlaceRoot::ReturnSlot => write!(f, "_ret:{}", self.ty.name()),
-            PlaceRoot::Global(i) => write!(f, "_g{i}:{}", self.ty.name()),
+            PlaceRoot::Local(id) => write!(f, "_l{}", id.0)?,
+            PlaceRoot::Param(i) => write!(f, "_p{i}")?,
+            PlaceRoot::IndirectParam(i) => write!(f, "*_p{i}")?,
+            PlaceRoot::SretPtr => write!(f, "*_sret")?,
+            PlaceRoot::ReturnSlot => write!(f, "_ret")?,
+            PlaceRoot::Global(i) => write!(f, "_g{i}")?,
         }
+        if self.offset_trits != 0 {
+            write!(f, "+{}T", self.offset_trits)?;
+        }
+        write!(f, ":{}", self.ty.name())
     }
 }
 
 impl fmt::Display for MirProgram {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (i, g) in self.globals.iter().enumerate() {
-            writeln!(f, "global _g{i} ({}): {}", g.name, g.ty.name())?;
+            writeln!(
+                f,
+                "global _g{i} ({}): {}",
+                g.name,
+                self.types.type_name(g.ty)
+            )?;
         }
         for func in &self.funcs {
             writeln!(
                 f,
-                "func {} (io={}T, locals={}T) -> {} {{",
+                "func {} (sret={}, io={}T, locals={}T) -> {} {{",
                 func.symbol,
+                func.has_sret,
                 func.io_size,
                 func.locals_trits,
-                func.return_type.name()
+                self.types.type_name(func.return_type)
             )?;
             for bb in &func.blocks {
                 writeln!(f, "  bb{}:", bb.id.0)?;

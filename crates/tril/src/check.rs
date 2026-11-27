@@ -1,4 +1,4 @@
-//! Name resolution, scalar type checking, conversion validation, and definite initialization.
+//! Name resolution, composite layout & cycle check, borrow checking, full match & definite init.
 
 use std::collections::{HashMap, HashSet};
 
@@ -9,7 +9,9 @@ use crate::btf_lit::parse_decimal_btf;
 use crate::diag::CompileError;
 use crate::hir::*;
 use crate::span::Span;
-use crate::types::Type;
+use crate::types::{
+    EnumDef, EnumId, EnumVariantDef, FieldDef, StructDef, StructId, Type, TypeRegistry,
+};
 
 #[derive(Clone)]
 struct VarEntry {
@@ -25,6 +27,21 @@ struct FuncSig {
     symbol: String,
     params: Vec<(bool, String, Type)>,
     return_type: Type,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PlacePath {
+    root: (VarId, bool),
+    field_indices: Vec<usize>,
+    place: TypedPlace,
+}
+
+fn paths_overlap(a: &PlacePath, b: &PlacePath) -> bool {
+    a.root == b.root
+        && a.field_indices
+            .iter()
+            .zip(&b.field_indices)
+            .all(|(x, y)| x == y)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,60 +91,293 @@ struct LoopFlow {
     continue_inits: Vec<InitState>,
 }
 
+struct PendingMethod<'a> {
+    id: FuncId,
+    sig: FuncSig,
+    decl: &'a FuncDecl,
+    self_ty: Type,
+}
+
 pub fn check_program(program: &Program) -> Result<TypedProgram, CompileError> {
     let mut checker = Checker {
+        types: TypeRegistry::new(),
+        type_names: HashMap::new(),
         globals: Vec::new(),
         global_names: HashMap::new(),
         funcs: Vec::new(),
         top_funcs: HashMap::new(),
+        methods: HashMap::new(),
     };
 
-    // Pass 1: register top-level functions and globals (single value namespace).
-    let mut top_func_decls: Vec<(FuncId, &FuncDecl)> = Vec::new();
-    let mut top_global_decls: Vec<(VarId, &BindingStmt)> = Vec::new();
+    // Pass 0a: Register composite type names (struct & enum).
+    let mut struct_decls: Vec<(StructId, &StructDecl)> = Vec::new();
+    let mut enum_decls: Vec<(EnumId, &EnumDecl)> = Vec::new();
 
     for item in &program.items {
         match item {
-            TopItem::Func(decl) => {
-                if decl.receiver.is_some() {
-                    return Err(CompileError::new(
-                        decl.span,
-                        "extension methods are deferred to P3-A2",
-                    ));
-                }
-                if checker.top_funcs.contains_key(&decl.name)
-                    || checker.global_names.contains_key(&decl.name)
+            TopItem::Struct(decl) => {
+                if checker.type_names.contains_key(&decl.name) || is_reserved_type_name(&decl.name)
                 {
                     return Err(CompileError::new(
                         decl.span,
-                        format!("duplicate top-level symbol '{}'", decl.name),
+                        format!("duplicate or reserved type name '{}'", decl.name),
                     ));
                 }
-                let mut params = Vec::with_capacity(decl.params.len());
-                for p in &decl.params {
-                    if p.is_var {
+                if decl.fields.is_empty() {
+                    return Err(CompileError::new(
+                        decl.span,
+                        format!("struct '{}' must declare at least one field", decl.name),
+                    ));
+                }
+                let sid = StructId(checker.types.structs.len());
+                checker
+                    .type_names
+                    .insert(decl.name.clone(), Type::Struct(sid));
+                checker.types.structs.push(StructDef {
+                    id: sid,
+                    name: decl.name.clone(),
+                    fields: Vec::new(),
+                    width_trits: 0,
+                });
+                struct_decls.push((sid, decl));
+            }
+            TopItem::Enum(decl) => {
+                if checker.type_names.contains_key(&decl.name) || is_reserved_type_name(&decl.name)
+                {
+                    return Err(CompileError::new(
+                        decl.span,
+                        format!("duplicate or reserved type name '{}'", decl.name),
+                    ));
+                }
+                let Some((tag_ty, tag_base)) = TypeRegistry::enum_tag_spec(decl.variants.len())
+                else {
+                    return Err(CompileError::new(
+                        decl.span,
+                        format!("enum '{}' must declare at least one variant", decl.name),
+                    ));
+                };
+                let eid = EnumId(checker.types.enums.len());
+                checker
+                    .type_names
+                    .insert(decl.name.clone(), Type::Enum(eid));
+                let mut vdefs = Vec::with_capacity(decl.variants.len());
+                let mut seen_v = HashSet::new();
+                for (vidx, vdecl) in decl.variants.iter().enumerate() {
+                    if !seen_v.insert(vdecl.name.as_str()) {
                         return Err(CompileError::new(
-                            p.span,
-                            "`var` parameters are deferred to P3-A2",
+                            vdecl.span,
+                            format!("duplicate variant '{}' in enum '{}'", vdecl.name, decl.name),
                         ));
                     }
-                    let ty = resolve_scalar_type(&p.ty)?;
-                    params.push((p.is_var, p.name.clone(), ty));
+                    vdefs.push(EnumVariantDef {
+                        name: vdecl.name.clone(),
+                        tag_value: tag_base + vidx as i64,
+                        fields: Vec::new(),
+                        payload_width_trits: 0,
+                    });
                 }
-                let ret_ty = resolve_scalar_type(&decl.return_type)?;
-                let id = FuncId(checker.funcs.len());
-                let sig = FuncSig {
-                    id,
-                    symbol: decl.name.clone(),
-                    params,
-                    return_type: ret_ty,
-                };
-                checker.funcs.push(None);
-                checker.top_funcs.insert(decl.name.clone(), sig);
-                top_func_decls.push((id, decl));
+                let tag_w = tag_ty.width_trits();
+                checker.types.enums.push(EnumDef {
+                    id: eid,
+                    name: decl.name.clone(),
+                    tag_ty,
+                    payload_offset_trits: tag_w,
+                    max_payload_width_trits: 0,
+                    width_trits: tag_w,
+                    variants: vdefs,
+                });
+                enum_decls.push((eid, decl));
+            }
+            TopItem::Func(_) | TopItem::Binding(_) => {}
+        }
+    }
+
+    // Pass 0b: Resolve field types inside structs & enums.
+    for (sid, decl) in &struct_decls {
+        let mut seen_fields = HashSet::new();
+        let mut fdefs = Vec::with_capacity(decl.fields.len());
+        for f in &decl.fields {
+            if !seen_fields.insert(f.name.as_str()) {
+                return Err(CompileError::new(
+                    f.span,
+                    format!("duplicate field '{}' in struct '{}'", f.name, decl.name),
+                ));
+            }
+            let fty = resolve_type(&f.ty, &checker.type_names)?;
+            if fty == Type::Unit {
+                return Err(CompileError::new(
+                    f.span,
+                    "struct fields cannot have type `unit`",
+                ));
+            }
+            fdefs.push(FieldDef {
+                name: f.name.clone(),
+                ty: fty,
+                is_var: f.mutability == Mutability::Var,
+                offset_trits: 0,
+                width_trits: 0,
+            });
+        }
+        checker.types.structs[sid.0].fields = fdefs;
+    }
+
+    for (eid, decl) in &enum_decls {
+        for (vidx, vdecl) in decl.variants.iter().enumerate() {
+            let mut seen_vf = HashSet::new();
+            let mut vfdefs = Vec::with_capacity(vdecl.fields.len());
+            for f in &vdecl.fields {
+                if !seen_vf.insert(f.name.as_str()) {
+                    return Err(CompileError::new(
+                        f.span,
+                        format!(
+                            "duplicate field '{}' in variant '{}.{}'",
+                            f.name, decl.name, vdecl.name
+                        ),
+                    ));
+                }
+                let fty = resolve_type(&f.ty, &checker.type_names)?;
+                if fty == Type::Unit {
+                    return Err(CompileError::new(
+                        f.span,
+                        "enum payload fields cannot have type `unit`",
+                    ));
+                }
+                vfdefs.push(FieldDef {
+                    name: f.name.clone(),
+                    ty: fty,
+                    is_var: f.mutability == Mutability::Var,
+                    offset_trits: 0,
+                    width_trits: 0,
+                });
+            }
+            checker.types.enums[eid.0].variants[vidx].fields = vfdefs;
+        }
+    }
+
+    // Pass 0c: DFS value-containment cycle check & exact Trit layout computation.
+    compute_composite_layouts(&mut checker.types, &struct_decls, &enum_decls)?;
+
+    // Pass 1: Register embedded struct methods, top-level functions/extensions, and globals.
+    let mut top_func_decls: Vec<(FuncId, &FuncDecl)> = Vec::new();
+    let mut pending_methods: Vec<PendingMethod<'_>> = Vec::new();
+
+    for (sid, st_decl) in &struct_decls {
+        let self_ty = Type::Struct(*sid);
+        for m in &st_decl.methods {
+            if checker.types.structs[sid.0]
+                .fields
+                .iter()
+                .any(|f| f.name == m.name)
+            {
+                return Err(CompileError::new(
+                    m.span,
+                    format!(
+                        "method '{}' conflicts with field '{}' on struct '{}'",
+                        m.name, m.name, st_decl.name
+                    ),
+                ));
+            }
+            if checker.methods.contains_key(&(self_ty, m.name.clone())) {
+                return Err(CompileError::new(
+                    m.span,
+                    format!("duplicate method '{}' on struct '{}'", m.name, st_decl.name),
+                ));
+            }
+            let sig = checker.register_method_sig(self_ty, &st_decl.name, m, "__m")?;
+            let id = sig.id;
+            checker
+                .methods
+                .insert((self_ty, m.name.clone()), sig.clone());
+            pending_methods.push(PendingMethod {
+                id,
+                sig,
+                decl: m,
+                self_ty,
+            });
+        }
+    }
+
+    for item in &program.items {
+        match item {
+            TopItem::Struct(_) | TopItem::Enum(_) => {}
+            TopItem::Func(decl) => {
+                if let Some(recv_name) = &decl.receiver {
+                    let recv_ty = resolve_receiver_type(recv_name, &checker.type_names, decl.span)?;
+                    if recv_ty == Type::Unit {
+                        return Err(CompileError::new(
+                            decl.span,
+                            "cannot define extension method on `unit`",
+                        ));
+                    }
+                    if let Type::Struct(sid) = recv_ty {
+                        if checker.types.structs[sid.0]
+                            .fields
+                            .iter()
+                            .any(|f| f.name == decl.name)
+                        {
+                            return Err(CompileError::new(
+                                decl.span,
+                                format!(
+                                    "extension method '{}' conflicts with field on struct '{}'",
+                                    decl.name, recv_name
+                                ),
+                            ));
+                        }
+                    }
+                    if checker.methods.contains_key(&(recv_ty, decl.name.clone())) {
+                        return Err(CompileError::new(
+                            decl.span,
+                            format!("duplicate method '{}.{}'", recv_name, decl.name),
+                        ));
+                    }
+                    let sig = checker.register_method_sig(recv_ty, recv_name, decl, "__ext")?;
+                    let id = sig.id;
+                    checker
+                        .methods
+                        .insert((recv_ty, decl.name.clone()), sig.clone());
+                    pending_methods.push(PendingMethod {
+                        id,
+                        sig,
+                        decl,
+                        self_ty: recv_ty,
+                    });
+                } else {
+                    if decl.is_var_method {
+                        return Err(CompileError::new(
+                            decl.span,
+                            "only struct or extension methods can be declared `var func`",
+                        ));
+                    }
+                    if checker.type_names.contains_key(&decl.name)
+                        || checker.top_funcs.contains_key(&decl.name)
+                        || checker.global_names.contains_key(&decl.name)
+                    {
+                        return Err(CompileError::new(
+                            decl.span,
+                            format!("duplicate top-level symbol '{}'", decl.name),
+                        ));
+                    }
+                    let mut params = Vec::with_capacity(decl.params.len());
+                    for p in &decl.params {
+                        let ty = resolve_type(&p.ty, &checker.type_names)?;
+                        params.push((p.is_var, p.name.clone(), ty));
+                    }
+                    let ret_ty = resolve_type(&decl.return_type, &checker.type_names)?;
+                    let id = FuncId(checker.funcs.len());
+                    let sig = FuncSig {
+                        id,
+                        symbol: decl.name.clone(),
+                        params,
+                        return_type: ret_ty,
+                    };
+                    checker.funcs.push(None);
+                    checker.top_funcs.insert(decl.name.clone(), sig);
+                    top_func_decls.push((id, decl));
+                }
             }
             TopItem::Binding(bind) => {
-                if checker.top_funcs.contains_key(&bind.name)
+                if checker.type_names.contains_key(&bind.name)
+                    || checker.top_funcs.contains_key(&bind.name)
                     || checker.global_names.contains_key(&bind.name)
                 {
                     return Err(CompileError::new(
@@ -136,7 +386,7 @@ pub fn check_program(program: &Program) -> Result<TypedProgram, CompileError> {
                     ));
                 }
                 let ty = match &bind.ty {
-                    Some(tr) => resolve_scalar_type(tr)?,
+                    Some(tr) => resolve_type(tr, &checker.type_names)?,
                     None => {
                         return Err(CompileError::new(
                             bind.span,
@@ -172,27 +422,28 @@ pub fn check_program(program: &Program) -> Result<TypedProgram, CompileError> {
                     init: Some(typed_init),
                     span: bind.span,
                 });
-                top_global_decls.push((id, bind));
             }
         }
     }
-    let _ = top_global_decls;
 
-    // Verify `main` entrypoint: P3-A1 requires `func main() -> i27`.
+    // Verify `main` entrypoint: P3-A2 requires `func main() -> i27`.
     let main_sig = checker.top_funcs.get("main").cloned().ok_or_else(|| {
         CompileError::new(Span::default(), "missing entrypoint `func main() -> i27`")
     })?;
     if !main_sig.params.is_empty() || main_sig.return_type != Type::I27 {
         return Err(CompileError::new(
             Span::default(),
-            "P3-A1 entrypoint must have signature `func main() -> i27`",
+            "entrypoint must have signature `func main() -> i27`",
         ));
     }
 
-    // Pass 2: check every top-level function (and any nested local functions inside it).
+    // Pass 2: Check all functions and methods.
     for (id, decl) in top_func_decls {
         let sig = checker.top_funcs[&decl.name].clone();
-        checker.check_func_body(id, &sig, decl, &[])?;
+        checker.check_func_body(id, &sig, decl, &[], None)?;
+    }
+    for pm in pending_methods {
+        checker.check_func_body(pm.id, &pm.sig, pm.decl, &[], Some(pm.self_ty))?;
     }
 
     let funcs = checker
@@ -202,26 +453,233 @@ pub fn check_program(program: &Program) -> Result<TypedProgram, CompileError> {
         .collect();
 
     Ok(TypedProgram {
+        types: checker.types,
         globals: checker.globals,
         funcs,
         main_id: main_sig.id,
     })
 }
 
+fn is_reserved_type_name(name: &str) -> bool {
+    Type::from_name(name).is_some()
+        || matches!(name, "_" | "vec" | "list" | "string" | "ptr" | "self")
+}
+
+fn resolve_receiver_type(
+    name: &str,
+    type_names: &HashMap<String, Type>,
+    span: Span,
+) -> Result<Type, CompileError> {
+    if let Some(t) = Type::from_name(name) {
+        return Ok(t);
+    }
+    if let Some(&t) = type_names.get(name) {
+        return Ok(t);
+    }
+    Err(CompileError::new(
+        span,
+        format!("unknown receiver type '{name}'"),
+    ))
+}
+
+fn resolve_type(tr: &TypeRef, type_names: &HashMap<String, Type>) -> Result<Type, CompileError> {
+    if !tr.generics.is_empty() || tr.nullable {
+        return Err(CompileError::new(
+            tr.span,
+            "generic and nullable types are deferred to P3-A3/A4/B",
+        ));
+    }
+    if let Some(t) = Type::from_name(&tr.name) {
+        return Ok(t);
+    }
+    if let Some(&t) = type_names.get(&tr.name) {
+        return Ok(t);
+    }
+    Err(CompileError::new(
+        tr.span,
+        format!("unknown type '{}'", tr.name),
+    ))
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum VisitState {
+    Visiting,
+    Done,
+}
+
+fn compute_composite_layouts(
+    types: &mut TypeRegistry,
+    struct_decls: &[(StructId, &StructDecl)],
+    enum_decls: &[(EnumId, &EnumDecl)],
+) -> Result<(), CompileError> {
+    let mut state: HashMap<(bool, usize), VisitState> = HashMap::new();
+
+    fn visit(
+        key: (bool, usize), // (is_enum, idx)
+        span: Span,
+        types: &mut TypeRegistry,
+        struct_decls: &[(StructId, &StructDecl)],
+        enum_decls: &[(EnumId, &EnumDecl)],
+        state: &mut HashMap<(bool, usize), VisitState>,
+    ) -> Result<u32, CompileError> {
+        match state.get(&key) {
+            Some(VisitState::Done) => {
+                let ty = if key.0 {
+                    Type::Enum(EnumId(key.1))
+                } else {
+                    Type::Struct(StructId(key.1))
+                };
+                return Ok(types.width_trits(ty));
+            }
+            Some(VisitState::Visiting) => {
+                return Err(CompileError::new(
+                    span,
+                    "recursive composite type has infinite size",
+                ));
+            }
+            None => {}
+        }
+        state.insert(key, VisitState::Visiting);
+
+        if !key.0 {
+            let sid = key.1;
+            let num_fields = types.structs[sid].fields.len();
+            let mut offset = 0u32;
+            for fidx in 0..num_fields {
+                let fty = types.structs[sid].fields[fidx].ty;
+                let fspan = struct_decls[sid].1.fields[fidx].span;
+                let fw = match fty {
+                    Type::Struct(cs) => {
+                        visit((false, cs.0), fspan, types, struct_decls, enum_decls, state)?
+                    }
+                    Type::Enum(ce) => {
+                        visit((true, ce.0), fspan, types, struct_decls, enum_decls, state)?
+                    }
+                    scalar => scalar.width_trits(),
+                };
+                let fdef = &mut types.structs[sid].fields[fidx];
+                fdef.offset_trits = offset;
+                fdef.width_trits = fw;
+                offset = offset.checked_add(fw).ok_or_else(|| {
+                    CompileError::new(fspan, "struct layout width exceeds u32 capacity")
+                })?;
+            }
+            types.structs[sid].width_trits = offset;
+            state.insert(key, VisitState::Done);
+            Ok(offset)
+        } else {
+            let eid = key.1;
+            let payload_base = types.enums[eid].payload_offset_trits;
+            let num_vars = types.enums[eid].variants.len();
+            let mut max_payload = 0u32;
+            for vidx in 0..num_vars {
+                let num_fields = types.enums[eid].variants[vidx].fields.len();
+                let mut v_off = 0u32;
+                for fidx in 0..num_fields {
+                    let fty = types.enums[eid].variants[vidx].fields[fidx].ty;
+                    let fspan = enum_decls[eid].1.variants[vidx].fields[fidx].span;
+                    let fw = match fty {
+                        Type::Struct(cs) => {
+                            visit((false, cs.0), fspan, types, struct_decls, enum_decls, state)?
+                        }
+                        Type::Enum(ce) => {
+                            visit((true, ce.0), fspan, types, struct_decls, enum_decls, state)?
+                        }
+                        scalar => scalar.width_trits(),
+                    };
+                    let fdef = &mut types.enums[eid].variants[vidx].fields[fidx];
+                    fdef.offset_trits = payload_base + v_off;
+                    fdef.width_trits = fw;
+                    v_off = v_off.checked_add(fw).ok_or_else(|| {
+                        CompileError::new(fspan, "enum variant layout width exceeds u32 capacity")
+                    })?;
+                }
+                types.enums[eid].variants[vidx].payload_width_trits = v_off;
+                max_payload = max_payload.max(v_off);
+            }
+            let total = payload_base + max_payload;
+            types.enums[eid].max_payload_width_trits = max_payload;
+            types.enums[eid].width_trits = total;
+            state.insert(key, VisitState::Done);
+            Ok(total)
+        }
+    }
+
+    for (sid, decl) in struct_decls {
+        visit(
+            (false, sid.0),
+            decl.span,
+            types,
+            struct_decls,
+            enum_decls,
+            &mut state,
+        )?;
+    }
+    for (eid, decl) in enum_decls {
+        visit(
+            (true, eid.0),
+            decl.span,
+            types,
+            struct_decls,
+            enum_decls,
+            &mut state,
+        )?;
+    }
+    Ok(())
+}
+
 struct Checker {
+    types: TypeRegistry,
+    type_names: HashMap<String, Type>,
     globals: Vec<TypedGlobal>,
     global_names: HashMap<String, VarEntry>,
     funcs: Vec<Option<TypedFunc>>,
     top_funcs: HashMap<String, FuncSig>,
+    methods: HashMap<(Type, String), FuncSig>,
 }
 
 impl Checker {
+    fn register_method_sig(
+        &mut self,
+        recv_ty: Type,
+        recv_name: &str,
+        decl: &FuncDecl,
+        prefix: &str,
+    ) -> Result<FuncSig, CompileError> {
+        let mut params = Vec::with_capacity(decl.params.len() + 1);
+        params.push((decl.is_var_method, "self".to_string(), recv_ty));
+        for p in &decl.params {
+            if p.name == "self" {
+                return Err(CompileError::new(
+                    p.span,
+                    "method parameter cannot be named 'self'",
+                ));
+            }
+            let ty = resolve_type(&p.ty, &self.type_names)?;
+            params.push((p.is_var, p.name.clone(), ty));
+        }
+        let ret_ty = resolve_type(&decl.return_type, &self.type_names)?;
+        let id = FuncId(self.funcs.len());
+        let symbol = format!("{prefix}_{recv_name}__{}__{}", decl.name, id.0);
+        let sig = FuncSig {
+            id,
+            symbol,
+            params,
+            return_type: ret_ty,
+        };
+        self.funcs.push(None);
+        Ok(sig)
+    }
+
     fn check_global_init(&self, expr: &Expr, target: Type) -> Result<TypedExpr, CompileError> {
-        // Globals can reference previously declared globals or pure constant expressions.
+        let mut funcs_scratch = Vec::new();
         let mut fn_ctx = FnChecker {
+            types: &self.types,
+            type_names: &self.type_names,
             globals: &self.global_names,
-            all_funcs: &mut Vec::new(),
+            all_funcs: &mut funcs_scratch,
             top_funcs: &self.top_funcs,
+            methods: &self.methods,
             local_scopes: vec![HashMap::new()],
             func_scopes: vec![HashMap::new()],
             locals: Vec::new(),
@@ -230,6 +688,7 @@ impl Checker {
             loop_stack: Vec::new(),
             reachable: true,
             in_global_init: true,
+            self_var: None,
             symbol_prefix: "__global",
         };
         let checked = fn_ctx.check_expr(expr, Some(target))?;
@@ -243,13 +702,17 @@ impl Checker {
         sig: &FuncSig,
         decl: &FuncDecl,
         outer_funcs: &[HashMap<String, FuncSig>],
+        self_ty: Option<Type>,
     ) -> Result<(), CompileError> {
         let mut func_scopes = outer_funcs.to_vec();
         func_scopes.push(HashMap::new());
         let mut fn_ctx = FnChecker {
+            types: &self.types,
+            type_names: &self.type_names,
             globals: &self.global_names,
             all_funcs: &mut self.funcs,
             top_funcs: &self.top_funcs,
+            methods: &self.methods,
             local_scopes: vec![HashMap::new()],
             func_scopes,
             locals: Vec::new(),
@@ -258,11 +721,12 @@ impl Checker {
             loop_stack: Vec::new(),
             reachable: true,
             in_global_init: false,
+            self_var: None,
             symbol_prefix: &sig.symbol,
         };
 
         let mut param_ids = Vec::with_capacity(sig.params.len());
-        for (_, pname, pty) in &sig.params {
+        for (idx, (p_is_var, pname, pty)) in sig.params.iter().enumerate() {
             if *pty == Type::Unit {
                 return Err(CompileError::new(
                     decl.span,
@@ -280,7 +744,7 @@ impl Checker {
                 id: pid,
                 name: pname.clone(),
                 ty: *pty,
-                is_var: false,
+                is_var: *p_is_var,
                 is_param: true,
             });
             fn_ctx.local_scopes[0].insert(
@@ -288,12 +752,15 @@ impl Checker {
                 VarEntry {
                     id: pid,
                     ty: *pty,
-                    is_var: false,
+                    is_var: *p_is_var,
                     is_global: false,
                 },
             );
             fn_ctx.init.mark_init(pid);
             param_ids.push(pid);
+            if idx == 0 && self_ty.is_some() {
+                fn_ctx.self_var = Some((pid, *pty, *p_is_var));
+            }
         }
 
         let typed_body = fn_ctx.check_block(&decl.body)?;
@@ -323,9 +790,12 @@ impl Checker {
 }
 
 struct FnChecker<'a> {
+    types: &'a TypeRegistry,
+    type_names: &'a HashMap<String, Type>,
     globals: &'a HashMap<String, VarEntry>,
     all_funcs: &'a mut Vec<Option<TypedFunc>>,
     top_funcs: &'a HashMap<String, FuncSig>,
+    methods: &'a HashMap<(Type, String), FuncSig>,
     local_scopes: Vec<HashMap<String, VarEntry>>,
     func_scopes: Vec<HashMap<String, FuncSig>>,
     locals: Vec<TypedVar>,
@@ -334,6 +804,7 @@ struct FnChecker<'a> {
     loop_stack: Vec<LoopFlow>,
     reachable: bool,
     in_global_init: bool,
+    self_var: Option<(VarId, Type, bool)>,
     symbol_prefix: &'a str,
 }
 
@@ -347,6 +818,28 @@ impl<'a> FnChecker<'a> {
         self.globals.get(name)
     }
 
+    fn lookup_local_only(&self, name: &str) -> Option<&VarEntry> {
+        for scope in self.local_scopes.iter().rev() {
+            if let Some(entry) = scope.get(name) {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    fn lookup_self_field(&self, name: &str) -> Option<(VarId, usize, &FieldDef, bool)> {
+        let (sid_var, ty, self_is_var) = self.self_var?;
+        let Type::Struct(sid) = ty else {
+            return None;
+        };
+        self.types.structs[sid.0]
+            .fields
+            .iter()
+            .enumerate()
+            .find(|(_, f)| f.name == name)
+            .map(|(idx, f)| (sid_var, idx, f, self_is_var))
+    }
+
     fn lookup_func(&self, name: &str) -> Option<FuncSig> {
         for scope in self.func_scopes.iter().rev() {
             if let Some(sig) = scope.get(name) {
@@ -354,6 +847,13 @@ impl<'a> FnChecker<'a> {
             }
         }
         self.top_funcs.get(name).cloned()
+    }
+
+    fn has_value(&self, name: &str) -> bool {
+        self.lookup_local_only(name).is_some()
+            || self.lookup_self_field(name).is_some()
+            || self.globals.contains_key(name)
+            || self.lookup_func(name).is_some()
     }
 
     fn name_in_current_scope(&self, name: &str) -> bool {
@@ -371,7 +871,6 @@ impl<'a> FnChecker<'a> {
         self.func_scopes.push(HashMap::new());
         let mut stmts = Vec::new();
 
-        // First register nested local functions inside this block so mutual/forward local calls work cleanly.
         for stmt in &block.stmts {
             if let Stmt::LocalFunc(decl) = stmt {
                 if self.in_global_init {
@@ -380,10 +879,10 @@ impl<'a> FnChecker<'a> {
                         "local functions are not allowed in global initializers",
                     ));
                 }
-                if decl.receiver.is_some() {
+                if decl.receiver.is_some() || decl.is_var_method {
                     return Err(CompileError::new(
                         decl.span,
-                        "extension methods are deferred to P3-A2",
+                        "local functions cannot have receivers or `var func` modifier",
                     ));
                 }
                 if self.name_in_current_scope(&decl.name) {
@@ -394,15 +893,13 @@ impl<'a> FnChecker<'a> {
                 }
                 let mut params = Vec::new();
                 for p in &decl.params {
-                    if p.is_var {
-                        return Err(CompileError::new(
-                            p.span,
-                            "`var` parameters are deferred to P3-A2",
-                        ));
-                    }
-                    params.push((p.is_var, p.name.clone(), resolve_scalar_type(&p.ty)?));
+                    params.push((
+                        p.is_var,
+                        p.name.clone(),
+                        resolve_type(&p.ty, self.type_names)?,
+                    ));
                 }
-                let ret_ty = resolve_scalar_type(&decl.return_type)?;
+                let ret_ty = resolve_type(&decl.return_type, self.type_names)?;
                 let fid = FuncId(self.all_funcs.len());
                 self.all_funcs.push(None);
                 let symbol = format!("{}__{}__{}", self.symbol_prefix, decl.name, fid.0);
@@ -419,7 +916,6 @@ impl<'a> FnChecker<'a> {
             }
         }
 
-        // Check nested local function bodies (isolated from outer non-global locals in P3-A1).
         for stmt in &block.stmts {
             if let Stmt::LocalFunc(decl) = stmt {
                 let sig = self
@@ -430,9 +926,12 @@ impl<'a> FnChecker<'a> {
                     .unwrap()
                     .clone();
                 let mut nested = FnChecker {
+                    types: self.types,
+                    type_names: self.type_names,
                     globals: self.globals,
                     all_funcs: self.all_funcs,
                     top_funcs: self.top_funcs,
+                    methods: self.methods,
                     local_scopes: vec![HashMap::new()],
                     func_scopes: self.func_scopes.clone(),
                     locals: Vec::new(),
@@ -441,16 +940,29 @@ impl<'a> FnChecker<'a> {
                     loop_stack: Vec::new(),
                     reachable: true,
                     in_global_init: false,
+                    self_var: None,
                     symbol_prefix: &sig.symbol.clone(),
                 };
                 let mut param_ids = Vec::new();
-                for (_, pname, pty) in &sig.params {
+                for (p_is_var, pname, pty) in &sig.params {
+                    if *pty == Type::Unit {
+                        return Err(CompileError::new(
+                            decl.span,
+                            "parameters cannot have type `unit`",
+                        ));
+                    }
+                    if nested.local_scopes[0].contains_key(pname) {
+                        return Err(CompileError::new(
+                            decl.span,
+                            format!("duplicate parameter '{pname}'"),
+                        ));
+                    }
                     let pid = VarId(nested.locals.len());
                     nested.locals.push(TypedVar {
                         id: pid,
                         name: pname.clone(),
                         ty: *pty,
-                        is_var: false,
+                        is_var: *p_is_var,
                         is_param: true,
                     });
                     nested.local_scopes[0].insert(
@@ -458,7 +970,7 @@ impl<'a> FnChecker<'a> {
                         VarEntry {
                             id: pid,
                             ty: *pty,
-                            is_var: false,
+                            is_var: *p_is_var,
                             is_global: false,
                         },
                     );
@@ -501,6 +1013,86 @@ impl<'a> FnChecker<'a> {
         Ok(TypedBlock { stmts })
     }
 
+    fn resolve_assign_place(
+        &self,
+        target: &AssignTarget,
+    ) -> Result<(PlacePath, bool), CompileError> {
+        let mut field_indices = Vec::new();
+        let (
+            root_id,
+            root_is_global,
+            root_is_var,
+            mut cur_ty,
+            mut offset_trits,
+            mut all_fields_var,
+        ) = if let Some(entry) = self.lookup_local_only(&target.base) {
+            (entry.id, false, entry.is_var, entry.ty, 0u32, true)
+        } else if let Some((self_id, fidx, fdef, self_is_var)) =
+            self.lookup_self_field(&target.base)
+        {
+            field_indices.push(fidx);
+            (
+                self_id,
+                false,
+                self_is_var,
+                fdef.ty,
+                fdef.offset_trits,
+                fdef.is_var,
+            )
+        } else if let Some(entry) = self.globals.get(&target.base) {
+            (entry.id, true, entry.is_var, entry.ty, 0u32, true)
+        } else {
+            return Err(CompileError::new(
+                target.span,
+                format!("unknown variable '{}'", target.base),
+            ));
+        };
+
+        for fname in &target.fields {
+            let Type::Struct(sid) = cur_ty else {
+                return Err(CompileError::new(
+                    target.span,
+                    format!(
+                        "cannot access field '{fname}' on non-struct type `{}`",
+                        self.types.type_name(cur_ty)
+                    ),
+                ));
+            };
+            let Some((fidx, fdef)) = self.types.structs[sid.0]
+                .fields
+                .iter()
+                .enumerate()
+                .find(|(_, f)| &f.name == fname)
+            else {
+                return Err(CompileError::new(
+                    target.span,
+                    format!(
+                        "struct `{}` has no field '{fname}'",
+                        self.types.structs[sid.0].name
+                    ),
+                ));
+            };
+            field_indices.push(fidx);
+            offset_trits += fdef.offset_trits;
+            cur_ty = fdef.ty;
+            all_fields_var &= fdef.is_var;
+        }
+
+        Ok((
+            PlacePath {
+                root: (root_id, root_is_global),
+                field_indices,
+                place: TypedPlace {
+                    root: root_id,
+                    is_global: root_is_global,
+                    offset_trits,
+                    ty: cur_ty,
+                },
+            },
+            root_is_var && all_fields_var,
+        ))
+    }
+
     fn check_stmt(&mut self, stmt: &Stmt) -> Result<Vec<TypedStmt>, CompileError> {
         if self.in_global_init {
             return Err(CompileError::new(
@@ -518,7 +1110,7 @@ impl<'a> FnChecker<'a> {
                     ));
                 }
                 let explicit_ty = match &bind.ty {
-                    Some(tr) => Some(resolve_scalar_type(tr)?),
+                    Some(tr) => Some(resolve_type(tr, self.type_names)?),
                     None => None,
                 };
                 if explicit_ty == Some(Type::Unit) {
@@ -528,18 +1120,23 @@ impl<'a> FnChecker<'a> {
                     ));
                 }
                 let mut out = Vec::new();
-                let ty = match (explicit_ty, &bind.init) {
+                match (explicit_ty, &bind.init) {
                     (Some(t), Some(init)) => {
                         let e = self.check_expr(init, Some(t))?;
                         let coerced = self.coerce_to(e, t, init.span)?;
                         let id = self.alloc_local(bind, t);
-                        self.init.mark_init(id);
+                        if self.reachable {
+                            self.init.mark_init(id);
+                        }
                         out.push(TypedStmt::Assign {
-                            target: id,
-                            is_global: false,
+                            target: TypedPlace {
+                                root: id,
+                                is_global: false,
+                                offset_trits: 0,
+                                ty: t,
+                            },
                             value: coerced,
                         });
-                        t
                     }
                     (None, Some(init)) => {
                         let e = self.check_expr(init, None)?;
@@ -551,17 +1148,21 @@ impl<'a> FnChecker<'a> {
                         }
                         let t = e.ty;
                         let id = self.alloc_local(bind, t);
-                        self.init.mark_init(id);
+                        if self.reachable {
+                            self.init.mark_init(id);
+                        }
                         out.push(TypedStmt::Assign {
-                            target: id,
-                            is_global: false,
+                            target: TypedPlace {
+                                root: id,
+                                is_global: false,
+                                offset_trits: 0,
+                                ty: t,
+                            },
                             value: e,
                         });
-                        t
                     }
                     (Some(t), None) => {
                         self.alloc_local(bind, t);
-                        t
                     }
                     (None, None) => {
                         return Err(CompileError::new(
@@ -569,8 +1170,7 @@ impl<'a> FnChecker<'a> {
                             "uninitialized variable must specify `: Type`",
                         ));
                     }
-                };
-                let _ = ty;
+                }
                 Ok(out)
             }
             Stmt::Assign {
@@ -579,49 +1179,80 @@ impl<'a> FnChecker<'a> {
                 value,
                 span,
             } => {
-                let entry = self.lookup_var(target).cloned().ok_or_else(|| {
-                    CompileError::new(*span, format!("unknown variable '{target}'"))
-                })?;
-                if self.in_global_init && entry.is_global {
-                    return Err(CompileError::new(
-                        *span,
-                        "assignments to globals are not allowed in global initializers",
-                    ));
-                }
+                let (path, is_fully_var) = self.resolve_assign_place(target)?;
+                let has_field_proj = !path.field_indices.is_empty();
+                let place = path.place;
+
                 if *op == AssignOp::Assign {
-                    if !entry.is_var && (entry.is_global || self.init.may.contains(&entry.id)) {
-                        return Err(CompileError::new(
-                            *span,
-                            format!("cannot reassign immutable `val` variable '{target}'"),
-                        ));
-                    }
-                    let e = self.check_expr(value, Some(entry.ty))?;
-                    let coerced = self.coerce_to(e, entry.ty, *span)?;
-                    if self.reachable {
-                        if !entry.is_var && self.init.may.contains(&entry.id) {
+                    if has_field_proj {
+                        if !place.is_global && !self.init.must.contains(&place.root) {
                             return Err(CompileError::new(
                                 *span,
-                                format!("cannot reassign immutable `val` variable '{target}'"),
+                                format!(
+                                    "variable '{}' may be uninitialized before field write",
+                                    target.base
+                                ),
                             ));
                         }
-                        self.init.mark_init(entry.id);
+                        if !is_fully_var {
+                            return Err(CompileError::new(
+                                *span,
+                                format!(
+                                    "cannot mutate immutable `val` binding or field in '{}'",
+                                    target.base
+                                ),
+                            ));
+                        }
+                        let e = self.check_expr(value, Some(place.ty))?;
+                        let coerced = self.coerce_to(e, place.ty, *span)?;
+                        Ok(vec![TypedStmt::Assign {
+                            target: place,
+                            value: coerced,
+                        }])
+                    } else {
+                        if !is_fully_var && (place.is_global || self.init.may.contains(&place.root))
+                        {
+                            return Err(CompileError::new(
+                                *span,
+                                format!(
+                                    "cannot reassign immutable `val` variable '{}'",
+                                    target.base
+                                ),
+                            ));
+                        }
+                        let e = self.check_expr(value, Some(place.ty))?;
+                        let coerced = self.coerce_to(e, place.ty, *span)?;
+                        if self.reachable {
+                            if !is_fully_var && self.init.may.contains(&place.root) {
+                                return Err(CompileError::new(
+                                    *span,
+                                    format!(
+                                        "cannot reassign immutable `val` variable '{}'",
+                                        target.base
+                                    ),
+                                ));
+                            }
+                            self.init.mark_init(place.root);
+                        }
+                        Ok(vec![TypedStmt::Assign {
+                            target: place,
+                            value: coerced,
+                        }])
                     }
-                    Ok(vec![TypedStmt::Assign {
-                        target: entry.id,
-                        is_global: entry.is_global,
-                        value: coerced,
-                    }])
                 } else {
-                    if !entry.is_var {
+                    if !is_fully_var {
                         return Err(CompileError::new(
                             *span,
-                            format!("cannot compound-assign immutable `val` '{target}'"),
+                            format!("cannot compound-assign immutable `val` '{}'", target.base),
                         ));
                     }
-                    if !entry.is_global && !self.init.must.contains(&entry.id) {
+                    if !place.is_global && !self.init.must.contains(&place.root) {
                         return Err(CompileError::new(
                             *span,
-                            format!("variable '{target}' may be uninitialized before read"),
+                            format!(
+                                "variable '{}' may be uninitialized before read",
+                                target.base
+                            ),
                         ));
                     }
                     let bin_op = match op {
@@ -632,33 +1263,59 @@ impl<'a> FnChecker<'a> {
                         AssignOp::ModAssign => BinaryOp::Mod,
                         AssignOp::Assign => unreachable!(),
                     };
-                    let rhs = self.check_expr(value, Some(entry.ty))?;
-                    let rhs_coerced = self.coerce_to(rhs, entry.ty, *span)?;
-                    if !entry.ty.is_numeric() || (bin_op == BinaryOp::Mod && entry.ty.is_float()) {
+                    if !place.ty.is_numeric() || (bin_op == BinaryOp::Mod && place.ty.is_float()) {
                         return Err(CompileError::new(
                             *span,
-                            format!("invalid compound assignment on type '{}'", entry.ty.name()),
+                            format!(
+                                "invalid compound assignment on type '{}'",
+                                self.types.type_name(place.ty)
+                            ),
                         ));
                     }
+                    let rhs = self.check_expr(value, Some(place.ty))?;
+                    let rhs_coerced = self.coerce_to(rhs, place.ty, *span)?;
+                    let base_ty = if place.is_global {
+                        self.globals[&target.base].ty
+                    } else {
+                        self.locals[place.root.0].ty
+                    };
+                    let lhs_expr = if place.offset_trits == 0 && base_ty == place.ty {
+                        TypedExpr {
+                            kind: TypedExprKind::Var {
+                                id: place.root,
+                                is_global: place.is_global,
+                            },
+                            ty: place.ty,
+                            span: *span,
+                        }
+                    } else {
+                        TypedExpr {
+                            kind: TypedExprKind::FieldAccess {
+                                base: Box::new(TypedExpr {
+                                    kind: TypedExprKind::Var {
+                                        id: place.root,
+                                        is_global: place.is_global,
+                                    },
+                                    ty: base_ty,
+                                    span: *span,
+                                }),
+                                offset_trits: place.offset_trits,
+                            },
+                            ty: place.ty,
+                            span: *span,
+                        }
+                    };
                     let combined = TypedExpr {
                         kind: TypedExprKind::Binary {
                             op: bin_op,
-                            lhs: Box::new(TypedExpr {
-                                kind: TypedExprKind::Var {
-                                    id: entry.id,
-                                    is_global: entry.is_global,
-                                },
-                                ty: entry.ty,
-                                span: *span,
-                            }),
+                            lhs: Box::new(lhs_expr),
                             rhs: Box::new(rhs_coerced),
                         },
-                        ty: entry.ty,
+                        ty: place.ty,
                         span: *span,
                     };
                     Ok(vec![TypedStmt::Assign {
-                        target: entry.id,
-                        is_global: entry.is_global,
+                        target: place,
                         value: combined,
                     }])
                 }
@@ -673,7 +1330,10 @@ impl<'a> FnChecker<'a> {
                 if c.ty != Type::Bool {
                     return Err(CompileError::new(
                         *span,
-                        format!("`if` condition must be `bool`, found `{}`", c.ty.name()),
+                        format!(
+                            "`if` condition must be `bool`, found `{}`",
+                            self.types.type_name(c.ty)
+                        ),
                     ));
                 }
                 let after_cond_init = self.init.clone();
@@ -741,7 +1401,10 @@ impl<'a> FnChecker<'a> {
                     if c.ty != Type::Bool {
                         return Err(CompileError::new(
                             *span,
-                            format!("`while` condition must be `bool`, found `{}`", c.ty.name()),
+                            format!(
+                                "`while` condition must be `bool`, found `{}`",
+                                self.types.type_name(c.ty)
+                            ),
                         ));
                     }
                     let after_cond_init = self.init.clone();
@@ -881,7 +1544,10 @@ impl<'a> FnChecker<'a> {
                     (ty, None) => {
                         return Err(CompileError::new(
                             *span,
-                            format!("expected return value of type `{}`", ty.name()),
+                            format!(
+                                "expected return value of type `{}`",
+                                self.types.type_name(ty)
+                            ),
                         ));
                     }
                 };
@@ -921,24 +1587,62 @@ impl<'a> FnChecker<'a> {
         id
     }
 
+    fn alloc_pattern_binding(
+        &mut self,
+        name: &str,
+        ty: Type,
+        span: Span,
+    ) -> Result<VarId, CompileError> {
+        if self.name_in_current_scope(name) {
+            return Err(CompileError::new(
+                span,
+                format!("duplicate pattern binding '{name}'"),
+            ));
+        }
+        let id = VarId(self.locals.len());
+        self.locals.push(TypedVar {
+            id,
+            name: name.to_string(),
+            ty,
+            is_var: false,
+            is_param: false,
+        });
+        self.local_scopes.last_mut().unwrap().insert(
+            name.to_string(),
+            VarEntry {
+                id,
+                ty,
+                is_var: false,
+                is_global: false,
+            },
+        );
+        self.init.mark_init(id);
+        Ok(id)
+    }
+
     fn check_match(
         &mut self,
         m: &MatchNode,
         as_expr: bool,
     ) -> Result<(TypedExpr, Vec<TypedMatchArm>, Option<Type>), CompileError> {
-        let scr = self.check_expr(&m.scrutinee, Some(Type::Trit))?;
-        if scr.ty != Type::Trit {
+        let scr = self.check_expr(&m.scrutinee, None)?;
+        if scr.ty == Type::Unit {
             return Err(CompileError::new(
                 m.scrutinee.span,
-                format!(
-                    "P3-A1 supports pure 3-way `trit` constant `match` (found `{}`; predicate/enum match arrives in P3-A2)",
-                    scr.ty.name()
-                ),
+                "cannot `match` on `unit` expression",
             ));
         }
 
-        let mut seen = [false; 3]; // -1 -> 0, 0 -> 1, +1 -> 2
+        let mut seen_trit = [false; 3];
+        let mut seen_bool = [false; 2];
+        let mut seen_ints: HashSet<i64> = HashSet::new();
+        let mut seen_variants: Vec<bool> = match scr.ty {
+            Type::Enum(eid) => vec![false; self.types.enums[eid.0].variants.len()],
+            _ => Vec::new(),
+        };
         let mut saw_wildcard = false;
+        let mut has_non_exhaustive_pat = false;
+
         let after_scr_init = self.init.clone();
         let after_scr_reach = self.reachable;
         let mut reachable_inits: Vec<InitState> = Vec::new();
@@ -952,82 +1656,349 @@ impl<'a> FnChecker<'a> {
                     "unreachable match arm after `_` wildcard",
                 ));
             }
-            let pat_val = match &arm.pattern {
+            self.init = after_scr_init.clone();
+            self.reachable = after_scr_reach;
+
+            self.local_scopes.push(HashMap::new());
+            self.func_scopes.push(HashMap::new());
+
+            let pat_res: Result<TypedPattern, CompileError> = (|| match &arm.pattern {
                 Pattern::Wildcard(_) => {
                     saw_wildcard = true;
-                    None
+                    Ok(TypedPattern::Wildcard)
                 }
-                Pattern::TritLit { value, span } => {
-                    let idx = (*value + 1) as usize;
-                    if seen[idx] {
-                        return Err(CompileError::new(*span, "duplicate trit match arm"));
+                Pattern::BoolLit { value, span } => {
+                    if scr.ty != Type::Bool {
+                        return Err(CompileError::new(
+                            *span,
+                            format!(
+                                "bool pattern incompatible with scrutinee type `{}`",
+                                self.types.type_name(scr.ty)
+                            ),
+                        ));
                     }
-                    seen[idx] = true;
-                    Some(*value)
+                    let idx = usize::from(*value);
+                    if seen_bool[idx] {
+                        return Err(CompileError::new(*span, "duplicate bool match arm"));
+                    }
+                    seen_bool[idx] = true;
+                    Ok(TypedPattern::Bool(*value))
                 }
-                _ => {
-                    return Err(CompileError::new(
-                        arm.span,
-                        "P3-A1 `match` accepts only `0t-`, `0t0`, `0t+`, or `_` patterns",
-                    ));
+                Pattern::TritLit {
+                    raw,
+                    single_trit,
+                    span,
+                } => {
+                    if *single_trit && scr.ty == Type::Trit {
+                        let val = match raw.as_str() {
+                            "-" => -1,
+                            "0" => 0,
+                            "+" => 1,
+                            _ => unreachable!(),
+                        };
+                        let idx = (val + 1) as usize;
+                        if seen_trit[idx] {
+                            return Err(CompileError::new(*span, "duplicate trit match arm"));
+                        }
+                        seen_trit[idx] = true;
+                        Ok(TypedPattern::Trit(val))
+                    } else if scr.ty.is_int() {
+                        let val = parse_bt_digits(raw).ok_or_else(|| {
+                            CompileError::new(*span, "balanced ternary literal out of range")
+                        })?;
+                        let (lo, hi) = scr.ty.int_bounds().unwrap();
+                        if !(lo..=hi).contains(&val) {
+                            return Err(CompileError::new(
+                                *span,
+                                format!(
+                                    "pattern `0t{raw}` out of range for `{}`",
+                                    self.types.type_name(scr.ty)
+                                ),
+                            ));
+                        }
+                        let v = val as i64;
+                        if !seen_ints.insert(v) {
+                            return Err(CompileError::new(
+                                *span,
+                                "duplicate integer match pattern",
+                            ));
+                        }
+                        Ok(TypedPattern::Int(v))
+                    } else {
+                        Err(CompileError::new(
+                            *span,
+                            format!(
+                                "balanced ternary pattern incompatible with `{}`",
+                                self.types.type_name(scr.ty)
+                            ),
+                        ))
+                    }
+                }
+                Pattern::IntLit {
+                    negative,
+                    raw,
+                    span,
+                } => {
+                    if !scr.ty.is_int() {
+                        return Err(CompileError::new(
+                            *span,
+                            format!(
+                                "integer pattern incompatible with scrutinee type `{}`",
+                                self.types.type_name(scr.ty)
+                            ),
+                        ));
+                    }
+                    let mag = raw
+                        .parse::<i128>()
+                        .map_err(|_| CompileError::new(*span, "integer literal exceeds i128"))?;
+                    let val = if *negative { -mag } else { mag };
+                    let (lo, hi) = scr.ty.int_bounds().unwrap();
+                    if !(lo..=hi).contains(&val) {
+                        return Err(CompileError::new(
+                            *span,
+                            format!(
+                                "integer pattern {val} out of range for `{}`",
+                                self.types.type_name(scr.ty)
+                            ),
+                        ));
+                    }
+                    if scr.ty == Type::Trit {
+                        let v = val as i8;
+                        let idx = (v + 1) as usize;
+                        if seen_trit[idx] {
+                            return Err(CompileError::new(*span, "duplicate trit match arm"));
+                        }
+                        seen_trit[idx] = true;
+                        Ok(TypedPattern::Trit(v))
+                    } else {
+                        let v = val as i64;
+                        if !seen_ints.insert(v) {
+                            return Err(CompileError::new(
+                                *span,
+                                "duplicate integer match pattern",
+                            ));
+                        }
+                        Ok(TypedPattern::Int(v))
+                    }
+                }
+                Pattern::Name { name, span } => {
+                    has_non_exhaustive_pat = true;
+                    if let Some(sig) = self.lookup_func(name) {
+                        if sig.params.len() != 1
+                            || sig.params[0].0
+                            || sig.return_type != Type::Bool
+                            || !scr.ty.can_implicit_widen(sig.params[0].2)
+                        {
+                            return Err(CompileError::new(
+                                    *span,
+                                    format!(
+                                        "predicate function '{name}' must take 1 `val` parameter compatible with `{}` and return `bool`",
+                                        self.types.type_name(scr.ty)
+                                    ),
+                                ));
+                        }
+                        return Ok(TypedPattern::Predicate {
+                            func: sig.id,
+                            widen_to: sig.params[0].2,
+                        });
+                    }
+                    if let Some(entry) = self.lookup_var(name).cloned() {
+                        if entry.is_var {
+                            return Err(CompileError::new(
+                                *span,
+                                format!(
+                                    "match pattern variable '{name}' must be an immutable `val`"
+                                ),
+                            ));
+                        }
+                        if !entry.is_global && !self.init.must.contains(&entry.id) {
+                            return Err(CompileError::new(
+                                *span,
+                                format!("constant '{name}' may be uninitialized in match pattern"),
+                            ));
+                        }
+                        let eq_ok = if entry.ty == scr.ty {
+                            match scr.ty {
+                                Type::Enum(eid) => self.types.is_unit_only_enum(eid),
+                                Type::Struct(_) => false,
+                                _ => true,
+                            }
+                        } else {
+                            scr.ty.is_int()
+                                && entry.ty.is_int()
+                                && scr.ty.unify_numeric(entry.ty).is_some()
+                        };
+                        if !eq_ok {
+                            return Err(CompileError::new(
+                                *span,
+                                format!(
+                                    "constant '{name}' of type `{}` cannot match `{}`",
+                                    self.types.type_name(entry.ty),
+                                    self.types.type_name(scr.ty)
+                                ),
+                            ));
+                        }
+                        return Ok(TypedPattern::ConstVar {
+                            id: entry.id,
+                            is_global: entry.is_global,
+                            ty: entry.ty,
+                        });
+                    }
+                    Err(CompileError::new(
+                        *span,
+                        format!("unknown constant or predicate '{name}' in match pattern"),
+                    ))
+                }
+                Pattern::EnumVariant {
+                    enum_name,
+                    variant,
+                    bindings,
+                    span,
+                } => {
+                    let Some(&Type::Enum(eid)) = self.type_names.get(enum_name) else {
+                        return Err(CompileError::new(
+                            *span,
+                            format!("unknown enum '{enum_name}' in match pattern"),
+                        ));
+                    };
+                    if Type::Enum(eid) != scr.ty {
+                        return Err(CompileError::new(
+                                *span,
+                                format!(
+                                    "enum pattern `{enum_name}.{variant}` does not match scrutinee type `{}`",
+                                    self.types.type_name(scr.ty)
+                                ),
+                            ));
+                    }
+                    let Some((vidx, vdef)) = self.types.enums[eid.0]
+                        .variants
+                        .iter()
+                        .enumerate()
+                        .find(|(_, v)| &v.name == variant)
+                    else {
+                        return Err(CompileError::new(
+                            *span,
+                            format!("enum '{enum_name}' has no variant '{variant}'"),
+                        ));
+                    };
+                    if seen_variants[vidx] {
+                        return Err(CompileError::new(
+                            *span,
+                            format!("duplicate match arm for '{enum_name}.{variant}'"),
+                        ));
+                    }
+                    seen_variants[vidx] = true;
+                    if bindings.len() != vdef.fields.len() {
+                        return Err(CompileError::new(
+                                *span,
+                                format!(
+                                    "variant '{enum_name}.{variant}' expects {} pattern bindings, found {}",
+                                    vdef.fields.len(),
+                                    bindings.len()
+                                ),
+                            ));
+                    }
+                    let mut typed_bindings = Vec::with_capacity(bindings.len());
+                    for (b, fdef) in bindings.iter().zip(&vdef.fields) {
+                        match b {
+                            PatternBinding::Wildcard(_) => {}
+                            PatternBinding::Ident(bname, bspan) => {
+                                let bid = self.alloc_pattern_binding(bname, fdef.ty, *bspan)?;
+                                typed_bindings.push((fdef.offset_trits, bid, fdef.ty));
+                            }
+                        }
+                    }
+                    Ok(TypedPattern::EnumVariant {
+                        enum_id: eid,
+                        variant_idx: vidx,
+                        bindings: typed_bindings,
+                    })
+                }
+            })();
+
+            let typed_pat = match pat_res {
+                Ok(p) => p,
+                Err(e) => {
+                    self.func_scopes.pop();
+                    self.local_scopes.pop();
+                    return Err(e);
                 }
             };
 
-            self.init = after_scr_init.clone();
-            self.reachable = after_scr_reach;
-            let (body, arm_res) = match &arm.body {
+            let body_res = match &arm.body {
                 MatchBody::Expr(e) => {
                     if as_expr {
-                        let checked = self.check_expr(e, result_ty)?;
-                        result_ty = Some(match result_ty {
-                            None => checked.ty,
-                            Some(prev) => prev.unify_branch(checked.ty).ok_or_else(|| {
-                                CompileError::new(
-                                    e.span,
-                                    format!(
-                                        "match arm type `{}` incompatible with `{}`",
-                                        checked.ty.name(),
-                                        prev.name()
-                                    ),
-                                )
-                            })?,
-                        });
-                        (TypedBlock { stmts: Vec::new() }, Some(checked))
+                        self.check_expr(e, result_ty).map(|checked| {
+                            (TypedBlock { stmts: Vec::new() }, Some(checked), e.span)
+                        })
                     } else {
-                        let checked = self.check_expr(e, None)?;
-                        (
-                            TypedBlock {
-                                stmts: vec![TypedStmt::Expr(checked)],
-                            },
-                            None,
-                        )
+                        self.check_expr(e, None).map(|checked| {
+                            (
+                                TypedBlock {
+                                    stmts: vec![TypedStmt::Expr(checked)],
+                                },
+                                None,
+                                e.span,
+                            )
+                        })
                     }
                 }
                 MatchBody::Block(b) => {
                     if as_expr {
-                        return Err(CompileError::new(
-                            arm.span,
-                            "expression `match` arms must be expressions in P3-A1",
-                        ));
+                        self.check_value_block(b).map(|(tb, val)| {
+                            let s = val.span;
+                            (tb, Some(val), s)
+                        })
+                    } else {
+                        self.check_block(b).map(|tb| (tb, None, b.span))
                     }
-                    let tb = self.check_block(b)?;
-                    (tb, None)
                 }
             };
+
+            self.func_scopes.pop();
+            self.local_scopes.pop();
+
+            let (body, arm_res, arm_span) = body_res?;
+            if as_expr {
+                let checked = arm_res.as_ref().unwrap();
+                result_ty = Some(match result_ty {
+                    None => checked.ty,
+                    Some(prev) => prev.unify_branch(checked.ty).ok_or_else(|| {
+                        CompileError::new(
+                            arm_span,
+                            format!(
+                                "match arm type `{}` incompatible with `{}`",
+                                self.types.type_name(checked.ty),
+                                self.types.type_name(prev)
+                            ),
+                        )
+                    })?,
+                });
+            }
             if self.reachable {
                 reachable_inits.push(self.init.clone());
             }
             typed_arms.push(TypedMatchArm {
-                pattern: pat_val,
+                pattern: typed_pat,
                 body,
                 result: arm_res,
             });
         }
 
-        if !saw_wildcard && !seen.iter().all(|&b| b) {
+        let naturally_exhaustive = !has_non_exhaustive_pat
+            && match scr.ty {
+                Type::Trit => seen_trit.iter().all(|&b| b),
+                Type::Bool => seen_bool.iter().all(|&b| b),
+                Type::Enum(_) => seen_variants.iter().all(|&b| b),
+                _ => false,
+            };
+        if !saw_wildcard && !naturally_exhaustive {
             return Err(CompileError::new(
                 m.span,
-                "non-exhaustive `trit` match (must cover `0t-`, `0t0`, `0t+` or include `_`)",
+                format!(
+                    "non-exhaustive `match` on `{}` (cover all values or include `_`)",
+                    self.types.type_name(scr.ty)
+                ),
             ));
         }
 
@@ -1063,6 +2034,282 @@ impl<'a> FnChecker<'a> {
             } => matches!(inner.kind, ExprKind::IntLit(_) | ExprKind::FloatLit(_)),
             _ => false,
         }
+    }
+
+    fn extract_lvalue_path_for_call(
+        &self,
+        expr: &Expr,
+        require_mutable: bool,
+    ) -> Result<Option<(PlacePath, TypedExpr)>, CompileError> {
+        // Walk Ident(.field)* chain.
+        let mut fields: Vec<&str> = Vec::new();
+        let mut cur = expr;
+        loop {
+            match &cur.kind {
+                ExprKind::Ident(base) => {
+                    fields.reverse();
+                    let target = AssignTarget {
+                        base: base.clone(),
+                        fields: fields.into_iter().map(str::to_string).collect(),
+                        span: expr.span,
+                    };
+                    let Ok((path, is_fully_var)) = self.resolve_assign_place(&target) else {
+                        if require_mutable {
+                            return Err(CompileError::new(
+                                expr.span,
+                                "`var` argument must be a mutable initialized variable or `var` field",
+                            ));
+                        }
+                        return Ok(None);
+                    };
+                    if !path.place.is_global && !self.init.must.contains(&path.place.root) {
+                        if require_mutable {
+                            return Err(CompileError::new(
+                                expr.span,
+                                format!("variable '{}' used before definite initialization", base),
+                            ));
+                        }
+                        return Ok(None);
+                    }
+                    if require_mutable && !is_fully_var {
+                        return Err(CompileError::new(
+                            expr.span,
+                            "cannot pass immutable `val` variable or field to `var` parameter",
+                        ));
+                    }
+                    let base_ty = if path.place.is_global {
+                        self.globals[base].ty
+                    } else {
+                        self.locals[path.place.root.0].ty
+                    };
+                    let root_expr = TypedExpr {
+                        kind: TypedExprKind::Var {
+                            id: path.place.root,
+                            is_global: path.place.is_global,
+                        },
+                        ty: base_ty,
+                        span: expr.span,
+                    };
+                    let typed = if path.place.offset_trits == 0 && base_ty == path.place.ty {
+                        root_expr
+                    } else {
+                        TypedExpr {
+                            kind: TypedExprKind::FieldAccess {
+                                base: Box::new(root_expr),
+                                offset_trits: path.place.offset_trits,
+                            },
+                            ty: path.place.ty,
+                            span: expr.span,
+                        }
+                    };
+                    return Ok(Some((path, typed)));
+                }
+                ExprKind::MemberAccess { target, member } => {
+                    fields.push(member);
+                    cur = target;
+                }
+                _ => {
+                    if require_mutable {
+                        return Err(CompileError::new(
+                            expr.span,
+                            "`var` argument must be an addressable mutable variable or field",
+                        ));
+                    }
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    fn check_call_with_args(
+        &mut self,
+        sig: &FuncSig,
+        display_name: &str,
+        arg_exprs: &[&Expr],
+        prechecked_first: Option<TypedExpr>,
+        span: Span,
+    ) -> Result<TypedExpr, CompileError> {
+        if self.in_global_init {
+            return Err(CompileError::new(
+                span,
+                "function calls are not allowed in global initializers",
+            ));
+        }
+        if sig.params.len() != arg_exprs.len() {
+            return Err(CompileError::new(
+                span,
+                format!(
+                    "callable '{display_name}' expects {} arguments, found {}",
+                    sig.params.len(),
+                    arg_exprs.len()
+                ),
+            ));
+        }
+
+        let mut typed_args = Vec::with_capacity(arg_exprs.len());
+        let mut arg_paths: Vec<(usize, bool, Type, PlacePath)> = Vec::new();
+        let mut pre_first = prechecked_first;
+
+        for (idx, (arg, (is_var_param, _, pty))) in arg_exprs.iter().zip(&sig.params).enumerate() {
+            if *is_var_param {
+                let Some((path, typed)) = self.extract_lvalue_path_for_call(arg, true)? else {
+                    unreachable!("require_mutable returns Err on None");
+                };
+                if path.place.ty != *pty {
+                    return Err(CompileError::new(
+                        arg.span,
+                        format!(
+                            "`var` parameter prohibits implicit widening: expected `{}`, found `{}`",
+                            self.types.type_name(*pty),
+                            self.types.type_name(path.place.ty)
+                        ),
+                    ));
+                }
+                arg_paths.push((idx, true, *pty, path));
+                typed_args.push(typed);
+            } else {
+                if let Some((path, _)) = self.extract_lvalue_path_for_call(arg, false)? {
+                    arg_paths.push((idx, false, *pty, path));
+                }
+                let checked = if idx == 0 {
+                    if let Some(pf) = pre_first.take() {
+                        pf
+                    } else {
+                        self.check_expr(arg, Some(*pty))?
+                    }
+                } else {
+                    self.check_expr(arg, Some(*pty))?
+                };
+                typed_args.push(self.coerce_to(checked, *pty, arg.span)?);
+            }
+        }
+
+        // Enforce §5.2 exclusive mutable borrow invariant within this call.
+        for a in 0..arg_paths.len() {
+            for b in (a + 1)..arg_paths.len() {
+                let (_, a_var, _, ref a_path) = arg_paths[a];
+                let (_, b_var, _, ref b_path) = arg_paths[b];
+                if (a_var || b_var) && paths_overlap(a_path, b_path) {
+                    return Err(CompileError::new(
+                        span,
+                        "cannot pass overlapping mutable `var` borrows to the same call",
+                    ));
+                }
+            }
+        }
+
+        Ok(TypedExpr {
+            kind: TypedExprKind::Call {
+                func: sig.id,
+                args: typed_args,
+            },
+            ty: sig.return_type,
+            span,
+        })
+    }
+
+    fn check_cmp3(
+        &mut self,
+        lhs: &Expr,
+        rhs: &Expr,
+        span: Span,
+    ) -> Result<TypedExpr, CompileError> {
+        let (lt, rt) = if Self::is_untyped_literal(lhs) && !Self::is_untyped_literal(rhs) {
+            let r = self.check_expr(rhs, None)?;
+            let l = self.check_expr(lhs, Some(r.ty))?;
+            (l, r)
+        } else if !Self::is_untyped_literal(lhs) && Self::is_untyped_literal(rhs) {
+            let l = self.check_expr(lhs, None)?;
+            let r = self.check_expr(rhs, Some(l.ty))?;
+            (l, r)
+        } else {
+            let l = self.check_expr(lhs, None)?;
+            let r = self.check_expr(rhs, None)?;
+            (l, r)
+        };
+        if !lt.ty.is_int() || !rt.ty.is_int() {
+            return Err(CompileError::new(
+                span,
+                format!(
+                    "`cmp` requires balanced integer operands, found `{}` and `{}`",
+                    self.types.type_name(lt.ty),
+                    self.types.type_name(rt.ty)
+                ),
+            ));
+        }
+        let common = lt.ty.unify_numeric(rt.ty).ok_or_else(|| {
+            CompileError::new(
+                span,
+                format!(
+                    "incompatible operand types `{}` and `{}` for `cmp`",
+                    self.types.type_name(lt.ty),
+                    self.types.type_name(rt.ty)
+                ),
+            )
+        })?;
+        let l = self.coerce_to(lt, common, lhs.span)?;
+        let r = self.coerce_to(rt, common, rhs.span)?;
+        Ok(TypedExpr {
+            kind: TypedExprKind::Cmp3 {
+                lhs: Box::new(l),
+                rhs: Box::new(r),
+            },
+            ty: Type::Trit,
+            span,
+        })
+    }
+
+    fn check_method_call(
+        &mut self,
+        recv_expr: &Expr,
+        method: &str,
+        explicit_args: &[Expr],
+        span: Span,
+        is_infix: bool,
+    ) -> Result<TypedExpr, CompileError> {
+        let recv_typed = self.check_expr(recv_expr, None)?;
+        if method == "cmp"
+            && recv_typed.ty.is_int()
+            && explicit_args.len() == 1
+            && !self
+                .methods
+                .contains_key(&(recv_typed.ty, "cmp".to_string()))
+        {
+            return self.check_cmp3(recv_expr, &explicit_args[0], span);
+        }
+        let sig = self
+            .methods
+            .get(&(recv_typed.ty, method.to_string()))
+            .cloned()
+            .ok_or_else(|| {
+                CompileError::new(
+                    span,
+                    format!(
+                        "type `{}` has no method '{method}'",
+                        self.types.type_name(recv_typed.ty)
+                    ),
+                )
+            })?;
+        if is_infix && sig.params.len() != 2 {
+            return Err(CompileError::new(
+                span,
+                format!(
+                    "infix method '{method}' must accept exactly 1 explicit argument (found {})",
+                    sig.params.len().saturating_sub(1)
+                ),
+            ));
+        }
+        let pre_recv = if sig.params[0].0 {
+            None
+        } else {
+            Some(recv_typed)
+        };
+        let mut all_args = Vec::with_capacity(1 + explicit_args.len());
+        all_args.push(recv_expr);
+        for a in explicit_args {
+            all_args.push(a);
+        }
+        self.check_call_with_args(&sig, method, &all_args, pre_recv, span)
     }
 
     fn check_expr(&mut self, expr: &Expr, hint: Option<Type>) -> Result<TypedExpr, CompileError> {
@@ -1103,7 +2350,10 @@ impl<'a> FnChecker<'a> {
                 if !(lo..=hi).contains(&val) {
                     return Err(CompileError::new(
                         expr.span,
-                        format!("literal `0t{raw}` out of range for `{}`", ty.name()),
+                        format!(
+                            "literal `0t{raw}` out of range for `{}`",
+                            self.types.type_name(ty)
+                        ),
                     ));
                 }
                 Ok(TypedExpr {
@@ -1133,24 +2383,230 @@ impl<'a> FnChecker<'a> {
                 self.parse_float_with_hint(raw, true, hint, expr.span)
             }
             ExprKind::Ident(name) => {
-                let entry = self.lookup_var(name).cloned().ok_or_else(|| {
+                if let Some(entry) = self.lookup_local_only(name).cloned() {
+                    if !self.init.must.contains(&entry.id) {
+                        return Err(CompileError::new(
+                            expr.span,
+                            format!("variable '{name}' used before definite initialization"),
+                        ));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::Var {
+                            id: entry.id,
+                            is_global: false,
+                        },
+                        ty: entry.ty,
+                        span: expr.span,
+                    });
+                }
+                if let Some((self_id, _, fdef, _)) = self.lookup_self_field(name) {
+                    let self_ty = self.self_var.unwrap().1;
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::FieldAccess {
+                            base: Box::new(TypedExpr {
+                                kind: TypedExprKind::Var {
+                                    id: self_id,
+                                    is_global: false,
+                                },
+                                ty: self_ty,
+                                span: expr.span,
+                            }),
+                            offset_trits: fdef.offset_trits,
+                        },
+                        ty: fdef.ty,
+                        span: expr.span,
+                    });
+                }
+                let entry = self.globals.get(name).cloned().ok_or_else(|| {
                     CompileError::new(expr.span, format!("unknown identifier '{name}'"))
                 })?;
-                if !entry.is_global && !self.init.must.contains(&entry.id) {
-                    return Err(CompileError::new(
-                        expr.span,
-                        format!("variable '{name}' used before definite initialization"),
-                    ));
-                }
                 Ok(TypedExpr {
                     kind: TypedExprKind::Var {
                         id: entry.id,
-                        is_global: entry.is_global,
+                        is_global: true,
                     },
                     ty: entry.ty,
                     span: expr.span,
                 })
             }
+            ExprKind::StructLit { type_name, fields } => {
+                let Some(&Type::Struct(sid)) = self.type_names.get(type_name) else {
+                    return Err(CompileError::new(
+                        expr.span,
+                        format!("unknown struct type '{type_name}'"),
+                    ));
+                };
+                let sdef = &self.types.structs[sid.0];
+                let mut provided = HashMap::with_capacity(fields.len());
+                let mut typed_fields = Vec::with_capacity(fields.len());
+                for (fname, fexpr, fspan) in fields {
+                    if provided.contains_key(fname.as_str()) {
+                        return Err(CompileError::new(
+                            *fspan,
+                            format!("duplicate field '{fname}' in '{type_name}' literal"),
+                        ));
+                    }
+                    let Some(fdef) = sdef.fields.iter().find(|f| &f.name == fname) else {
+                        return Err(CompileError::new(
+                            *fspan,
+                            format!("struct '{type_name}' has no field '{fname}'"),
+                        ));
+                    };
+                    let checked = self.check_expr(fexpr, Some(fdef.ty))?;
+                    let coerced = self.coerce_to(checked, fdef.ty, fexpr.span)?;
+                    provided.insert(fname.as_str(), fdef.offset_trits);
+                    typed_fields.push((fdef.offset_trits, coerced));
+                }
+                for fdef in &sdef.fields {
+                    if !provided.contains_key(fdef.name.as_str()) {
+                        return Err(CompileError::new(
+                            expr.span,
+                            format!("missing field '{}' in '{type_name}' literal", fdef.name),
+                        ));
+                    }
+                }
+                Ok(TypedExpr {
+                    kind: TypedExprKind::StructLit {
+                        struct_id: sid,
+                        fields: typed_fields,
+                    },
+                    ty: Type::Struct(sid),
+                    span: expr.span,
+                })
+            }
+            ExprKind::MemberAccess { target, member } => {
+                if let ExprKind::Ident(ename) = &target.kind {
+                    if !self.has_value(ename) {
+                        if let Some(&Type::Enum(eid)) = self.type_names.get(ename) {
+                            let edef = &self.types.enums[eid.0];
+                            let Some((vidx, vdef)) = edef
+                                .variants
+                                .iter()
+                                .enumerate()
+                                .find(|(_, v)| &v.name == member)
+                            else {
+                                return Err(CompileError::new(
+                                    expr.span,
+                                    format!("enum '{ename}' has no variant '{member}'"),
+                                ));
+                            };
+                            if !vdef.fields.is_empty() {
+                                return Err(CompileError::new(
+                                    expr.span,
+                                    format!(
+                                        "variant '{ename}.{member}' requires {} argument(s)",
+                                        vdef.fields.len()
+                                    ),
+                                ));
+                            }
+                            return Ok(TypedExpr {
+                                kind: TypedExprKind::EnumConstruct {
+                                    enum_id: eid,
+                                    variant_idx: vidx,
+                                    args: Vec::new(),
+                                },
+                                ty: Type::Enum(eid),
+                                span: expr.span,
+                            });
+                        }
+                    }
+                }
+                let base = self.check_expr(target, None)?;
+                let Type::Struct(sid) = base.ty else {
+                    return Err(CompileError::new(
+                        expr.span,
+                        format!(
+                            "cannot access field '{member}' on non-struct type `{}`",
+                            self.types.type_name(base.ty)
+                        ),
+                    ));
+                };
+                let Some(fdef) = self.types.structs[sid.0]
+                    .fields
+                    .iter()
+                    .find(|f| &f.name == member)
+                else {
+                    return Err(CompileError::new(
+                        expr.span,
+                        format!(
+                            "struct `{}` has no field '{member}'",
+                            self.types.structs[sid.0].name
+                        ),
+                    ));
+                };
+                Ok(TypedExpr {
+                    kind: TypedExprKind::FieldAccess {
+                        offset_trits: fdef.offset_trits,
+                        base: Box::new(base),
+                    },
+                    ty: fdef.ty,
+                    span: expr.span,
+                })
+            }
+            ExprKind::MemberCall {
+                target,
+                member,
+                generics,
+                args,
+            } => {
+                if !generics.is_empty() {
+                    return Err(CompileError::new(
+                        expr.span,
+                        "generic calls are deferred to P3-B",
+                    ));
+                }
+                if let ExprKind::Ident(ename) = &target.kind {
+                    if !self.has_value(ename) {
+                        if let Some(&Type::Enum(eid)) = self.type_names.get(ename) {
+                            let edef = &self.types.enums[eid.0];
+                            let Some((vidx, vdef)) = edef
+                                .variants
+                                .iter()
+                                .enumerate()
+                                .find(|(_, v)| &v.name == member)
+                            else {
+                                return Err(CompileError::new(
+                                    expr.span,
+                                    format!("enum '{ename}' has no variant '{member}'"),
+                                ));
+                            };
+                            if args.len() != vdef.fields.len() {
+                                return Err(CompileError::new(
+                                    expr.span,
+                                    format!(
+                                        "variant '{ename}.{member}' expects {} argument(s), found {}",
+                                        vdef.fields.len(),
+                                        args.len()
+                                    ),
+                                ));
+                            }
+                            let mut typed_args = Vec::with_capacity(args.len());
+                            for (a, fdef) in args.iter().zip(&vdef.fields) {
+                                let checked = self.check_expr(a, Some(fdef.ty))?;
+                                let coerced = self.coerce_to(checked, fdef.ty, a.span)?;
+                                typed_args.push((fdef.offset_trits, coerced));
+                            }
+                            return Ok(TypedExpr {
+                                kind: TypedExprKind::EnumConstruct {
+                                    enum_id: eid,
+                                    variant_idx: vidx,
+                                    args: typed_args,
+                                },
+                                ty: Type::Enum(eid),
+                                span: expr.span,
+                            });
+                        }
+                    }
+                }
+                self.check_method_call(target, member, args, expr.span, false)
+            }
+            ExprKind::InfixCall { lhs, method, rhs } => self.check_method_call(
+                lhs,
+                method,
+                std::slice::from_ref(rhs.as_ref()),
+                expr.span,
+                true,
+            ),
             ExprKind::Unary { op, expr: inner } => {
                 let inner_typed = self.check_expr(inner, hint)?;
                 match op {
@@ -1158,7 +2614,7 @@ impl<'a> FnChecker<'a> {
                         if !inner_typed.ty.is_numeric() {
                             return Err(CompileError::new(
                                 expr.span,
-                                format!("cannot negate `{}`", inner_typed.ty.name()),
+                                format!("cannot negate `{}`", self.types.type_name(inner_typed.ty)),
                             ));
                         }
                         let ty = inner_typed.ty;
@@ -1177,7 +2633,7 @@ impl<'a> FnChecker<'a> {
                                 expr.span,
                                 format!(
                                     "`!` / `not` requires `bool` (use `~` for `trit`, found `{}`)",
-                                    inner_typed.ty.name()
+                                    self.types.type_name(inner_typed.ty)
                                 ),
                             ));
                         }
@@ -1194,7 +2650,10 @@ impl<'a> FnChecker<'a> {
                         if inner_typed.ty != Type::Trit {
                             return Err(CompileError::new(
                                 expr.span,
-                                format!("`~` requires `trit`, found `{}`", inner_typed.ty.name()),
+                                format!(
+                                    "`~` requires `trit`, found `{}`",
+                                    self.types.type_name(inner_typed.ty)
+                                ),
                             ));
                         }
                         Ok(TypedExpr {
@@ -1214,10 +2673,7 @@ impl<'a> FnChecker<'a> {
                 expr: inner,
                 target,
             } => {
-                let tgt = resolve_scalar_type(target)?;
-                // `hint` helps untyped literals like `1.5 to f27`? No, cast evaluates inner with None unless untyped!
-                // Wait: `1.5 to i27` must parse `1.5` as default f54, NOT i27! Only if target fits literal category?
-                // Even cleaner: `check_expr(inner, None)` ensures `1.5` is f54 -> FTOI!
+                let tgt = resolve_type(target, self.type_names)?;
                 let inner_typed = self.check_expr(inner, None)?;
                 let from_ty = inner_typed.ty;
                 match kind {
@@ -1233,8 +2689,8 @@ impl<'a> FnChecker<'a> {
                                 expr.span,
                                 format!(
                                     "`as` requires lossless conversion (`{} as {}` changes value or precision; use `to`)",
-                                    from_ty.name(),
-                                    tgt.name()
+                                    self.types.type_name(from_ty),
+                                    self.types.type_name(tgt)
                                 ),
                             ));
                         }
@@ -1253,8 +2709,8 @@ impl<'a> FnChecker<'a> {
                                 expr.span,
                                 format!(
                                     "invalid conversion `{} to {}`",
-                                    from_ty.name(),
-                                    tgt.name()
+                                    self.types.type_name(from_ty),
+                                    self.types.type_name(tgt)
                                 ),
                             ));
                         }
@@ -1284,7 +2740,7 @@ impl<'a> FnChecker<'a> {
                 let ExprKind::Ident(name) = &callee.kind else {
                     return Err(CompileError::new(
                         callee.span,
-                        "indirect function values are not supported in P3-A1",
+                        "indirect function values are not supported in P3-A2",
                     ));
                 };
                 self.check_call(name, args, expr.span)
@@ -1292,12 +2748,6 @@ impl<'a> FnChecker<'a> {
             ExprKind::PrefixCall { callee, arg } => {
                 self.check_call(callee, std::slice::from_ref(arg.as_ref()), expr.span)
             }
-            ExprKind::InfixCall { .. }
-            | ExprKind::MemberAccess { .. }
-            | ExprKind::MemberCall { .. } => Err(CompileError::new(
-                expr.span,
-                "methods, extensions, and infix calls on structs/containers are deferred to P3-A2",
-            )),
             ExprKind::Index { .. } | ExprKind::StringLit(_) | ExprKind::NullLit => {
                 Err(CompileError::new(
                     expr.span,
@@ -1313,7 +2763,10 @@ impl<'a> FnChecker<'a> {
                 if c.ty != Type::Bool {
                     return Err(CompileError::new(
                         cond.span,
-                        format!("`if` condition must be `bool`, found `{}`", c.ty.name()),
+                        format!(
+                            "`if` condition must be `bool`, found `{}`",
+                            self.types.type_name(c.ty)
+                        ),
                     ));
                 }
                 let after_cond_init = self.init.clone();
@@ -1351,8 +2804,8 @@ impl<'a> FnChecker<'a> {
                         expr.span,
                         format!(
                             "`if` branch types `{}` and `{}` do not match",
-                            then_val.ty.name(),
-                            else_val.ty.name()
+                            self.types.type_name(then_val.ty),
+                            self.types.type_name(else_val.ty)
                         ),
                     )
                 })?;
@@ -1442,32 +2895,23 @@ impl<'a> FnChecker<'a> {
                 "function calls are not allowed in global initializers",
             ));
         }
-        let sig = self
-            .lookup_func(name)
-            .ok_or_else(|| CompileError::new(span, format!("unknown function '{name}'")))?;
-        if sig.params.len() != args.len() {
-            return Err(CompileError::new(
-                span,
-                format!(
-                    "function '{name}' expects {} arguments, found {}",
-                    sig.params.len(),
-                    args.len()
-                ),
-            ));
+        if let Some(sig) = self.lookup_func(name) {
+            let arg_refs: Vec<&Expr> = args.iter().collect();
+            return self.check_call_with_args(&sig, name, &arg_refs, None, span);
         }
-        let mut typed_args = Vec::with_capacity(args.len());
-        for (arg, (_, _, pty)) in args.iter().zip(&sig.params) {
-            let checked = self.check_expr(arg, Some(*pty))?;
-            typed_args.push(self.coerce_to(checked, *pty, arg.span)?);
+        if let Some((_, self_ty, _)) = self.self_var {
+            if self.methods.contains_key(&(self_ty, name.to_string())) {
+                let self_expr = Expr {
+                    kind: ExprKind::Ident("self".to_string()),
+                    span,
+                };
+                return self.check_method_call(&self_expr, name, args, span, false);
+            }
         }
-        Ok(TypedExpr {
-            kind: TypedExprKind::Call {
-                func: sig.id,
-                args: typed_args,
-            },
-            ty: sig.return_type,
+        Err(CompileError::new(
             span,
-        })
+            format!("unknown function '{name}'"),
+        ))
     }
 
     fn check_binary(
@@ -1487,8 +2931,8 @@ impl<'a> FnChecker<'a> {
                     span,
                     format!(
                         "`and` / `&&` / `or` / `||` require `bool` operands, found `{}` and `{}`",
-                        lt.ty.name(),
-                        rt.ty.name()
+                        self.types.type_name(lt.ty),
+                        self.types.type_name(rt.ty)
                     ),
                 ));
             }
@@ -1508,6 +2952,7 @@ impl<'a> FnChecker<'a> {
                 span,
             });
         }
+
         // §4.2: Untyped literal checks peer operand's concrete type first!
         let (lt, rt) = if Self::is_untyped_literal(lhs) && !Self::is_untyped_literal(rhs) {
             let r = self.check_expr(rhs, None)?;
@@ -1530,8 +2975,8 @@ impl<'a> FnChecker<'a> {
                         span,
                         format!(
                             "incompatible operand types `{}` and `{}`",
-                            lt.ty.name(),
-                            rt.ty.name()
+                            self.types.type_name(lt.ty),
+                            self.types.type_name(rt.ty)
                         ),
                     )
                 })?;
@@ -1557,7 +3002,11 @@ impl<'a> FnChecker<'a> {
                 let common = lt.ty.unify_numeric(rt.ty).ok_or_else(|| {
                     CompileError::new(
                         span,
-                        format!("cannot order `{}` and `{}`", lt.ty.name(), rt.ty.name()),
+                        format!(
+                            "cannot order `{}` and `{}`",
+                            self.types.type_name(lt.ty),
+                            self.types.type_name(rt.ty)
+                        ),
                     )
                 })?;
                 let l = self.coerce_to(lt, common, lhs.span)?;
@@ -1584,15 +3033,36 @@ impl<'a> FnChecker<'a> {
                         span,
                     });
                 }
+                if let (Type::Enum(e1), Type::Enum(e2)) = (lt.ty, rt.ty) {
+                    if e1 == e2 && self.types.is_unit_only_enum(e1) {
+                        return Ok(TypedExpr {
+                            kind: TypedExprKind::Binary {
+                                op,
+                                lhs: Box::new(lt),
+                                rhs: Box::new(rt),
+                            },
+                            ty: Type::Bool,
+                            span,
+                        });
+                    }
+                    return Err(CompileError::new(
+                        span,
+                        format!(
+                            "cannot compare `{}` and `{}` with `==`/`is`/`!=`/`is_not` (use `match` for payload enums)",
+                            self.types.type_name(lt.ty),
+                            self.types.type_name(rt.ty)
+                        ),
+                    ));
+                }
                 if (lt.ty == Type::Bool) != (rt.ty == Type::Bool) {
                     return Err(CompileError::new(
                         span,
                         format!(
                             "`bool` cannot be compared with `{}` (strict `bool != trit` isolation)",
                             if lt.ty == Type::Bool {
-                                rt.ty.name()
+                                self.types.type_name(rt.ty)
                             } else {
-                                lt.ty.name()
+                                self.types.type_name(lt.ty)
                             }
                         ),
                     ));
@@ -1600,7 +3070,11 @@ impl<'a> FnChecker<'a> {
                 let common = lt.ty.unify_numeric(rt.ty).ok_or_else(|| {
                     CompileError::new(
                         span,
-                        format!("cannot compare `{}` and `{}`", lt.ty.name(), rt.ty.name()),
+                        format!(
+                            "cannot compare `{}` and `{}`",
+                            self.types.type_name(lt.ty),
+                            self.types.type_name(rt.ty)
+                        ),
                     )
                 })?;
                 let l = self.coerce_to(lt, common, lhs.span)?;
@@ -1621,8 +3095,8 @@ impl<'a> FnChecker<'a> {
                         span,
                         format!(
                             "`&` / `|` / `xor` / `^` require `trit` operands, found `{}` and `{}`",
-                            lt.ty.name(),
-                            rt.ty.name()
+                            self.types.type_name(lt.ty),
+                            self.types.type_name(rt.ty)
                         ),
                     ));
                 }
@@ -1667,8 +3141,8 @@ impl<'a> FnChecker<'a> {
             span,
             format!(
                 "expected type `{}`, found `{}`",
-                target.name(),
-                expr.ty.name()
+                self.types.type_name(target),
+                self.types.type_name(expr.ty)
             ),
         ))
     }
@@ -1710,7 +3184,10 @@ impl<'a> FnChecker<'a> {
         if !(lo..=hi).contains(&val) {
             return Err(CompileError::new(
                 span,
-                format!("integer literal {val} out of range for `{}`", ty.name()),
+                format!(
+                    "integer literal {val} out of range for `{}`",
+                    self.types.type_name(ty)
+                ),
             ));
         }
         if ty == Type::Trit {
@@ -1752,21 +3229,6 @@ impl<'a> FnChecker<'a> {
 
 fn tb_span(_block: &mut TypedBlock, fallback: Span) -> Span {
     fallback
-}
-
-fn resolve_scalar_type(tr: &TypeRef) -> Result<Type, CompileError> {
-    if !tr.generics.is_empty() || tr.nullable {
-        return Err(CompileError::new(
-            tr.span,
-            "generic and nullable types are deferred to P3-A4/B",
-        ));
-    }
-    Type::from_name(&tr.name).ok_or_else(|| {
-        CompileError::new(
-            tr.span,
-            format!("unknown or unsupported P3-A1 scalar type '{}'", tr.name),
-        )
-    })
 }
 
 fn parse_bt_digits(raw: &str) -> Option<i128> {

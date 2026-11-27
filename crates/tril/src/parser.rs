@@ -38,6 +38,22 @@ impl Parser {
         }
     }
 
+    fn consume_braced_sep(&mut self, msg: &str) -> Result<(), CompileError> {
+        match self.peek().kind {
+            TokenKind::Comma => {
+                self.advance();
+                self.skip_newlines();
+                Ok(())
+            }
+            TokenKind::Newline => {
+                self.skip_newlines();
+                Ok(())
+            }
+            TokenKind::RBrace => Ok(()),
+            _ => Err(CompileError::new(self.peek().span, msg)),
+        }
+    }
+
     fn consume_stmt_sep(&mut self) -> Result<(), CompileError> {
         let mut saw_sep = false;
         while matches!(self.peek().kind, TokenKind::Semi | TokenKind::Newline) {
@@ -85,7 +101,13 @@ impl Parser {
                 break;
             }
             match self.peek().kind {
-                TokenKind::Kw(Kw::Func) => items.push(TopItem::Func(self.parse_func()?)),
+                TokenKind::Kw(Kw::Struct) => items.push(TopItem::Struct(self.parse_struct()?)),
+                TokenKind::Kw(Kw::Enum) => items.push(TopItem::Enum(self.parse_enum()?)),
+                TokenKind::Kw(Kw::Func) => items.push(TopItem::Func(self.parse_func(false, true)?)),
+                TokenKind::Kw(Kw::Var) if self.peek_at(1).kind == TokenKind::Kw(Kw::Func) => {
+                    self.advance();
+                    items.push(TopItem::Func(self.parse_func(true, true)?));
+                }
                 TokenKind::Kw(Kw::Val) | TokenKind::Kw(Kw::Var) => {
                     items.push(TopItem::Binding(self.parse_binding()?));
                     self.consume_stmt_sep()?;
@@ -93,7 +115,7 @@ impl Parser {
                 _ => {
                     return Err(CompileError::new(
                         self.peek().span,
-                        "expected top-level `func`, `val`, or `var` declaration",
+                        "expected top-level `struct`, `enum`, `func`, `var func`, `val`, or `var` declaration",
                     ));
                 }
             }
@@ -132,14 +154,156 @@ impl Parser {
         })
     }
 
-    fn parse_func(&mut self) -> Result<FuncDecl, CompileError> {
+    fn parse_field_decl(&mut self) -> Result<FieldDecl, CompileError> {
+        let kw_tok = self.advance();
+        let mutability = match kw_tok.kind {
+            TokenKind::Kw(Kw::Val) => Mutability::Val,
+            TokenKind::Kw(Kw::Var) => Mutability::Var,
+            _ => {
+                return Err(CompileError::new(
+                    kw_tok.span,
+                    "struct and enum fields must explicitly specify `val` or `var`",
+                ));
+            }
+        };
+        let (name, _) = self.expect_ident("expected field name")?;
+        self.expect(TokenKind::Colon, "expected ':' before field type")?;
+        let ty = self.parse_type()?;
+        let span = kw_tok.span.merge(ty.span);
+        Ok(FieldDecl {
+            mutability,
+            name,
+            ty,
+            span,
+        })
+    }
+
+    fn parse_struct(&mut self) -> Result<StructDecl, CompileError> {
+        let st_tok = self.expect(TokenKind::Kw(Kw::Struct), "expected 'struct'")?;
+        let (name, _) = self.expect_ident("expected struct name")?;
+        self.skip_newlines();
+        let open = self.expect(TokenKind::LBrace, "expected '{' after struct name")?;
+        let mut fields = Vec::new();
+        let mut methods = Vec::new();
+        self.skip_newlines();
+        loop {
+            match self.peek().kind {
+                TokenKind::RBrace => {
+                    let close = self.advance();
+                    return Ok(StructDecl {
+                        name,
+                        fields,
+                        methods,
+                        span: st_tok.span.merge(close.span),
+                    });
+                }
+                TokenKind::Eof => {
+                    return Err(CompileError::new(
+                        open.span,
+                        "unclosed 'struct' declaration",
+                    ));
+                }
+                TokenKind::Kw(Kw::Func) => {
+                    methods.push(self.parse_func(false, false)?);
+                }
+                TokenKind::Kw(Kw::Var) if self.peek_at(1).kind == TokenKind::Kw(Kw::Func) => {
+                    self.advance();
+                    methods.push(self.parse_func(true, false)?);
+                }
+                TokenKind::Kw(Kw::Val | Kw::Var) => {
+                    fields.push(self.parse_field_decl()?);
+                }
+                _ => {
+                    return Err(CompileError::new(
+                        self.peek().span,
+                        "expected field (`val`/`var`) or method (`func`/`var func`) in struct",
+                    ));
+                }
+            }
+            self.consume_braced_sep("struct entries on the same line must be separated by ','")?;
+        }
+    }
+
+    fn parse_enum(&mut self) -> Result<EnumDecl, CompileError> {
+        let en_tok = self.expect(TokenKind::Kw(Kw::Enum), "expected 'enum'")?;
+        let (name, _) = self.expect_ident("expected enum name")?;
+        self.skip_newlines();
+        let open = self.expect(TokenKind::LBrace, "expected '{' after enum name")?;
+        let mut variants = Vec::new();
+        self.skip_newlines();
+        loop {
+            match self.peek().kind {
+                TokenKind::RBrace => {
+                    let close = self.advance();
+                    return Ok(EnumDecl {
+                        name,
+                        variants,
+                        span: en_tok.span.merge(close.span),
+                    });
+                }
+                TokenKind::Eof => {
+                    return Err(CompileError::new(open.span, "unclosed 'enum' declaration"));
+                }
+                TokenKind::Ident(_) => {
+                    let (vname, vspan) = self.expect_ident("expected variant name")?;
+                    let mut end_span = vspan;
+                    let mut vfields = Vec::new();
+                    if self.peek().kind == TokenKind::LParen {
+                        self.advance();
+                        while self.peek().kind != TokenKind::RParen {
+                            vfields.push(self.parse_field_decl()?);
+                            if self.peek().kind == TokenKind::Comma {
+                                self.advance();
+                            } else {
+                                break;
+                            }
+                        }
+                        let close =
+                            self.expect(TokenKind::RParen, "expected ')' after variant fields")?;
+                        if vfields.is_empty() {
+                            return Err(CompileError::new(
+                                close.span,
+                                "unit enum variant must omit '()'",
+                            ));
+                        }
+                        end_span = close.span;
+                    }
+                    variants.push(EnumVariantDecl {
+                        name: vname,
+                        fields: vfields,
+                        span: vspan.merge(end_span),
+                    });
+                }
+                _ => {
+                    return Err(CompileError::new(
+                        self.peek().span,
+                        "expected enum variant name",
+                    ));
+                }
+            }
+            self.consume_braced_sep("enum variants on the same line must be separated by ','")?;
+        }
+    }
+
+    fn parse_func(
+        &mut self,
+        is_var_method: bool,
+        allow_receiver: bool,
+    ) -> Result<FuncDecl, CompileError> {
         let fn_tok = self.expect(TokenKind::Kw(Kw::Func), "expected 'func'")?;
-        let (first_name, _) = self.expect_ident("expected function name")?;
+        let (first_name, first_span) = self.expect_ident("expected function name")?;
         let (receiver, name) = if self.peek().kind == TokenKind::Dot {
+            if !allow_receiver {
+                return Err(CompileError::new(
+                    self.peek().span,
+                    "embedded struct methods cannot specify an explicit receiver type",
+                ));
+            }
             self.advance();
             let (mname, _) = self.expect_ident("expected extension method name")?;
             (Some(first_name), mname)
         } else {
+            let _ = first_span;
             (None, first_name)
         };
         self.expect(TokenKind::LParen, "expected '(' after function name")?;
@@ -182,6 +346,7 @@ impl Parser {
         let body = self.parse_block()?;
         let span = fn_tok.span.merge(body.span);
         Ok(FuncDecl {
+            is_var_method,
             name,
             receiver,
             params,
@@ -268,7 +433,7 @@ impl Parser {
             TokenKind::Kw(Kw::Val) | TokenKind::Kw(Kw::Var) => {
                 Ok(Stmt::Binding(self.parse_binding()?))
             }
-            TokenKind::Kw(Kw::Func) => Ok(Stmt::LocalFunc(self.parse_func()?)),
+            TokenKind::Kw(Kw::Func) => Ok(Stmt::LocalFunc(self.parse_func(false, false)?)),
             TokenKind::Kw(Kw::If) => self.parse_if_stmt(),
             TokenKind::Kw(Kw::While) => self.parse_while_stmt(),
             TokenKind::Kw(Kw::Loop) => self.parse_loop_stmt(),
@@ -276,9 +441,16 @@ impl Parser {
             TokenKind::Kw(Kw::Continue) => Ok(Stmt::Continue(self.advance().span)),
             TokenKind::Kw(Kw::Return) => self.parse_return_stmt(),
             TokenKind::Kw(Kw::Match) => Ok(Stmt::Match(self.parse_match()?)),
-            TokenKind::Ident(_) => {
-                if let Some(op) = assign_op(&self.peek_at(1).kind) {
-                    let (target, start) = self.expect_ident("expected target")?;
+            _ => {
+                let expr = self.parse_expr(false)?;
+                let start_span = expr.span;
+                if let Some(op) = assign_op(&self.peek().kind) {
+                    let target = expr_to_assign_target(expr).ok_or_else(|| {
+                        CompileError::new(
+                            start_span,
+                            "assignments must target a variable or field path and cannot be nested",
+                        )
+                    })?;
                     self.advance();
                     if self.peek().kind == TokenKind::Newline {
                         return Err(CompileError::new(
@@ -287,7 +459,7 @@ impl Parser {
                         ));
                     }
                     let value = self.parse_expr(false)?;
-                    let span = start.merge(value.span);
+                    let span = target.span.merge(value.span);
                     Ok(Stmt::Assign {
                         target,
                         op,
@@ -295,22 +467,9 @@ impl Parser {
                         span,
                     })
                 } else {
-                    let expr = self.parse_expr(false)?;
-                    if let Some(op) = assign_op(&self.peek().kind) {
-                        let _ = op;
-                        return Err(CompileError::new(
-                            self.peek().span,
-                            "assignments must target a single variable and cannot be nested",
-                        ));
-                    }
                     let span = expr.span;
                     Ok(Stmt::Expr { expr, span })
                 }
-            }
-            _ => {
-                let expr = self.parse_expr(false)?;
-                let span = expr.span;
-                Ok(Stmt::Expr { expr, span })
             }
         }
     }
@@ -426,9 +585,7 @@ impl Parser {
         } else if matches!(
             self.peek().kind,
             TokenKind::Kw(Kw::Return | Kw::Break | Kw::Continue)
-        ) || (matches!(self.peek().kind, TokenKind::Ident(_))
-            && assign_op(&self.peek_at(1).kind).is_some())
-        {
+        ) {
             let stmt = self.parse_stmt()?;
             let s = stmt_span(&stmt);
             (
@@ -440,8 +597,36 @@ impl Parser {
             )
         } else {
             let e = self.parse_expr(false)?;
-            let s = e.span;
-            (MatchBody::Expr(e), s)
+            let es = e.span;
+            if let Some(op) = assign_op(&self.peek().kind) {
+                let target = expr_to_assign_target(e).ok_or_else(|| {
+                    CompileError::new(es, "invalid assignment target in match arm")
+                })?;
+                self.advance();
+                if self.peek().kind == TokenKind::Newline {
+                    return Err(CompileError::new(
+                        self.peek().span,
+                        "expected value after assignment operator",
+                    ));
+                }
+                let value = self.parse_expr(false)?;
+                let s = target.span.merge(value.span);
+                let stmt = Stmt::Assign {
+                    target,
+                    op,
+                    value,
+                    span: s,
+                };
+                (
+                    MatchBody::Block(Block {
+                        stmts: vec![stmt],
+                        span: s,
+                    }),
+                    s,
+                )
+            } else {
+                (MatchBody::Expr(e), es)
+            }
         };
         Ok(MatchArm {
             pattern: pat,
@@ -454,10 +639,54 @@ impl Parser {
         let tok = self.advance();
         match tok.kind {
             TokenKind::Ident(name) if name == "_" => Ok(Pattern::Wildcard(tok.span)),
-            TokenKind::Ident(name) => Ok(Pattern::Name {
-                name,
-                span: tok.span,
-            }),
+            TokenKind::Ident(name) => {
+                if self.peek().kind == TokenKind::Dot {
+                    self.advance();
+                    let (variant, vspan) =
+                        self.expect_ident("expected enum variant name after '.'")?;
+                    let mut end_span = vspan;
+                    let mut bindings = Vec::new();
+                    if self.peek().kind == TokenKind::LParen {
+                        self.advance();
+                        while self.peek().kind != TokenKind::RParen {
+                            let btok = self.advance();
+                            match btok.kind {
+                                TokenKind::Ident(bname) if bname == "_" => {
+                                    bindings.push(PatternBinding::Wildcard(btok.span));
+                                }
+                                TokenKind::Ident(bname) => {
+                                    bindings.push(PatternBinding::Ident(bname, btok.span));
+                                }
+                                _ => {
+                                    return Err(CompileError::new(
+                                        btok.span,
+                                        "expected identifier or '_' in enum variant pattern",
+                                    ));
+                                }
+                            }
+                            if self.peek().kind == TokenKind::Comma {
+                                self.advance();
+                            } else {
+                                break;
+                            }
+                        }
+                        end_span = self
+                            .expect(TokenKind::RParen, "expected ')' closing variant pattern")?
+                            .span;
+                    }
+                    Ok(Pattern::EnumVariant {
+                        enum_name: name,
+                        variant,
+                        bindings,
+                        span: tok.span.merge(end_span),
+                    })
+                } else {
+                    Ok(Pattern::Name {
+                        name,
+                        span: tok.span,
+                    })
+                }
+            }
             TokenKind::Kw(Kw::True) => Ok(Pattern::BoolLit {
                 value: true,
                 span: tok.span,
@@ -466,25 +695,11 @@ impl Parser {
                 value: false,
                 span: tok.span,
             }),
-            TokenKind::TritLit {
+            TokenKind::TritLit { raw, single_trit } => Ok(Pattern::TritLit {
                 raw,
-                single_trit: true,
-            } => {
-                let value = match raw.as_str() {
-                    "-" => -1,
-                    "0" => 0,
-                    "+" => 1,
-                    _ => unreachable!(),
-                };
-                Ok(Pattern::TritLit {
-                    value,
-                    span: tok.span,
-                })
-            }
-            TokenKind::TritLit { .. } => Err(CompileError::new(
-                tok.span,
-                "only 1-trit literals allowed in P3-A1 trit match patterns",
-            )),
+                single_trit,
+                span: tok.span,
+            }),
             TokenKind::IntLit(raw) => Ok(Pattern::IntLit {
                 negative: false,
                 raw,
@@ -523,6 +738,7 @@ impl Parser {
             TokenKind::Ident(_) => {
                 let (mid_name, mid_span) = self.expect_ident("expected identifier")?;
                 let expr = if matches!(self.peek().kind, TokenKind::Dot | TokenKind::LBracket)
+                    || (!in_header && self.peek().kind == TokenKind::LBrace)
                     || (self.peek().kind == TokenKind::Lt
                         && self.looks_like_generic_call_or_member())
                 {
@@ -765,13 +981,19 @@ impl Parser {
         }
     }
 
-    fn parse_atom(&mut self, _in_header: bool) -> Result<Expr, CompileError> {
+    fn parse_atom(&mut self, in_header: bool) -> Result<Expr, CompileError> {
         let tok = self.advance();
         let primary = match tok.kind {
-            TokenKind::Ident(name) => Expr {
-                kind: ExprKind::Ident(name),
-                span: tok.span,
-            },
+            TokenKind::Ident(name) => {
+                if !in_header && self.peek().kind == TokenKind::LBrace {
+                    self.parse_struct_lit(name, tok.span)?
+                } else {
+                    Expr {
+                        kind: ExprKind::Ident(name),
+                        span: tok.span,
+                    }
+                }
+            }
             TokenKind::IntLit(raw) => Expr {
                 kind: ExprKind::IntLit(raw),
                 span: tok.span,
@@ -832,13 +1054,50 @@ impl Parser {
         &mut self,
         name: String,
         span: Span,
-        _in_header: bool,
+        in_header: bool,
     ) -> Result<Expr, CompileError> {
-        let primary = Expr {
-            kind: ExprKind::Ident(name),
-            span,
+        let primary = if !in_header && self.peek().kind == TokenKind::LBrace {
+            self.parse_struct_lit(name, span)?
+        } else {
+            Expr {
+                kind: ExprKind::Ident(name),
+                span,
+            }
         };
         self.parse_postfix(primary)
+    }
+
+    fn parse_struct_lit(
+        &mut self,
+        type_name: String,
+        start_span: Span,
+    ) -> Result<Expr, CompileError> {
+        let open = self.expect(TokenKind::LBrace, "expected '{'")?;
+        let mut fields = Vec::new();
+        self.skip_newlines();
+        loop {
+            match self.peek().kind {
+                TokenKind::RBrace => {
+                    let close = self.advance();
+                    return Ok(Expr {
+                        kind: ExprKind::StructLit { type_name, fields },
+                        span: start_span.merge(close.span),
+                    });
+                }
+                TokenKind::Eof => {
+                    return Err(CompileError::new(open.span, "unclosed struct literal"));
+                }
+                _ => {
+                    let (fname, fspan) = self.expect_ident("expected struct field name")?;
+                    self.expect(TokenKind::Colon, "expected ':' after struct field name")?;
+                    self.skip_newlines();
+                    let val = self.parse_expr(false)?;
+                    let entry_span = fspan.merge(val.span);
+                    fields.push((fname, val, entry_span));
+                }
+            }
+            self.consume_braced_sep("struct fields on the same line must be separated by ','")?;
+        }
     }
 
     fn parse_postfix(&mut self, mut expr: Expr) -> Result<Expr, CompileError> {
@@ -1028,6 +1287,25 @@ impl Parser {
     }
 }
 
+fn expr_to_assign_target(expr: Expr) -> Option<AssignTarget> {
+    let span = expr.span;
+    let mut fields = Vec::new();
+    let mut cur = expr;
+    loop {
+        match cur.kind {
+            ExprKind::Ident(base) => {
+                fields.reverse();
+                return Some(AssignTarget { base, fields, span });
+            }
+            ExprKind::MemberAccess { target, member } => {
+                fields.push(member);
+                cur = *target;
+            }
+            _ => return None,
+        }
+    }
+}
+
 fn assign_op(kind: &TokenKind) -> Option<AssignOp> {
     match kind {
         TokenKind::Eq => Some(AssignOp::Assign),
@@ -1046,7 +1324,8 @@ fn pattern_span(p: &Pattern) -> Span {
         | Pattern::BoolLit { span: s, .. }
         | Pattern::TritLit { span: s, .. }
         | Pattern::IntLit { span: s, .. }
-        | Pattern::Name { span: s, .. } => *s,
+        | Pattern::Name { span: s, .. }
+        | Pattern::EnumVariant { span: s, .. } => *s,
     }
 }
 
@@ -1159,5 +1438,51 @@ mod tests {
         assert!(parse_expr_str("a dot b + 1").is_err());
         assert!(parse_expr_str("(a dot b) + 1").is_ok());
         assert!(parse(tokenize("func main() -> i27 { return (a = 1) }").unwrap()).is_err());
+    }
+
+    #[test]
+    fn parses_structs_enums_methods_headers_and_patterns() {
+        let src = "
+            struct Color { val hue: i9, val sat: i9 }
+            struct Rect {
+                var x: i9
+                var y: i9
+                var color: Color
+                var func move_x(dx: i9) -> unit {
+                    x += dx
+                }
+                func area() -> i27 { return 0 }
+            }
+            var func i9.bump(d: i9) -> unit {
+                self += d
+            }
+            enum Shape {
+                Point,
+                Circle(val r: i27),
+            }
+            func main() -> i27 {
+                var r: Rect = Rect { x: 1, y: 2, color: Color { hue: 0, sat: 1 } }
+                r.color.hue = 3
+                if (Color { hue: 0, sat: 1 }).hue == 0 {
+                    r.move_x(1)
+                }
+                val s: Shape = Shape.Circle(5)
+                val out: i27 = match s {
+                    Shape.Point -> 0
+                    Shape.Circle(rad) -> rad
+                }
+                return out
+            }
+        ";
+        let prog = parse(tokenize(src).unwrap()).unwrap();
+        assert_eq!(prog.items.len(), 5);
+        // Same-line struct without comma must fail
+        assert!(parse(tokenize("struct Bad { val a: i9 val b: i9 }").unwrap()).is_err());
+        // Control header struct literal without parens stops at '{' and fails expecting '}' / body
+        assert!(parse(
+            tokenize("func main() -> i27 { if Color { hue: 0 } == 0 { return 1 }; return 0 }")
+                .unwrap()
+        )
+        .is_err());
     }
 }

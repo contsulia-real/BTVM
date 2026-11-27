@@ -1,4 +1,4 @@
-//! Emits readable BTVM TASM assembly from Place-based TCIM-MIR (P3-A1 scalar subset).
+//! Emits readable BTVM TASM assembly from Place-based TCIM-MIR (P3-A2).
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -11,15 +11,15 @@ use crate::btf_lit::encode_btf_trits;
 use crate::mir::*;
 use crate::types::Type;
 
-const STACK_BASE: i64 = -3_000_000;
-const STACK_SIZE: i64 = 65_536;
-const ROOT_FP: i64 = STACK_BASE + STACK_SIZE - 81;
+const GUARD_TRITS: i64 = 4_096;
+const MAIN_STACK_TRITS: i64 = 65_536;
+const TOTAL_STACK_TRITS: i64 = GUARD_TRITS + MAIN_STACK_TRITS;
 const RO_BASE: i64 = -1_000_000;
 const DATA_BASE: i64 = -2_000_000;
 
 /// Reserved per-function codegen scratch slots placed directly below `func.locals_trits`:
-/// `t_rel(1T)`, `t_ord(1T)`, `t_w27(27T)`, `t_copy27(27T)`.
-const CODEGEN_SCRATCH_TRITS: i64 = 56;
+/// `t_rel(1T)`, `t_ord(1T)`, `t_w27(27T)`, `t_const(27T)`, `t_addr0(27T)`, `t_addr1(27T)`, `t_addr2(27T)`.
+const CODEGEN_SCRATCH_TRITS: i64 = 137;
 
 pub fn emit_tasm(mir: &MirProgram) -> String {
     let mut emitter = Emitter {
@@ -57,17 +57,17 @@ pub fn emit_tasm(mir: &MirProgram) -> String {
     }
 
     writeln!(out, ".segment data, {DATA_BASE}, rw").unwrap();
-    writeln!(out, "__exit_blk: .word 0").unwrap();
+    writeln!(out, "__sys_blk: .word 0").unwrap();
     writeln!(out, ".word 0").unwrap();
     writeln!(out, ".word 0").unwrap();
     writeln!(out, ".word 0").unwrap();
     writeln!(out, ".word 0").unwrap();
+    writeln!(out, "__stack_base: .word 0").unwrap();
+    writeln!(out, "__root_fp: .word 0").unwrap();
     for (i, g) in mir.globals.iter().enumerate() {
-        writeln!(out, "__g_{i}_{}: .zero {}", g.name, g.ty.width_trits()).unwrap();
+        let w = mir.types.width_trits(g.ty);
+        writeln!(out, "__g_{i}_{}: .zero {w}", g.name).unwrap();
     }
-
-    writeln!(out, ".segment stack, {STACK_BASE}, rw").unwrap();
-    writeln!(out, ".reserve {STACK_SIZE}").unwrap();
 
     out
 }
@@ -102,9 +102,42 @@ impl<'a> Emitter<'a> {
     fn emit_crt0(&mut self) {
         let neg_h = -H;
         writeln!(self.code, "__start:").unwrap();
-        writeln!(self.code, "    FILL.27 [{ROOT_FP}], {neg_h}, 1").unwrap();
-        writeln!(self.code, "    FILL.27 [{}], {neg_h}, 1", ROOT_FP + 27).unwrap();
-        writeln!(self.code, "    SETFP [{ROOT_FP}]").unwrap();
+        // 1. Allocate dynamic stack = GUARD_TRITS (bottom none guard) + MAIN_STACK_TRITS (RW).
+        writeln!(self.code, "    FILL.27 [__sys_blk], 18, 1").unwrap();
+        writeln!(self.code, "    FILL.27 [__sys_blk+27], 0, 1").unwrap();
+        writeln!(
+            self.code,
+            "    FILL.27 [__sys_blk+54], {TOTAL_STACK_TRITS}, 1"
+        )
+        .unwrap();
+        writeln!(self.code, "    FILL.27 [__sys_blk+81], 4, 1").unwrap();
+        writeln!(self.code, "    FILL.27 [__sys_blk+108], 0, 1").unwrap();
+        writeln!(self.code, "    SYSCALL [__sys_blk], [__sys_blk]").unwrap();
+        writeln!(self.code, "    COPY [__stack_base], [__sys_blk+27], 27").unwrap();
+
+        // 2. Protect bottom GUARD_TRITS as inaccessible (`perms = 0`).
+        writeln!(self.code, "    FILL.27 [__sys_blk], 20, 1").unwrap();
+        writeln!(self.code, "    COPY [__sys_blk+27], [__stack_base], 27").unwrap();
+        writeln!(self.code, "    FILL.27 [__sys_blk+54], {GUARD_TRITS}, 1").unwrap();
+        writeln!(self.code, "    FILL.27 [__sys_blk+81], 0, 1").unwrap();
+        writeln!(self.code, "    FILL.27 [__sys_blk+108], 0, 1").unwrap();
+        writeln!(self.code, "    SYSCALL [__sys_blk], [__sys_blk]").unwrap();
+
+        // 3. Initialize root FP at top of mapped stack and set sentinel link slots to -H.
+        writeln!(
+            self.code,
+            "    FILL.27 [__root_fp], {}, 1",
+            TOTAL_STACK_TRITS - 81
+        )
+        .unwrap();
+        writeln!(
+            self.code,
+            "    ADD.27 [__root_fp], [__stack_base], [__root_fp], 1"
+        )
+        .unwrap();
+        writeln!(self.code, "    SETFP [[__root_fp]]").unwrap();
+        writeln!(self.code, "    FILL.27 [FP+0], {neg_h}, 1").unwrap();
+        writeln!(self.code, "    FILL.27 [FP+27], {neg_h}, 1").unwrap();
 
         if !self.mir.globals.is_empty() {
             let init_fn = self
@@ -126,36 +159,15 @@ impl<'a> Emitter<'a> {
         writeln!(self.code, "    SETFP [FP-{main_io}]").unwrap();
         writeln!(self.code, "    JAL [FP+0], __fn_{}", main_fn.symbol).unwrap();
         writeln!(self.code, "    SETFP [[FP+27]]").unwrap();
+        writeln!(self.code, "    FILL.27 [__sys_blk], 0, 1").unwrap();
         writeln!(
             self.code,
-            "    COPY [__exit_blk+27], [FP-{}], 27",
+            "    COPY [__sys_blk+27], [FP-{}], 27",
             main_io - 54
         )
         .unwrap();
-        writeln!(self.code, "    SYSCALL [__exit_blk], [__exit_blk]").unwrap();
+        writeln!(self.code, "    SYSCALL [__sys_blk], [__sys_blk]").unwrap();
         writeln!(self.code, "    HALT").unwrap();
-    }
-
-    fn place_addr(&self, func: &MirFunc, place: Place, delta: i64) -> String {
-        match place.root {
-            PlaceRoot::Local(id) => {
-                let neg = func.locals[id.0].fp_neg_offset - delta;
-                fp_offset(-neg)
-            }
-            PlaceRoot::Param(idx) => {
-                let pos = func.params[idx].1 + delta;
-                fp_offset(pos)
-            }
-            PlaceRoot::ReturnSlot => fp_offset(54 + delta),
-            PlaceRoot::Global(idx) => {
-                let name = &self.mir.globals[idx].name;
-                if delta == 0 {
-                    format!("[__g_{idx}_{name}]")
-                } else {
-                    format!("[__g_{idx}_{name}+{delta}]")
-                }
-            }
-        }
     }
 
     fn scratch_rel(&self, func: &MirFunc) -> String {
@@ -174,9 +186,150 @@ impl<'a> Emitter<'a> {
         fp_offset(-(func.locals_trits + 29 - delta))
     }
 
+    fn scratch_const(&self, func: &MirFunc) -> String {
+        fp_offset(-(func.locals_trits + 56))
+    }
+
+    fn scratch_addr(&self, func: &MirFunc, slot: usize) -> String {
+        debug_assert!(slot < 3);
+        let neg = func.locals_trits + 83 + (slot as i64) * 27;
+        fp_offset(-neg)
+    }
+
+    fn resolve_place_addr(
+        &mut self,
+        func: &MirFunc,
+        place: Place,
+        extra_delta: i64,
+        slot: usize,
+    ) -> String {
+        let total_off = place.offset_trits + extra_delta;
+        match place.root {
+            PlaceRoot::Local(id) => {
+                let neg = func.locals[id.0].fp_neg_offset - total_off;
+                fp_offset(-neg)
+            }
+            PlaceRoot::Param(idx) => {
+                let pos = func.params[idx].fp_offset + total_off;
+                fp_offset(pos)
+            }
+            PlaceRoot::ReturnSlot => fp_offset(54 + total_off),
+            PlaceRoot::Global(idx) => {
+                let name = &self.mir.globals[idx].name;
+                if total_off == 0 {
+                    format!("[__g_{idx}_{name}]")
+                } else if total_off > 0 {
+                    format!("[__g_{idx}_{name}+{total_off}]")
+                } else {
+                    format!("[__g_{idx}_{name}{total_off}]")
+                }
+            }
+            PlaceRoot::IndirectParam(idx) => {
+                let ptr_slot = fp_offset(func.params[idx].fp_offset);
+                self.indirect_ptr_with_offset(func, &ptr_slot, total_off, slot)
+            }
+            PlaceRoot::SretPtr => self.indirect_ptr_with_offset(func, "[FP+54]", total_off, slot),
+        }
+    }
+
+    fn indirect_ptr_with_offset(
+        &mut self,
+        func: &MirFunc,
+        ptr_slot: &str,
+        offset: i64,
+        slot: usize,
+    ) -> String {
+        if offset == 0 {
+            format!("[{ptr_slot}]")
+        } else {
+            let t_const = self.scratch_const(func);
+            let t_addr = self.scratch_addr(func, slot);
+            writeln!(self.code, "    FILL.27 {t_const}, {offset}, 1").unwrap();
+            writeln!(self.code, "    ADD.27 {t_addr}, {ptr_slot}, {t_const}, 1").unwrap();
+            format!("[{t_addr}]")
+        }
+    }
+
+    fn emit_addr_of(&mut self, func: &MirFunc, dst_27t: &str, place: Place) {
+        let total_off = place.offset_trits;
+        let t_const = self.scratch_const(func);
+        match place.root {
+            PlaceRoot::Local(id) => {
+                let signed_off = -(func.locals[id.0].fp_neg_offset - total_off);
+                writeln!(self.code, "    GETFP {dst_27t}").unwrap();
+                if signed_off != 0 {
+                    writeln!(self.code, "    FILL.27 {t_const}, {signed_off}, 1").unwrap();
+                    writeln!(self.code, "    ADD.27 {dst_27t}, {dst_27t}, {t_const}, 1").unwrap();
+                }
+            }
+            PlaceRoot::Param(idx) => {
+                let signed_off = func.params[idx].fp_offset + total_off;
+                writeln!(self.code, "    GETFP {dst_27t}").unwrap();
+                writeln!(self.code, "    FILL.27 {t_const}, {signed_off}, 1").unwrap();
+                writeln!(self.code, "    ADD.27 {dst_27t}, {dst_27t}, {t_const}, 1").unwrap();
+            }
+            PlaceRoot::ReturnSlot => {
+                let signed_off = 54 + total_off;
+                writeln!(self.code, "    GETFP {dst_27t}").unwrap();
+                writeln!(self.code, "    FILL.27 {t_const}, {signed_off}, 1").unwrap();
+                writeln!(self.code, "    ADD.27 {dst_27t}, {dst_27t}, {t_const}, 1").unwrap();
+            }
+            PlaceRoot::IndirectParam(idx) => {
+                let ptr_slot = fp_offset(func.params[idx].fp_offset);
+                if total_off == 0 {
+                    writeln!(self.code, "    COPY {dst_27t}, {ptr_slot}, 27").unwrap();
+                } else {
+                    writeln!(self.code, "    FILL.27 {t_const}, {total_off}, 1").unwrap();
+                    writeln!(self.code, "    ADD.27 {dst_27t}, {ptr_slot}, {t_const}, 1").unwrap();
+                }
+            }
+            PlaceRoot::SretPtr => {
+                if total_off == 0 {
+                    writeln!(self.code, "    COPY {dst_27t}, [FP+54], 27").unwrap();
+                } else {
+                    writeln!(self.code, "    FILL.27 {t_const}, {total_off}, 1").unwrap();
+                    writeln!(self.code, "    ADD.27 {dst_27t}, [FP+54], {t_const}, 1").unwrap();
+                }
+            }
+            PlaceRoot::Global(idx) => {
+                let name = &self.mir.globals[idx].name;
+                if total_off == 0 {
+                    writeln!(self.code, "    FILL.27 {dst_27t}, __g_{idx}_{name}, 1").unwrap();
+                } else if total_off > 0 {
+                    writeln!(
+                        self.code,
+                        "    FILL.27 {dst_27t}, __g_{idx}_{name}+{total_off}, 1"
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        self.code,
+                        "    FILL.27 {dst_27t}, __g_{idx}_{name}{total_off}, 1"
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
+
+    fn emit_stack_probe_range(&mut self, start_neg: i64, end_neg: i64) {
+        if end_neg <= start_neg {
+            return;
+        }
+        let mut off = start_neg;
+        while off < end_neg {
+            writeln!(self.code, "    FILL.1 {}, 0, 1", fp_offset(-off)).unwrap();
+            off += GUARD_TRITS;
+        }
+        writeln!(self.code, "    FILL.1 {}, 0, 1", fp_offset(-end_neg)).unwrap();
+    }
+
     fn emit_func(&mut self, func: &MirFunc) {
         writeln!(self.code, "__fn_{}:", func.symbol).unwrap();
         let frame_locals = func.locals_trits + CODEGEN_SCRATCH_TRITS;
+        if frame_locals > GUARD_TRITS {
+            self.emit_stack_probe_range(GUARD_TRITS, frame_locals);
+        }
         for (idx, bb) in func.blocks.iter().enumerate() {
             writeln!(self.code, "__fn_{}_bb{idx}:", func.symbol).unwrap();
             for stmt in &bb.stmts {
@@ -189,22 +342,22 @@ impl<'a> Emitter<'a> {
     fn emit_stmt(&mut self, func: &MirFunc, frame_locals: i64, stmt: &MirStmt) {
         match stmt {
             MirStmt::ConstInt { dst, value } => {
-                let w = dst.ty.width_trits();
-                let addr = self.place_addr(func, *dst, 0);
+                let w = self.mir.types.width_trits(dst.ty);
+                let addr = self.resolve_place_addr(func, *dst, 0, 0);
                 writeln!(self.code, "    FILL.{w} {addr}, {value}, 1").unwrap();
             }
             MirStmt::ConstTrit { dst, value } => {
-                let addr = self.place_addr(func, *dst, 0);
+                let addr = self.resolve_place_addr(func, *dst, 0, 0);
                 writeln!(self.code, "    FILL.1 {addr}, {value}, 1").unwrap();
             }
             MirStmt::ConstBool { dst, value } => {
                 let v = if *value { 1 } else { -1 };
-                let addr = self.place_addr(func, *dst, 0);
+                let addr = self.resolve_place_addr(func, *dst, 0, 0);
                 writeln!(self.code, "    FILL.1 {addr}, {v}, 1").unwrap();
             }
             MirStmt::ConstFloat { dst, value } => {
-                let w = dst.ty.width_trits();
-                let addr = self.place_addr(func, *dst, 0);
+                let w = self.mir.types.width_trits(dst.ty);
+                let addr = self.resolve_place_addr(func, *dst, 0, 0);
                 if *value == DecodedFloat::Zero {
                     writeln!(self.code, "    FILL.1 {addr}, 0, {w}").unwrap();
                 } else {
@@ -212,42 +365,52 @@ impl<'a> Emitter<'a> {
                     writeln!(self.code, "    COPY {addr}, [{ro}], {w}").unwrap();
                 }
             }
+            MirStmt::ZeroRange {
+                dst,
+                offset_trits,
+                len_trits,
+            } => {
+                if *len_trits > 0 {
+                    let addr = self.resolve_place_addr(func, *dst, *offset_trits, 0);
+                    writeln!(self.code, "    FILL.1 {addr}, 0, {len_trits}").unwrap();
+                }
+            }
             MirStmt::Copy { dst, src } | MirStmt::BoolToTrit { dst, src } => {
-                if dst != src {
-                    let w = dst.ty.width_trits();
-                    let d = self.place_addr(func, *dst, 0);
-                    let s = self.place_addr(func, *src, 0);
+                let w = self.mir.types.width_trits(dst.ty);
+                if dst != src && w > 0 {
+                    let d = self.resolve_place_addr(func, *dst, 0, 0);
+                    let s = self.resolve_place_addr(func, *src, 0, 1);
                     writeln!(self.code, "    COPY {d}, {s}, {w}").unwrap();
                 }
             }
             MirStmt::WidenInt { dst, src } => {
-                let from_w = i64::from(src.ty.width_trits());
-                let to_w = i64::from(dst.ty.width_trits());
-                let d0 = self.place_addr(func, *dst, 0);
-                let s0 = self.place_addr(func, *src, 0);
+                let from_w = i64::from(self.mir.types.width_trits(src.ty));
+                let to_w = i64::from(self.mir.types.width_trits(dst.ty));
+                let d0 = self.resolve_place_addr(func, *dst, 0, 0);
+                let s0 = self.resolve_place_addr(func, *src, 0, 1);
                 if dst != src {
                     writeln!(self.code, "    COPY {d0}, {s0}, {from_w}").unwrap();
                 }
-                let d_tail = self.place_addr(func, *dst, from_w);
+                let d_tail = self.resolve_place_addr(func, *dst, from_w, 0);
                 writeln!(self.code, "    FILL.1 {d_tail}, 0, {}", to_w - from_w).unwrap();
             }
             MirStmt::NarrowInt { dst, src } => {
-                if dst != src {
-                    let w = dst.ty.width_trits();
-                    let d = self.place_addr(func, *dst, 0);
-                    let s = self.place_addr(func, *src, 0);
+                let w = self.mir.types.width_trits(dst.ty);
+                if dst != src && w > 0 {
+                    let d = self.resolve_place_addr(func, *dst, 0, 0);
+                    let s = self.resolve_place_addr(func, *src, 0, 1);
                     writeln!(self.code, "    COPY {d}, {s}, {w}").unwrap();
                 }
             }
             MirStmt::IntToFloat { dst, src } => {
-                let suffix = dst.ty.width_trits();
-                let d = self.place_addr(func, *dst, 0);
-                let from_w = i64::from(src.ty.width_trits());
+                let suffix = self.mir.types.width_trits(dst.ty);
+                let d = self.resolve_place_addr(func, *dst, 0, 0);
+                let from_w = i64::from(self.mir.types.width_trits(src.ty));
                 if from_w == 27 {
-                    let s = self.place_addr(func, *src, 0);
+                    let s = self.resolve_place_addr(func, *src, 0, 1);
                     writeln!(self.code, "    ITOF.{suffix} {d}, {s}, 1").unwrap();
                 } else {
-                    let s0 = self.place_addr(func, *src, 0);
+                    let s0 = self.resolve_place_addr(func, *src, 0, 1);
                     let w0 = self.scratch_w27(func);
                     let w_tail = self.scratch_w27_plus(func, from_w);
                     writeln!(self.code, "    COPY {w0}, {s0}, {from_w}").unwrap();
@@ -256,22 +419,22 @@ impl<'a> Emitter<'a> {
                 }
             }
             MirStmt::FloatToInt { dst, src } => {
-                let f_suffix = src.ty.width_trits();
-                let s = self.place_addr(func, *src, 0);
-                let to_w = dst.ty.width_trits();
+                let f_suffix = self.mir.types.width_trits(src.ty);
+                let s = self.resolve_place_addr(func, *src, 0, 1);
+                let to_w = self.mir.types.width_trits(dst.ty);
                 if to_w == 27 {
-                    let d = self.place_addr(func, *dst, 0);
+                    let d = self.resolve_place_addr(func, *dst, 0, 0);
                     writeln!(self.code, "    FTOI.{f_suffix} {d}, {s}, 1").unwrap();
                 } else {
                     let w0 = self.scratch_w27(func);
-                    let d = self.place_addr(func, *dst, 0);
+                    let d = self.resolve_place_addr(func, *dst, 0, 0);
                     writeln!(self.code, "    FTOI.{f_suffix} {w0}, {s}, 1").unwrap();
                     writeln!(self.code, "    COPY {d}, {w0}, {to_w}").unwrap();
                 }
             }
             MirStmt::FloatCvt { dst, src } => {
-                let d = self.place_addr(func, *dst, 0);
-                let s = self.place_addr(func, *src, 0);
+                let d = self.resolve_place_addr(func, *dst, 0, 0);
+                let s = self.resolve_place_addr(func, *src, 0, 1);
                 let op = match (src.ty, dst.ty) {
                     (Type::F27, Type::F54) => "FCVT.27to54",
                     (Type::F54, Type::F27) => "FCVT.54to27",
@@ -280,11 +443,11 @@ impl<'a> Emitter<'a> {
                 writeln!(self.code, "    {op} {d}, {s}, 1").unwrap();
             }
             MirStmt::Unary { dst, op, src } => {
-                let d = self.place_addr(func, *dst, 0);
-                let s = self.place_addr(func, *src, 0);
+                let d = self.resolve_place_addr(func, *dst, 0, 0);
+                let s = self.resolve_place_addr(func, *src, 0, 1);
                 match op {
                     UnaryOp::Neg => {
-                        let w = src.ty.width_trits();
+                        let w = self.mir.types.width_trits(src.ty);
                         if src.ty.is_float() {
                             writeln!(self.code, "    FNEG.{w} {d}, {s}, 1").unwrap();
                         } else {
@@ -296,6 +459,13 @@ impl<'a> Emitter<'a> {
                     }
                 }
             }
+            MirStmt::Cmp3 { dst, lhs, rhs } => {
+                let w = self.mir.types.width_trits(lhs.ty);
+                let d = self.resolve_place_addr(func, *dst, 0, 0);
+                let l = self.resolve_place_addr(func, *lhs, 0, 1);
+                let r = self.resolve_place_addr(func, *rhs, 0, 2);
+                writeln!(self.code, "    CMP.{w} {d}, {l}, {r}, 1").unwrap();
+            }
             MirStmt::Binary { dst, op, lhs, rhs } => {
                 self.emit_binary(func, *dst, *op, *lhs, *rhs);
             }
@@ -306,36 +476,59 @@ impl<'a> Emitter<'a> {
             } => {
                 let callee = &self.mir.funcs[callee_id.0];
                 let child_fp_neg = frame_locals + callee.io_size;
+                // 0. Guard-aware stack probe before writing child interface area (§7).
+                if callee.io_size > GUARD_TRITS {
+                    self.emit_stack_probe_range(frame_locals + GUARD_TRITS, child_fp_neg);
+                }
                 // 1. Store caller's FP into callee's `[child_FP + 27]` slot.
                 writeln!(self.code, "    GETFP {}", fp_offset(-(child_fp_neg - 27))).unwrap();
-                // 2. Copy evaluated arguments into `[child_FP + param_off]`.
-                for (arg_place, (pty, p_off)) in args.iter().zip(&callee.params) {
-                    let s = self.place_addr(func, *arg_place, 0);
-                    let d = fp_offset(-(child_fp_neg - *p_off));
-                    let w = pty.width_trits();
-                    writeln!(self.code, "    COPY {d}, {s}, {w}").unwrap();
+                // 2. Write hidden `sret` destination address into `[child_FP + 54]` if composite return.
+                if callee.has_sret {
+                    let sret_dst = dst.expect("composite call requires sret destination");
+                    let slot_addr = fp_offset(-(child_fp_neg - 54));
+                    self.emit_addr_of(func, &slot_addr, sret_dst);
                 }
-                // 3. Switch FP to child frame, JAL, then restore caller FP from `[[FP+27]]`.
+                // 3. Populate explicit arguments (scalars by value, composites/`var` by 27T address).
+                for (arg, param) in args.iter().zip(&callee.params) {
+                    let d_slot = fp_offset(-(child_fp_neg - param.fp_offset));
+                    match arg {
+                        CallArg::ByValue(arg_place) => {
+                            let w = self.mir.types.width_trits(param.ty);
+                            if w > 0 {
+                                let s = self.resolve_place_addr(func, *arg_place, 0, 0);
+                                writeln!(self.code, "    COPY {d_slot}, {s}, {w}").unwrap();
+                            }
+                        }
+                        CallArg::ByAddr(arg_place) => {
+                            self.emit_addr_of(func, &d_slot, *arg_place);
+                        }
+                    }
+                }
+                // 4. Switch FP to child frame, JAL, then restore caller FP from `[[FP+27]]`.
                 writeln!(self.code, "    SETFP {}", fp_offset(-child_fp_neg)).unwrap();
                 writeln!(self.code, "    JAL [FP+0], __fn_{}", callee.symbol).unwrap();
                 writeln!(self.code, "    SETFP [[FP+27]]").unwrap();
-                // 4. Copy return value from `[child_FP + 54]` to destination if needed.
-                if let Some(d_place) = dst {
-                    let d = self.place_addr(func, *d_place, 0);
-                    let s = fp_offset(-(child_fp_neg - 54));
-                    let w = callee.return_type.width_trits();
-                    writeln!(self.code, "    COPY {d}, {s}, {w}").unwrap();
+                // 5. Copy native scalar return value from `[child_FP + 54]` to destination if needed.
+                if !callee.has_sret {
+                    if let Some(d_place) = dst {
+                        let w = self.mir.types.width_trits(callee.return_type);
+                        if w > 0 {
+                            let d = self.resolve_place_addr(func, *d_place, 0, 0);
+                            let s = fp_offset(-(child_fp_neg - 54));
+                            writeln!(self.code, "    COPY {d}, {s}, {w}").unwrap();
+                        }
+                    }
                 }
             }
         }
     }
 
     fn emit_binary(&mut self, func: &MirFunc, dst: Place, op: BinaryOp, lhs: Place, rhs: Place) {
-        let d = self.place_addr(func, dst, 0);
-        let l = self.place_addr(func, lhs, 0);
-        let r = self.place_addr(func, rhs, 0);
+        let d = self.resolve_place_addr(func, dst, 0, 0);
+        let l = self.resolve_place_addr(func, lhs, 0, 1);
+        let r = self.resolve_place_addr(func, rhs, 0, 2);
         let ty = lhs.ty;
-        let w = ty.width_trits();
+        let w = self.mir.types.width_trits(ty);
 
         match op {
             BinaryOp::Add => {
@@ -385,7 +578,6 @@ impl<'a> Emitter<'a> {
             | BinaryOp::Ge
             | BinaryOp::Eq
             | BinaryOp::Ne => {
-                // Float comparisons handle NaN (Dord == -1) cleanly.
                 let t_rel = self.scratch_rel(func);
                 let t_ord = self.scratch_ord(func);
                 writeln!(self.code, "    FCMP.{w} {t_rel}, {t_ord}, {l}, {r}, 1").unwrap();
@@ -447,7 +639,7 @@ impl<'a> Emitter<'a> {
                 true_bb,
                 false_bb,
             } => {
-                let c = self.place_addr(func, *cond, 0);
+                let c = self.resolve_place_addr(func, *cond, 0, 0);
                 let f_lbl = format!("__fn_{}_bb{}", func.symbol, false_bb.0);
                 let t_lbl = format!("__fn_{}_bb{}", func.symbol, true_bb.0);
                 writeln!(self.code, "    BR3 {c}, {f_lbl}, {f_lbl}, {t_lbl}").unwrap();
@@ -458,7 +650,7 @@ impl<'a> Emitter<'a> {
                 zero_bb,
                 pos_bb,
             } => {
-                let s = self.place_addr(func, *scrutinee, 0);
+                let s = self.resolve_place_addr(func, *scrutinee, 0, 0);
                 writeln!(
                     self.code,
                     "    BR3 {s}, __fn_{}_bb{}, __fn_{}_bb{}, __fn_{}_bb{}",

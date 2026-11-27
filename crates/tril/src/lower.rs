@@ -1,13 +1,17 @@
-//! Lowers Typed HIR into Place-based TCIM-MIR (§7, P3-A1 scalar subset).
+//! Lowers Typed HIR into Place-based TCIM-MIR (§6.1, §7, P3-A2).
 
 use std::collections::{HashMap, HashSet};
-
-use btvm::btf::DecodedFloat;
 
 use crate::ast::BinaryOp;
 use crate::hir::*;
 use crate::mir::*;
-use crate::types::Type;
+use crate::types::{Type, TypeRegistry};
+
+struct FuncIoInfo {
+    return_type: Type,
+    has_sret: bool,
+    params: Vec<(Type, bool)>, // (type, is_var)
+}
 
 pub fn lower_program(prog: &TypedProgram) -> MirProgram {
     let mut globals = Vec::with_capacity(prog.globals.len());
@@ -17,66 +21,92 @@ pub fn lower_program(prog: &TypedProgram) -> MirProgram {
             ty: g.ty,
         });
     }
-
     let global_is_var: Vec<bool> = prog.globals.iter().map(|g| g.is_var).collect();
 
-    let mut mir_funcs =
-        Vec::with_capacity(prog.funcs.len() + usize::from(!prog.globals.is_empty()));
-    let func_ios: Vec<(Type, Vec<Type>)> = prog
+    let func_ios: Vec<FuncIoInfo> = prog
         .funcs
         .iter()
-        .map(|f| {
-            (
-                f.return_type,
-                f.params.iter().map(|pid| f.locals[pid.0].ty).collect(),
-            )
+        .map(|f| FuncIoInfo {
+            return_type: f.return_type,
+            has_sret: f.return_type.is_composite(),
+            params: f
+                .params
+                .iter()
+                .map(|pid| {
+                    let v = &f.locals[pid.0];
+                    (v.ty, v.is_var)
+                })
+                .collect(),
         })
         .collect();
 
+    let mut mir_funcs =
+        Vec::with_capacity(prog.funcs.len() + usize::from(!prog.globals.is_empty()));
     for f in &prog.funcs {
-        mir_funcs.push(lower_func(f, &func_ios, &globals, &global_is_var));
+        mir_funcs.push(lower_func(&prog.types, f, &func_ios, &global_is_var));
     }
 
     if !prog.globals.is_empty() {
         let init_id = FuncId(mir_funcs.len());
         mir_funcs.push(lower_global_init(
+            &prog.types,
             init_id,
             prog,
             &func_ios,
-            &globals,
             &global_is_var,
         ));
     }
 
     MirProgram {
+        types: prog.types.clone(),
         globals,
         funcs: mir_funcs,
         main_id: prog.main_id,
     }
 }
 
-fn compute_io_layout(ret_ty: Type, param_tys: &[Type]) -> (Vec<(Type, i64)>, i64) {
-    let mut off = 54 + i64::from(ret_ty.width_trits());
-    let mut params = Vec::with_capacity(param_tys.len());
-    for &pty in param_tys {
-        params.push((pty, off));
-        off += i64::from(pty.width_trits());
+fn compute_io_layout(
+    types: &TypeRegistry,
+    ret_ty: Type,
+    param_specs: &[(Type, bool)],
+) -> (bool, Vec<MirParam>, i64) {
+    let has_sret = ret_ty.is_composite();
+    let mut off = if has_sret {
+        81
+    } else {
+        54 + i64::from(types.width_trits(ret_ty))
+    };
+    let mut params = Vec::with_capacity(param_specs.len());
+    for &(pty, is_var) in param_specs {
+        let is_indirect = is_var || pty.is_composite();
+        let slot_w = if is_indirect {
+            27
+        } else {
+            i64::from(types.width_trits(pty))
+        };
+        params.push(MirParam {
+            ty: pty,
+            is_indirect,
+            fp_offset: off,
+        });
+        off += slot_w;
     }
-    (params, off)
+    (has_sret, params, off)
 }
 
 fn lower_global_init(
+    types: &TypeRegistry,
     id: FuncId,
     prog: &TypedProgram,
-    func_ios: &[(Type, Vec<Type>)],
-    globals: &[MirGlobal],
+    func_ios: &[FuncIoInfo],
     global_is_var: &[bool],
 ) -> MirFunc {
     let mut ctx = LowerCtx {
+        types,
         func_ios,
-        globals,
         global_is_var,
-        param_index: HashMap::new(),
+        func_ret_ty: Type::Unit,
+        param_info: HashMap::new(),
         local_places: HashMap::new(),
         local_is_var: HashMap::new(),
         temp_locals: HashSet::new(),
@@ -107,6 +137,7 @@ fn lower_global_init(
     MirFunc {
         id,
         symbol: "__init_globals".to_string(),
+        has_sret: false,
         params: Vec::new(),
         return_type: Type::Unit,
         io_size: 54,
@@ -117,19 +148,27 @@ fn lower_global_init(
 }
 
 fn lower_func(
+    types: &TypeRegistry,
     f: &TypedFunc,
-    func_ios: &[(Type, Vec<Type>)],
-    globals: &[MirGlobal],
+    func_ios: &[FuncIoInfo],
     global_is_var: &[bool],
 ) -> MirFunc {
-    let param_tys: Vec<Type> = f.params.iter().map(|pid| f.locals[pid.0].ty).collect();
-    let (params, io_size) = compute_io_layout(f.return_type, &param_tys);
+    let param_specs: Vec<(Type, bool)> = f
+        .params
+        .iter()
+        .map(|pid| {
+            let v = &f.locals[pid.0];
+            (v.ty, v.is_var)
+        })
+        .collect();
+    let (has_sret, params, io_size) = compute_io_layout(types, f.return_type, &param_specs);
 
     let mut ctx = LowerCtx {
+        types,
         func_ios,
-        globals,
         global_is_var,
-        param_index: HashMap::new(),
+        func_ret_ty: f.return_type,
+        param_info: HashMap::new(),
         local_places: HashMap::new(),
         local_is_var: HashMap::new(),
         temp_locals: HashSet::new(),
@@ -146,8 +185,8 @@ fn lower_func(
         temp_counter: 0,
     };
 
-    for (i, pid) in f.params.iter().enumerate() {
-        ctx.param_index.insert(*pid, i);
+    for (i, (pid, mp)) in f.params.iter().zip(&params).enumerate() {
+        ctx.param_info.insert(*pid, (i, mp.is_indirect));
     }
     for v in &f.locals {
         if !v.is_param {
@@ -167,6 +206,7 @@ fn lower_func(
     MirFunc {
         id: f.id,
         symbol: f.symbol.clone(),
+        has_sret,
         params,
         return_type: f.return_type,
         io_size,
@@ -177,10 +217,11 @@ fn lower_func(
 }
 
 struct LowerCtx<'a> {
-    func_ios: &'a [(Type, Vec<Type>)],
-    globals: &'a [MirGlobal],
+    types: &'a TypeRegistry,
+    func_ios: &'a [FuncIoInfo],
     global_is_var: &'a [bool],
-    param_index: HashMap<VarId, usize>,
+    func_ret_ty: Type,
+    param_info: HashMap<VarId, (usize, bool)>,
     local_places: HashMap<VarId, Place>,
     local_is_var: HashMap<LocalId, bool>,
     temp_locals: HashSet<LocalId>,
@@ -195,7 +236,7 @@ struct LowerCtx<'a> {
 
 impl<'a> LowerCtx<'a> {
     fn alloc_local(&mut self, name: String, ty: Type) -> Place {
-        let w = i64::from(ty.width_trits());
+        let w = i64::from(self.types.width_trits(ty));
         assert!(w > 0);
         self.locals_trits += w;
         let id = LocalId(self.locals.len());
@@ -253,11 +294,59 @@ impl<'a> LowerCtx<'a> {
 
     fn var_place(&self, id: VarId, is_global: bool, ty: Type) -> Place {
         if is_global {
-            Place::global(id.0, self.globals[id.0].ty)
-        } else if let Some(&pidx) = self.param_index.get(&id) {
-            Place::param(pidx, ty)
+            Place::global(id.0, ty)
+        } else if let Some(&(pidx, is_indirect)) = self.param_info.get(&id) {
+            if is_indirect {
+                Place::indirect_param(pidx, ty)
+            } else {
+                Place::param(pidx, ty)
+            }
         } else {
-            self.local_places[&id]
+            Place {
+                root: self.local_places[&id].root,
+                offset_trits: 0,
+                ty,
+            }
+        }
+    }
+
+    fn lower_typed_place(&self, p: &TypedPlace) -> Place {
+        let base = self.var_place(p.root, p.is_global, p.ty);
+        Place {
+            root: base.root,
+            offset_trits: i64::from(p.offset_trits),
+            ty: p.ty,
+        }
+    }
+
+    fn try_expr_place(&self, expr: &TypedExpr) -> Option<Place> {
+        match &expr.kind {
+            TypedExprKind::Var { id, is_global } => Some(self.var_place(*id, *is_global, expr.ty)),
+            TypedExprKind::FieldAccess { base, offset_trits } => Some(
+                self.try_expr_place(base)?
+                    .project(i64::from(*offset_trits), expr.ty),
+            ),
+            _ => None,
+        }
+    }
+
+    fn places_may_alias(&self, a: Place, b: Place) -> bool {
+        match (a.root, b.root) {
+            (r1, r2) if r1 == r2 => {
+                let wa = i64::from(self.types.width_trits(a.ty));
+                let wb = i64::from(self.types.width_trits(b.ty));
+                if wa == 0 || wb == 0 {
+                    return false;
+                }
+                let a_end = a.offset_trits + wa;
+                let b_end = b.offset_trits + wb;
+                a.offset_trits < b_end && b.offset_trits < a_end
+            }
+            (
+                PlaceRoot::Global(_) | PlaceRoot::IndirectParam(_) | PlaceRoot::SretPtr,
+                PlaceRoot::Global(_) | PlaceRoot::IndirectParam(_) | PlaceRoot::SretPtr,
+            ) => true,
+            _ => false,
         }
     }
 
@@ -272,12 +361,8 @@ impl<'a> LowerCtx<'a> {
 
     fn lower_stmt(&mut self, stmt: &TypedStmt) {
         match stmt {
-            TypedStmt::Assign {
-                target,
-                is_global,
-                value,
-            } => {
-                let dst = self.var_place(*target, *is_global, value.ty);
+            TypedStmt::Assign { target, value } => {
+                let dst = self.lower_typed_place(target);
                 let res = self.lower_expr(value, Some(dst));
                 if res != dst {
                     self.emit(MirStmt::Copy { dst, src: res });
@@ -374,7 +459,11 @@ impl<'a> LowerCtx<'a> {
             }
             TypedStmt::Return { value } => {
                 if let Some(expr) = value {
-                    let dst = Place::return_slot(expr.ty);
+                    let dst = if self.func_ret_ty.is_composite() {
+                        Place::sret_ptr(self.func_ret_ty)
+                    } else {
+                        Place::return_slot(expr.ty)
+                    };
                     let res = self.lower_expr(expr, Some(dst));
                     if res != dst {
                         self.emit(MirStmt::Copy { dst, src: res });
@@ -397,32 +486,242 @@ impl<'a> LowerCtx<'a> {
         arms: &[TypedMatchArm],
         expr_dst: Option<Place>,
     ) {
-        let scr = self.lower_expr(scrutinee, None);
-        let neg_bb = self.new_block();
-        let zero_bb = self.new_block();
-        let pos_bb = self.new_block();
+        let is_pure_trit = scrutinee.ty == Type::Trit
+            && arms
+                .iter()
+                .all(|a| matches!(a.pattern, TypedPattern::Trit(_) | TypedPattern::Wildcard));
+
+        if is_pure_trit {
+            let scr = self.lower_expr(scrutinee, None);
+            let neg_bb = self.new_block();
+            let zero_bb = self.new_block();
+            let pos_bb = self.new_block();
+            let join_bb = self.new_block();
+
+            let pick_arm = |val: i8| -> &TypedMatchArm {
+                arms.iter()
+                    .find(|a| {
+                        matches!(a.pattern, TypedPattern::Trit(v) if v == val)
+                            || matches!(a.pattern, TypedPattern::Wildcard)
+                    })
+                    .expect("exhaustive trit match")
+            };
+
+            self.set_term(MirTerm::BranchTrit {
+                scrutinee: scr,
+                neg_bb,
+                zero_bb,
+                pos_bb,
+            });
+
+            let mut any_falls = false;
+            for (bb, arm) in [
+                (neg_bb, pick_arm(-1)),
+                (zero_bb, pick_arm(0)),
+                (pos_bb, pick_arm(1)),
+            ] {
+                self.switch_to(bb);
+                self.lower_block(&arm.body);
+                if let (Some(dst), Some(res_expr)) = (expr_dst, &arm.result) {
+                    let r = self.lower_expr(res_expr, Some(dst));
+                    if r != dst {
+                        self.emit(MirStmt::Copy { dst, src: r });
+                    }
+                }
+                if !self.terminated {
+                    any_falls = true;
+                    self.set_term(MirTerm::Goto(join_bb));
+                }
+            }
+
+            if any_falls {
+                self.switch_to(join_bb);
+            } else {
+                self.terminated = true;
+            }
+            return;
+        }
+
+        // General match: evaluate scrutinee once (snapshot if predicates might mutate it).
+        let mut scr = self.lower_expr(scrutinee, None);
+        if !self.is_temp_place(scr)
+            && arms
+                .iter()
+                .any(|a| matches!(a.pattern, TypedPattern::Predicate { .. }))
+        {
+            let pinned = self.new_temp(scr.ty);
+            self.emit(MirStmt::Copy {
+                dst: pinned,
+                src: scr,
+            });
+            scr = pinned;
+        }
+
+        let arm_bbs: Vec<BlockId> = arms.iter().map(|_| self.new_block()).collect();
         let join_bb = self.new_block();
 
-        let pick_arm = |val: i8| -> &TypedMatchArm {
-            arms.iter()
-                .find(|a| a.pattern == Some(val) || a.pattern.is_none())
-                .expect("exhaustive match")
-        };
-
-        self.set_term(MirTerm::BranchTrit {
-            scrutinee: scr,
-            neg_bb,
-            zero_bb,
-            pos_bb,
-        });
+        for (idx, arm) in arms.iter().enumerate() {
+            let is_last = idx + 1 == arms.len();
+            let arm_bb = arm_bbs[idx];
+            match &arm.pattern {
+                TypedPattern::Wildcard => {
+                    self.set_term(MirTerm::Goto(arm_bb));
+                    break;
+                }
+                _ if is_last => {
+                    self.set_term(MirTerm::Goto(arm_bb));
+                }
+                TypedPattern::Bool(val) => {
+                    let next_bb = self.new_block();
+                    self.set_term(MirTerm::BranchBool {
+                        cond: scr,
+                        true_bb: if *val { arm_bb } else { next_bb },
+                        false_bb: if *val { next_bb } else { arm_bb },
+                    });
+                    self.switch_to(next_bb);
+                }
+                TypedPattern::Trit(v) => {
+                    let lit = self.new_temp(Type::Trit);
+                    self.emit(MirStmt::ConstTrit {
+                        dst: lit,
+                        value: *v,
+                    });
+                    let cmp = self.new_temp(Type::Bool);
+                    self.emit(MirStmt::Binary {
+                        dst: cmp,
+                        op: BinaryOp::Eq,
+                        lhs: scr,
+                        rhs: lit,
+                    });
+                    let next_bb = self.new_block();
+                    self.set_term(MirTerm::BranchBool {
+                        cond: cmp,
+                        true_bb: arm_bb,
+                        false_bb: next_bb,
+                    });
+                    self.switch_to(next_bb);
+                }
+                TypedPattern::Int(v) => {
+                    let lit = self.new_temp(scr.ty);
+                    self.emit(MirStmt::ConstInt {
+                        dst: lit,
+                        value: *v,
+                    });
+                    let cmp = self.new_temp(Type::Bool);
+                    self.emit(MirStmt::Binary {
+                        dst: cmp,
+                        op: BinaryOp::Eq,
+                        lhs: scr,
+                        rhs: lit,
+                    });
+                    let next_bb = self.new_block();
+                    self.set_term(MirTerm::BranchBool {
+                        cond: cmp,
+                        true_bb: arm_bb,
+                        false_bb: next_bb,
+                    });
+                    self.switch_to(next_bb);
+                }
+                TypedPattern::ConstVar { id, is_global, ty } => {
+                    let c_place = self.var_place(*id, *is_global, *ty);
+                    let (lhs_p, rhs_p) = match (scr.ty, *ty) {
+                        (Type::Enum(eid), _) => {
+                            let tag_ty = self.types.enums[eid.0].tag_ty;
+                            (scr.project(0, tag_ty), c_place.project(0, tag_ty))
+                        }
+                        (st, ct) if st == ct => (scr, c_place),
+                        (st, ct) => {
+                            let common = st.unify_numeric(ct).expect("checked match constant type");
+                            let l = self.coerce_temp(scr, common);
+                            let r = self.coerce_temp(c_place, common);
+                            (l, r)
+                        }
+                    };
+                    let cmp = self.new_temp(Type::Bool);
+                    self.emit(MirStmt::Binary {
+                        dst: cmp,
+                        op: BinaryOp::Eq,
+                        lhs: lhs_p,
+                        rhs: rhs_p,
+                    });
+                    let next_bb = self.new_block();
+                    self.set_term(MirTerm::BranchBool {
+                        cond: cmp,
+                        true_bb: arm_bb,
+                        false_bb: next_bb,
+                    });
+                    self.switch_to(next_bb);
+                }
+                TypedPattern::Predicate { func, widen_to } => {
+                    let arg_p = self.coerce_temp(scr, *widen_to);
+                    let call_arg = if widen_to.is_composite() {
+                        CallArg::ByAddr(arg_p)
+                    } else {
+                        CallArg::ByValue(arg_p)
+                    };
+                    let pred_res = self.new_temp(Type::Bool);
+                    self.emit(MirStmt::Call {
+                        dst: Some(pred_res),
+                        func: *func,
+                        args: vec![call_arg],
+                    });
+                    let next_bb = self.new_block();
+                    self.set_term(MirTerm::BranchBool {
+                        cond: pred_res,
+                        true_bb: arm_bb,
+                        false_bb: next_bb,
+                    });
+                    self.switch_to(next_bb);
+                }
+                TypedPattern::EnumVariant {
+                    enum_id,
+                    variant_idx,
+                    bindings: _,
+                } => {
+                    let edef = &self.types.enums[enum_id.0];
+                    let tag_ty = edef.tag_ty;
+                    let tag_val = edef.variants[*variant_idx].tag_value;
+                    let scr_tag = scr.project(0, tag_ty);
+                    let lit = self.new_temp(tag_ty);
+                    if tag_ty == Type::Trit {
+                        self.emit(MirStmt::ConstTrit {
+                            dst: lit,
+                            value: tag_val as i8,
+                        });
+                    } else {
+                        self.emit(MirStmt::ConstInt {
+                            dst: lit,
+                            value: tag_val,
+                        });
+                    }
+                    let cmp = self.new_temp(Type::Bool);
+                    self.emit(MirStmt::Binary {
+                        dst: cmp,
+                        op: BinaryOp::Eq,
+                        lhs: scr_tag,
+                        rhs: lit,
+                    });
+                    let next_bb = self.new_block();
+                    self.set_term(MirTerm::BranchBool {
+                        cond: cmp,
+                        true_bb: arm_bb,
+                        false_bb: next_bb,
+                    });
+                    self.switch_to(next_bb);
+                }
+            }
+        }
 
         let mut any_falls = false;
-        for (bb, arm) in [
-            (neg_bb, pick_arm(-1)),
-            (zero_bb, pick_arm(0)),
-            (pos_bb, pick_arm(1)),
-        ] {
-            self.switch_to(bb);
+        for (idx, arm) in arms.iter().enumerate() {
+            self.switch_to(arm_bbs[idx]);
+            if let TypedPattern::EnumVariant { bindings, .. } = &arm.pattern {
+                for &(off, bid, bty) in bindings {
+                    let dst = self.var_place(bid, false, bty);
+                    let src = scr.project(i64::from(off), bty);
+                    self.emit(MirStmt::Copy { dst, src });
+                }
+            }
             self.lower_block(&arm.body);
             if let (Some(dst), Some(res_expr)) = (expr_dst, &arm.result) {
                 let r = self.lower_expr(res_expr, Some(dst));
@@ -443,24 +742,51 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    fn coerce_temp(&mut self, src: Place, target: Type) -> Place {
+        if src.ty == target {
+            return src;
+        }
+        let d = self.new_temp(target);
+        if src.ty.is_int() && target.is_int() {
+            self.emit(MirStmt::WidenInt { dst: d, src });
+        } else if src.ty.is_int() && target.is_float() {
+            self.emit(MirStmt::IntToFloat { dst: d, src });
+        } else if src.ty.is_float() && target.is_float() {
+            self.emit(MirStmt::FloatCvt { dst: d, src });
+        } else {
+            unreachable!("invalid implicit widening in MIR");
+        }
+        d
+    }
+
     fn expr_may_read_place(&self, expr: &TypedExpr, place: Place) -> bool {
+        if let Some(ep) = self.try_expr_place(expr) {
+            return self.places_may_alias(ep, place);
+        }
         match &expr.kind {
             TypedExprKind::IntConst(_)
             | TypedExprKind::TritConst(_)
             | TypedExprKind::BoolConst(_)
-            | TypedExprKind::FloatConst(_) => false,
-            TypedExprKind::Var { id, is_global } => {
-                self.var_place(*id, *is_global, expr.ty) == place
+            | TypedExprKind::FloatConst(_)
+            | TypedExprKind::Var { .. } => false,
+            TypedExprKind::FieldAccess { base, .. } => self.expr_may_read_place(base, place),
+            TypedExprKind::StructLit { fields, .. } => fields
+                .iter()
+                .any(|(_, e)| self.expr_may_read_place(e, place)),
+            TypedExprKind::EnumConstruct { args, .. } => {
+                args.iter().any(|(_, e)| self.expr_may_read_place(e, place))
+            }
+            TypedExprKind::Cmp3 { lhs, rhs } | TypedExprKind::Binary { lhs, rhs, .. } => {
+                self.expr_may_read_place(lhs, place) || self.expr_may_read_place(rhs, place)
             }
             TypedExprKind::Unary { expr: inner, .. } | TypedExprKind::Cast { expr: inner, .. } => {
                 self.expr_may_read_place(inner, place)
             }
-            TypedExprKind::Binary { lhs, rhs, .. } => {
-                self.expr_may_read_place(lhs, place) || self.expr_may_read_place(rhs, place)
-            }
             TypedExprKind::Call { args, .. } => {
-                matches!(place.root, PlaceRoot::Global(_))
-                    || args.iter().any(|a| self.expr_may_read_place(a, place))
+                matches!(
+                    place.root,
+                    PlaceRoot::Global(_) | PlaceRoot::IndirectParam(_) | PlaceRoot::SretPtr
+                ) || args.iter().any(|a| self.expr_may_read_place(a, place))
             }
             TypedExprKind::IfExpr {
                 cond,
@@ -487,14 +813,19 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    fn expr_may_mutate_place(&self, expr: &TypedExpr, place: Place) -> bool {
+    fn place_is_immutable(&self, place: Place) -> bool {
         match place.root {
-            PlaceRoot::Global(idx) if !self.global_is_var[idx] => return false,
-            PlaceRoot::Local(lid) if !self.local_is_var.get(&lid).copied().unwrap_or(false) => {
-                return false
-            }
-            PlaceRoot::Param(_) | PlaceRoot::ReturnSlot => return false,
-            PlaceRoot::Global(_) | PlaceRoot::Local(_) => {}
+            PlaceRoot::Global(idx) => !self.global_is_var[idx],
+            PlaceRoot::Local(lid) => !self.local_is_var.get(&lid).copied().unwrap_or(false),
+            PlaceRoot::Param(_) => true,
+            // IndirectParam / SretPtr might alias a mutable global or var caller slot.
+            PlaceRoot::IndirectParam(_) | PlaceRoot::SretPtr | PlaceRoot::ReturnSlot => false,
+        }
+    }
+
+    fn expr_may_mutate_place(&self, expr: &TypedExpr, place: Place) -> bool {
+        if self.place_is_immutable(place) {
+            return false;
         }
         match &expr.kind {
             TypedExprKind::IntConst(_)
@@ -502,15 +833,41 @@ impl<'a> LowerCtx<'a> {
             | TypedExprKind::BoolConst(_)
             | TypedExprKind::FloatConst(_)
             | TypedExprKind::Var { .. } => false,
-            TypedExprKind::Unary { expr: inner, .. } | TypedExprKind::Cast { expr: inner, .. } => {
-                self.expr_may_mutate_place(inner, place)
-            }
-            TypedExprKind::Binary { lhs, rhs, .. } => {
+            TypedExprKind::FieldAccess { base: inner, .. }
+            | TypedExprKind::Unary { expr: inner, .. }
+            | TypedExprKind::Cast { expr: inner, .. } => self.expr_may_mutate_place(inner, place),
+            TypedExprKind::StructLit { fields, .. } => fields
+                .iter()
+                .any(|(_, e)| self.expr_may_mutate_place(e, place)),
+            TypedExprKind::EnumConstruct { args, .. } => args
+                .iter()
+                .any(|(_, e)| self.expr_may_mutate_place(e, place)),
+            TypedExprKind::Cmp3 { lhs, rhs } | TypedExprKind::Binary { lhs, rhs, .. } => {
                 self.expr_may_mutate_place(lhs, place) || self.expr_may_mutate_place(rhs, place)
             }
-            TypedExprKind::Call { args, .. } => {
-                matches!(place.root, PlaceRoot::Global(_))
-                    || args.iter().any(|a| self.expr_may_mutate_place(a, place))
+            TypedExprKind::Call { func, args } => {
+                if matches!(
+                    place.root,
+                    PlaceRoot::Global(_) | PlaceRoot::IndirectParam(_) | PlaceRoot::SretPtr
+                ) {
+                    return true;
+                }
+                let callee_params = &self.func_ios[func.0].params;
+                for (arg, (_, is_var)) in args.iter().zip(callee_params) {
+                    if *is_var {
+                        if let Some(ap) = self.try_expr_place(arg) {
+                            if self.places_may_alias(ap, place) {
+                                return true;
+                            }
+                        } else {
+                            return true;
+                        }
+                    }
+                    if self.expr_may_mutate_place(arg, place) {
+                        return true;
+                    }
+                }
+                false
             }
             TypedExprKind::IfExpr {
                 cond,
@@ -544,10 +901,17 @@ impl<'a> LowerCtx<'a> {
             | TypedExprKind::BoolConst(_)
             | TypedExprKind::FloatConst(_)
             | TypedExprKind::Var { .. } => false,
+            TypedExprKind::FieldAccess { base, .. } => self.expr_has_control_or_side_effects(base),
+            TypedExprKind::StructLit { fields, .. } => fields
+                .iter()
+                .any(|(_, e)| self.expr_has_control_or_side_effects(e)),
+            TypedExprKind::EnumConstruct { args, .. } => args
+                .iter()
+                .any(|(_, e)| self.expr_has_control_or_side_effects(e)),
             TypedExprKind::Unary { expr: inner, .. } | TypedExprKind::Cast { expr: inner, .. } => {
                 self.expr_has_control_or_side_effects(inner)
             }
-            TypedExprKind::Binary { lhs, rhs, .. } => {
+            TypedExprKind::Cmp3 { lhs, rhs } | TypedExprKind::Binary { lhs, rhs, .. } => {
                 self.expr_has_control_or_side_effects(lhs)
                     || self.expr_has_control_or_side_effects(rhs)
             }
@@ -619,6 +983,124 @@ impl<'a> LowerCtx<'a> {
                     src
                 }
             }
+            TypedExprKind::FieldAccess { base, offset_trits } => {
+                let base_place = if let Some(bp) = self.try_expr_place(base) {
+                    bp
+                } else {
+                    self.lower_expr(base, None)
+                };
+                let src = base_place.project(i64::from(*offset_trits), expr.ty);
+                if let Some(d) = dst {
+                    if d != src {
+                        self.emit(MirStmt::Copy { dst: d, src });
+                    }
+                    d
+                } else {
+                    src
+                }
+            }
+            TypedExprKind::StructLit {
+                struct_id: _,
+                fields,
+            } => {
+                let d = match dst {
+                    Some(cand)
+                        if self.is_temp_place(cand)
+                            || !fields.iter().any(|(_, e)| {
+                                self.expr_may_read_place(e, cand)
+                                    || self.expr_may_mutate_place(e, cand)
+                                    || self.expr_has_control_or_side_effects(e)
+                            }) =>
+                    {
+                        cand
+                    }
+                    Some(_) | None => self.new_temp(expr.ty),
+                };
+                for (off, fexpr) in fields {
+                    let fdst = d.project(i64::from(*off), fexpr.ty);
+                    let res = self.lower_expr(fexpr, Some(fdst));
+                    if res != fdst {
+                        self.emit(MirStmt::Copy {
+                            dst: fdst,
+                            src: res,
+                        });
+                    }
+                }
+                d
+            }
+            TypedExprKind::EnumConstruct {
+                enum_id,
+                variant_idx,
+                args,
+            } => {
+                let d = match dst {
+                    Some(cand)
+                        if self.is_temp_place(cand)
+                            || !args.iter().any(|(_, e)| {
+                                self.expr_may_read_place(e, cand)
+                                    || self.expr_may_mutate_place(e, cand)
+                                    || self.expr_has_control_or_side_effects(e)
+                            }) =>
+                    {
+                        cand
+                    }
+                    Some(_) | None => self.new_temp(expr.ty),
+                };
+                let edef = &self.types.enums[enum_id.0];
+                let tag_ty = edef.tag_ty;
+                let tag_dst = d.project(0, tag_ty);
+                let vdef = &edef.variants[*variant_idx];
+                if tag_ty == Type::Trit {
+                    self.emit(MirStmt::ConstTrit {
+                        dst: tag_dst,
+                        value: vdef.tag_value as i8,
+                    });
+                } else {
+                    self.emit(MirStmt::ConstInt {
+                        dst: tag_dst,
+                        value: vdef.tag_value,
+                    });
+                }
+                for (off, aexpr) in args {
+                    let adst = d.project(i64::from(*off), aexpr.ty);
+                    let res = self.lower_expr(aexpr, Some(adst));
+                    if res != adst {
+                        self.emit(MirStmt::Copy {
+                            dst: adst,
+                            src: res,
+                        });
+                    }
+                }
+                let tail_len = edef.max_payload_width_trits - vdef.payload_width_trits;
+                if tail_len > 0 {
+                    let tail_off = i64::from(edef.payload_offset_trits + vdef.payload_width_trits);
+                    self.emit(MirStmt::ZeroRange {
+                        dst: d,
+                        offset_trits: tail_off,
+                        len_trits: tail_len,
+                    });
+                }
+                d
+            }
+            TypedExprKind::Cmp3 { lhs, rhs } => {
+                let d = self.alloc_dst(dst, expr.ty);
+                let mut l = self.lower_expr(lhs, None);
+                if self.expr_may_mutate_place(rhs, l) {
+                    let pinned = self.new_temp(l.ty);
+                    self.emit(MirStmt::Copy {
+                        dst: pinned,
+                        src: l,
+                    });
+                    l = pinned;
+                }
+                let r = self.lower_expr(rhs, None);
+                self.emit(MirStmt::Cmp3 {
+                    dst: d,
+                    lhs: l,
+                    rhs: r,
+                });
+                d
+            }
             TypedExprKind::Unary { op, expr: inner } => {
                 let d = self.alloc_dst(dst, expr.ty);
                 let inner_dst =
@@ -638,7 +1120,6 @@ impl<'a> LowerCtx<'a> {
             TypedExprKind::Binary { op, lhs, rhs } => {
                 if *op == BinaryOp::BoolAnd || *op == BinaryOp::BoolOr {
                     let d = self.alloc_dst(dst, expr.ty);
-                    // Short-circuit: evaluate LHS into temp if RHS or join might overwrite `d`.
                     let l_place = self.lower_expr(lhs, None);
                     let short_bb = self.new_block();
                     let rhs_bb = self.new_block();
@@ -681,16 +1162,41 @@ impl<'a> LowerCtx<'a> {
                     return d;
                 }
 
+                // Unit-only enum == / != compares tag slots directly.
+                if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+                    if let Type::Enum(eid) = lhs.ty {
+                        let tag_ty = self.types.enums[eid.0].tag_ty;
+                        let d = self.alloc_dst(dst, expr.ty);
+                        let mut l_enum = self.lower_expr(lhs, None);
+                        if self.expr_may_mutate_place(rhs, l_enum) {
+                            let pinned = self.new_temp(l_enum.ty);
+                            self.emit(MirStmt::Copy {
+                                dst: pinned,
+                                src: l_enum,
+                            });
+                            l_enum = pinned;
+                        }
+                        let r_enum = self.lower_expr(rhs, None);
+                        self.emit(MirStmt::Binary {
+                            dst: d,
+                            op: *op,
+                            lhs: l_enum.project(0, tag_ty),
+                            rhs: r_enum.project(0, tag_ty),
+                        });
+                        return d;
+                    }
+                }
+
                 let d = self.alloc_dst(dst, expr.ty);
                 let rhs_has_effects = self.expr_has_control_or_side_effects(rhs);
                 let safe_d_target = self.is_temp_place(d) || !rhs_has_effects;
-                // Destination propagation: reuse `d` for `lhs` ONLY if `rhs` cannot read `d`
-                // and cannot abort/side-effect before `d` should be written.
                 let l_dst = if safe_d_target
                     && !self.expr_may_read_place(rhs, d)
                     && lhs.ty == d.ty
-                    && !matches!(lhs.kind, TypedExprKind::Var { .. })
-                {
+                    && !matches!(
+                        lhs.kind,
+                        TypedExprKind::Var { .. } | TypedExprKind::FieldAccess { .. }
+                    ) {
                     Some(d)
                 } else {
                     None
@@ -706,9 +1212,11 @@ impl<'a> LowerCtx<'a> {
                 }
                 let r_dst = if safe_d_target
                     && rhs.ty == d.ty
-                    && l != d
-                    && !matches!(rhs.kind, TypedExprKind::Var { .. })
-                {
+                    && !self.places_may_alias(l, d)
+                    && !matches!(
+                        rhs.kind,
+                        TypedExprKind::Var { .. } | TypedExprKind::FieldAccess { .. }
+                    ) {
                     Some(d)
                 } else {
                     None
@@ -746,7 +1254,7 @@ impl<'a> LowerCtx<'a> {
                 if *from_ty == Type::Bool && to_ty == Type::Trit {
                     self.emit(MirStmt::BoolToTrit { dst: d, src });
                 } else if from_ty.is_int() && to_ty.is_int() {
-                    if to_ty.width_trits() > from_ty.width_trits() {
+                    if self.types.width_trits(to_ty) > self.types.width_trits(*from_ty) {
                         self.emit(MirStmt::WidenInt { dst: d, src });
                     } else {
                         self.emit(MirStmt::NarrowInt { dst: d, src });
@@ -763,12 +1271,23 @@ impl<'a> LowerCtx<'a> {
                 d
             }
             TypedExprKind::Call { func, args } => {
-                let mut arg_places = Vec::with_capacity(args.len());
-                for (i, arg) in args.iter().enumerate() {
-                    let mut p = self.lower_expr(arg, None);
-                    if args[i + 1..]
-                        .iter()
-                        .any(|later| self.expr_may_mutate_place(later, p))
+                let callee_info = &self.func_ios[func.0];
+                let ret_ty = callee_info.return_type;
+                let callee_params = &callee_info.params;
+
+                let mut arg_entries: Vec<(Place, bool)> = Vec::with_capacity(args.len());
+                for (i, (arg, (pty, is_var))) in args.iter().zip(callee_params).enumerate() {
+                    let is_indirect = *is_var || pty.is_composite();
+                    let mut p = if *is_var {
+                        self.try_expr_place(arg)
+                            .expect("checked var argument has addressable place")
+                    } else {
+                        self.lower_expr(arg, None)
+                    };
+                    if !*is_var
+                        && args[i + 1..]
+                            .iter()
+                            .any(|later| self.expr_may_mutate_place(later, p))
                     {
                         let pinned = self.new_temp(p.ty);
                         self.emit(MirStmt::Copy {
@@ -777,22 +1296,60 @@ impl<'a> LowerCtx<'a> {
                         });
                         p = pinned;
                     }
-                    arg_places.push(p);
+                    arg_entries.push((p, is_indirect));
                 }
-                let ret_ty = self.func_ios[func.0].0;
-                let call_dst = if ret_ty == Type::Unit {
-                    None
-                } else if need_place {
-                    Some(self.alloc_dst(dst, expr.ty))
+
+                let call_args: Vec<CallArg> = arg_entries
+                    .iter()
+                    .map(|&(p, is_ind)| {
+                        if is_ind {
+                            CallArg::ByAddr(p)
+                        } else {
+                            CallArg::ByValue(p)
+                        }
+                    })
+                    .collect();
+
+                if callee_info.has_sret {
+                    // §6.1 Anti-alias sret rule: if caller destination may overlap any input or global,
+                    // allocate a fresh temporary sret slot!
+                    let safe_dst = dst.filter(|&cand| {
+                        self.is_temp_place(cand)
+                            || (!matches!(
+                                cand.root,
+                                PlaceRoot::Global(_) | PlaceRoot::IndirectParam(_)
+                            ) && !args.iter().any(|a| {
+                                self.expr_may_read_place(a, cand)
+                                    || self.expr_may_mutate_place(a, cand)
+                            }) && !arg_entries
+                                .iter()
+                                .any(|&(ap, _)| self.places_may_alias(ap, cand)))
+                    });
+                    let sret_dst = match safe_dst {
+                        Some(d) => d,
+                        None => self.new_temp(ret_ty),
+                    };
+                    self.emit(MirStmt::Call {
+                        dst: Some(sret_dst),
+                        func: *func,
+                        args: call_args,
+                    });
+                    sret_dst
                 } else {
-                    None
-                };
-                self.emit(MirStmt::Call {
-                    dst: call_dst,
-                    func: *func,
-                    args: arg_places,
-                });
-                call_dst.unwrap_or(Place::return_slot(Type::Unit))
+                    let call_dst = if ret_ty == Type::Unit {
+                        None
+                    } else if need_place {
+                        Some(self.alloc_dst(dst, expr.ty))
+                    } else {
+                        None
+                    };
+                    self.emit(MirStmt::Call {
+                        dst: call_dst,
+                        func: *func,
+                        args: call_args,
+                    });
+                    call_dst.unwrap_or(Place::return_slot(Type::Unit))
+                }
             }
             TypedExprKind::IfExpr {
                 cond,
@@ -895,12 +1452,8 @@ fn block_may_read_place(ctx: &LowerCtx<'_>, block: &TypedBlock, place: Place) ->
 fn block_may_mutate_place(ctx: &LowerCtx<'_>, block: &TypedBlock, place: Place) -> bool {
     for stmt in &block.stmts {
         match stmt {
-            TypedStmt::Assign {
-                target,
-                is_global,
-                value,
-            } => {
-                if ctx.var_place(*target, *is_global, value.ty) == place
+            TypedStmt::Assign { target, value } => {
+                if ctx.places_may_alias(ctx.lower_typed_place(target), place)
                     || ctx.expr_may_mutate_place(value, place)
                 {
                     return true;
@@ -1008,6 +1561,3 @@ fn block_has_control_or_side_effects(ctx: &LowerCtx<'_>, block: &TypedBlock) -> 
     }
     false
 }
-
-#[allow(dead_code)]
-fn _unused(_: DecodedFloat) {}

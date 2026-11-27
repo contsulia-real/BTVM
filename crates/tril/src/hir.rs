@@ -1,10 +1,10 @@
-//! Typed High-level IR (HIR) for Tril v0.1 (P3-A1 scalar subset).
+//! Typed High-level IR (HIR) for Tril v0.1 (P3-A2: scalars, composites, methods, patterns).
 
 use btvm::btf::DecodedFloat;
 
 use crate::ast::{BinaryOp, CastKind, UnaryOp};
 use crate::span::Span;
-use crate::types::Type;
+use crate::types::{EnumId, StructId, Type, TypeRegistry};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct FuncId(pub usize);
@@ -14,6 +14,7 @@ pub struct VarId(pub usize);
 
 #[derive(Clone, Debug)]
 pub struct TypedProgram {
+    pub types: TypeRegistry,
     pub globals: Vec<TypedGlobal>,
     pub funcs: Vec<TypedFunc>,
     pub main_id: FuncId,
@@ -54,11 +55,19 @@ pub struct TypedBlock {
     pub stmts: Vec<TypedStmt>,
 }
 
+/// Addressed storage target for assignments and `var` borrows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypedPlace {
+    pub root: VarId,
+    pub is_global: bool,
+    pub offset_trits: u32,
+    pub ty: Type,
+}
+
 #[derive(Clone, Debug)]
 pub enum TypedStmt {
     Assign {
-        target: VarId,
-        is_global: bool,
+        target: TypedPlace,
         value: TypedExpr,
     },
     If {
@@ -86,9 +95,31 @@ pub enum TypedStmt {
 }
 
 #[derive(Clone, Debug)]
+pub enum TypedPattern {
+    Wildcard,
+    Trit(i8),
+    Bool(bool),
+    Int(i64),
+    ConstVar {
+        id: VarId,
+        is_global: bool,
+        ty: Type,
+    },
+    Predicate {
+        func: FuncId,
+        widen_to: Type,
+    },
+    EnumVariant {
+        enum_id: EnumId,
+        variant_idx: usize,
+        /// `(payload_field_offset_from_enum_base, local_var_id, field_ty)`
+        bindings: Vec<(u32, VarId, Type)>,
+    },
+}
+
+#[derive(Clone, Debug)]
 pub struct TypedMatchArm {
-    /// None = wildcard `_`
-    pub pattern: Option<i8>,
+    pub pattern: TypedPattern,
     pub body: TypedBlock,
     pub result: Option<TypedExpr>,
 }
@@ -109,6 +140,23 @@ pub enum TypedExprKind {
     Var {
         id: VarId,
         is_global: bool,
+    },
+    FieldAccess {
+        base: Box<TypedExpr>,
+        offset_trits: u32,
+    },
+    StructLit {
+        struct_id: StructId,
+        fields: Vec<(u32, TypedExpr)>,
+    },
+    EnumConstruct {
+        enum_id: EnumId,
+        variant_idx: usize,
+        args: Vec<(u32, TypedExpr)>,
+    },
+    Cmp3 {
+        lhs: Box<TypedExpr>,
+        rhs: Box<TypedExpr>,
     },
     Unary {
         op: UnaryOp,

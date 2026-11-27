@@ -1,4 +1,4 @@
-//! Abstract Syntax Tree for Tril v0.1 (P3-A1 scalar subset + frozen grammar shapes).
+//! Abstract Syntax Tree for Tril v0.1 (P3-A2: scalars, composites, methods, patterns).
 
 use crate::span::Span;
 
@@ -11,6 +11,8 @@ pub struct Program {
 pub enum TopItem {
     Func(FuncDecl),
     Binding(BindingStmt),
+    Struct(StructDecl),
+    Enum(EnumDecl),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,11 +39,42 @@ pub struct Param {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FuncDecl {
+    pub is_var_method: bool,
     pub name: String,
     pub receiver: Option<String>,
     pub params: Vec<Param>,
     pub return_type: TypeRef,
     pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldDecl {
+    pub mutability: Mutability,
+    pub name: String,
+    pub ty: TypeRef,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructDecl {
+    pub name: String,
+    pub fields: Vec<FieldDecl>,
+    pub methods: Vec<FuncDecl>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnumVariantDecl {
+    pub name: String,
+    pub fields: Vec<FieldDecl>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnumDecl {
+    pub name: String,
+    pub variants: Vec<EnumVariantDecl>,
     pub span: Span,
 }
 
@@ -71,11 +104,18 @@ pub enum AssignOp {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssignTarget {
+    pub base: String,
+    pub fields: Vec<String>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Stmt {
     Binding(BindingStmt),
     LocalFunc(FuncDecl),
     Assign {
-        target: String,
+        target: AssignTarget,
         op: AssignOp,
         value: Expr,
         span: Span,
@@ -129,6 +169,12 @@ pub struct MatchArm {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PatternBinding {
+    Wildcard(Span),
+    Ident(String, Span),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pattern {
     Wildcard(Span),
     BoolLit {
@@ -136,7 +182,8 @@ pub enum Pattern {
         span: Span,
     },
     TritLit {
-        value: i8,
+        raw: String,
+        single_trit: bool,
         span: Span,
     },
     IntLit {
@@ -146,6 +193,12 @@ pub enum Pattern {
     },
     Name {
         name: String,
+        span: Span,
+    },
+    EnumVariant {
+        enum_name: String,
+        variant: String,
+        bindings: Vec<PatternBinding>,
         span: Span,
     },
 }
@@ -207,6 +260,10 @@ pub enum ExprKind {
     BoolLit(bool),
     StringLit(String),
     NullLit,
+    StructLit {
+        type_name: String,
+        fields: Vec<(String, Expr, Span)>,
+    },
     Call {
         callee: Box<Expr>,
         generics: Vec<TypeRef>,

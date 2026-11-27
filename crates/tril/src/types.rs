@@ -1,7 +1,13 @@
-//! Native scalar types and conversions for Tril v0.1 (P3-A1 scalar subset).
+//! Types, composite layout registry, and lossless conversions for Tril v0.1 (§3.1, §4.2).
 
 use btvm::btf::FloatFormat;
 use btvm::core::{h_bound, Width};
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct StructId(pub usize);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct EnumId(pub usize);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Type {
@@ -13,6 +19,95 @@ pub enum Type {
     F27,
     F54,
     Unit,
+    Struct(StructId),
+    Enum(EnumId),
+}
+
+#[derive(Clone, Debug)]
+pub struct FieldDef {
+    pub name: String,
+    pub ty: Type,
+    pub is_var: bool,
+    pub offset_trits: u32,
+    pub width_trits: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct StructDef {
+    pub id: StructId,
+    pub name: String,
+    pub fields: Vec<FieldDef>,
+    pub width_trits: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumVariantDef {
+    pub name: String,
+    pub tag_value: i64,
+    pub fields: Vec<FieldDef>,
+    pub payload_width_trits: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumDef {
+    pub id: EnumId,
+    pub name: String,
+    pub tag_ty: Type,
+    pub payload_offset_trits: u32,
+    pub max_payload_width_trits: u32,
+    pub width_trits: u32,
+    pub variants: Vec<EnumVariantDef>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TypeRegistry {
+    pub structs: Vec<StructDef>,
+    pub enums: Vec<EnumDef>,
+}
+
+impl TypeRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn width_trits(&self, ty: Type) -> u32 {
+        match ty {
+            Type::Struct(id) => self.structs[id.0].width_trits,
+            Type::Enum(id) => self.enums[id.0].width_trits,
+            _ => ty.width_trits(),
+        }
+    }
+
+    pub fn type_name(&self, ty: Type) -> String {
+        match ty {
+            Type::Struct(id) => self.structs[id.0].name.clone(),
+            Type::Enum(id) => self.enums[id.0].name.clone(),
+            _ => ty.name().to_string(),
+        }
+    }
+
+    pub fn is_unit_only_enum(&self, eid: EnumId) -> bool {
+        self.enums[eid.0]
+            .variants
+            .iter()
+            .all(|v| v.fields.is_empty())
+    }
+
+    /// Selects the smallest balanced integer tag type covering `variant_count` variants (§3.1).
+    pub fn enum_tag_spec(variant_count: usize) -> Option<(Type, i64)> {
+        if variant_count == 0 {
+            return None;
+        }
+        if variant_count <= 3 {
+            Some((Type::Trit, -1))
+        } else if variant_count <= 27 {
+            Some((Type::I3, -13))
+        } else if variant_count <= 19_683 {
+            Some((Type::I9, -9_841))
+        } else {
+            Some((Type::I27, 0))
+        }
+    }
 }
 
 impl Type {
@@ -40,9 +135,16 @@ impl Type {
             Self::F27 => "f27",
             Self::F54 => "f54",
             Self::Unit => "unit",
+            Self::Struct(_) => "<struct>",
+            Self::Enum(_) => "<enum>",
         }
     }
 
+    pub const fn is_composite(self) -> bool {
+        matches!(self, Self::Struct(_) | Self::Enum(_))
+    }
+
+    /// Fixed scalar width in Trits (`0` for `Unit`; composites require `TypeRegistry::width_trits`).
     pub const fn width_trits(self) -> u32 {
         match self {
             Self::Trit | Self::Bool => 1,
@@ -51,6 +153,7 @@ impl Type {
             Self::I27 | Self::F27 => 27,
             Self::F54 => 54,
             Self::Unit => 0,
+            Self::Struct(_) | Self::Enum(_) => 0,
         }
     }
 
@@ -119,12 +222,6 @@ impl Type {
             if other.can_implicit_widen(self) {
                 return Some(self);
             }
-            // Note: `i27` (or narrow int) paired with `f27` has no lossless common target
-            // because `i27 -> f27` is lossy and `f27 -> i27` is invalid without `to`.
-            //Wait: `(trit|i3|i9|i27)` vs `f27`: both can losslessly widen to `f54`, or is mixed `(int, f27)` disallowed?
-            // Spec §4.2 widening chain gives `int -> i27 -> f54` and `f27 -> f54`, so common join is `f54` if desired?
-            // Wait: explicit §4.2 says `i27 -> f27` is disallowed implicitly; both `i27 -> f54` and `f27 -> f54` are lossless!
-            // Let's check: joining `i27` and `f27` via `f54` is lossless for both operands!
             if (self.is_int() && other == Self::F27) || (other.is_int() && self == Self::F27) {
                 return Some(Self::F54);
             }
