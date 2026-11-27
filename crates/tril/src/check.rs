@@ -2230,6 +2230,7 @@ impl<'a> FnChecker<'a> {
                     typed = TypedExpr {
                         kind: TypedExprKind::FieldAccess {
                             base: Box::new(typed),
+                            field_idx: *fidx,
                             offset_trits: *off,
                         },
                         ty: fdef.ty,
@@ -2308,23 +2309,12 @@ impl<'a> FnChecker<'a> {
                         },
                     });
                 }
-                TypedExprKind::FieldAccess { base, offset_trits } => {
-                    let Type::Struct(sid) = base.ty else {
-                        return None;
-                    };
-                    let (fidx, _) = self.types.structs[sid.0]
-                        .fields
-                        .iter()
-                        .enumerate()
-                        .find(|(_, f)| f.offset_trits == *offset_trits && f.ty == cur.ty)
-                        .or_else(|| {
-                            self.types.structs[sid.0]
-                                .fields
-                                .iter()
-                                .enumerate()
-                                .find(|(_, f)| f.offset_trits == *offset_trits)
-                        })?;
-                    steps.push(PathStep::Field(fidx));
+                TypedExprKind::FieldAccess {
+                    base,
+                    field_idx,
+                    offset_trits,
+                } => {
+                    steps.push(PathStep::Field(*field_idx));
                     place_steps.push(TypedPlaceStep::StaticOffset(*offset_trits));
                     cur = base;
                 }
@@ -2349,6 +2339,95 @@ impl<'a> FnChecker<'a> {
                     cur = target;
                 }
                 _ => return None,
+            }
+        }
+    }
+
+    fn validate_mutable_lvalue_from_typed(
+        &self,
+        expr: &TypedExpr,
+    ) -> Result<PlacePath, CompileError> {
+        let mut steps = Vec::new();
+        let mut place_steps = Vec::new();
+        let mut cur = expr;
+        loop {
+            match &cur.kind {
+                TypedExprKind::Var { id, is_global } => {
+                    let root_is_var = if *is_global {
+                        self.globals
+                            .values()
+                            .find(|e| e.id == *id)
+                            .is_some_and(|e| e.is_var)
+                    } else {
+                        self.locals[id.0].is_var
+                    };
+                    if !root_is_var {
+                        return Err(CompileError::new(
+                            expr.span,
+                            "cannot pass immutable `val` variable or field to `var` parameter",
+                        ));
+                    }
+                    steps.reverse();
+                    place_steps.reverse();
+                    return Ok(PlacePath {
+                        root: (*id, *is_global),
+                        steps,
+                        place: TypedPlace {
+                            root: *id,
+                            is_global: *is_global,
+                            steps: place_steps,
+                            ty: expr.ty,
+                        },
+                    });
+                }
+                TypedExprKind::FieldAccess {
+                    base,
+                    field_idx,
+                    offset_trits,
+                } => {
+                    let Type::Struct(sid) = base.ty else {
+                        return Err(CompileError::new(
+                            expr.span,
+                            "`var` argument must be an addressable mutable variable, field, or vector element",
+                        ));
+                    };
+                    let fdef = &self.types.structs[sid.0].fields[*field_idx];
+                    if !fdef.is_var {
+                        return Err(CompileError::new(
+                            expr.span,
+                            "cannot pass immutable `val` variable or field to `var` parameter",
+                        ));
+                    }
+                    steps.push(PathStep::Field(*field_idx));
+                    place_steps.push(TypedPlaceStep::StaticOffset(*offset_trits));
+                    cur = base;
+                }
+                TypedExprKind::Index {
+                    target,
+                    index,
+                    len,
+                    elem_width_trits,
+                    const_index,
+                } => {
+                    if let Some(k) = const_index {
+                        steps.push(PathStep::ConstIndex(*k));
+                        place_steps.push(TypedPlaceStep::StaticOffset(k * elem_width_trits));
+                    } else {
+                        steps.push(PathStep::DynIndex);
+                        place_steps.push(TypedPlaceStep::DynamicIndex {
+                            index: index.clone(),
+                            len: *len,
+                            elem_width_trits: *elem_width_trits,
+                        });
+                    }
+                    cur = target;
+                }
+                _ => {
+                    return Err(CompileError::new(
+                        expr.span,
+                        "`var` argument must be an addressable mutable variable, field, or vector element",
+                    ));
+                }
             }
         }
     }
@@ -2384,7 +2463,16 @@ impl<'a> FnChecker<'a> {
 
         for (idx, (arg, (is_var_param, _, pty))) in arg_exprs.iter().zip(&sig.params).enumerate() {
             if *is_var_param {
-                let (path, typed) = self.check_mutable_lvalue_arg(arg)?;
+                let (path, typed) = if idx == 0 {
+                    if let Some(pf) = pre_first.take() {
+                        let p = self.validate_mutable_lvalue_from_typed(&pf)?;
+                        (p, pf)
+                    } else {
+                        self.check_mutable_lvalue_arg(arg)?
+                    }
+                } else {
+                    self.check_mutable_lvalue_arg(arg)?
+                };
                 if path.place.ty != *pty {
                     return Err(CompileError::new(
                         arg.span,
@@ -2438,25 +2526,12 @@ impl<'a> FnChecker<'a> {
         })
     }
 
-    fn check_cmp3(
-        &mut self,
-        lhs: &Expr,
-        rhs: &Expr,
+    fn finish_cmp3(
+        &self,
+        lt: TypedExpr,
+        rt: TypedExpr,
         span: Span,
     ) -> Result<TypedExpr, CompileError> {
-        let (lt, rt) = if Self::is_untyped_literal(lhs) && !Self::is_untyped_literal(rhs) {
-            let r = self.check_expr(rhs, None)?;
-            let l = self.check_expr(lhs, Some(r.ty))?;
-            (l, r)
-        } else if !Self::is_untyped_literal(lhs) && Self::is_untyped_literal(rhs) {
-            let l = self.check_expr(lhs, None)?;
-            let r = self.check_expr(rhs, Some(l.ty))?;
-            (l, r)
-        } else {
-            let l = self.check_expr(lhs, None)?;
-            let r = self.check_expr(rhs, None)?;
-            (l, r)
-        };
         if !lt.ty.is_int() || !rt.ty.is_int() {
             return Err(CompileError::new(
                 span,
@@ -2477,8 +2552,10 @@ impl<'a> FnChecker<'a> {
                 ),
             )
         })?;
-        let l = self.coerce_to(lt, common, lhs.span)?;
-        let r = self.coerce_to(rt, common, rhs.span)?;
+        let l_span = lt.span;
+        let r_span = rt.span;
+        let l = self.coerce_to(lt, common, l_span)?;
+        let r = self.coerce_to(rt, common, r_span)?;
         Ok(TypedExpr {
             kind: TypedExprKind::Cmp3 {
                 lhs: Box::new(l),
@@ -2489,6 +2566,43 @@ impl<'a> FnChecker<'a> {
         })
     }
 
+    fn check_cmp3(
+        &mut self,
+        lhs: &Expr,
+        rhs: &Expr,
+        span: Span,
+    ) -> Result<TypedExpr, CompileError> {
+        let (lt, rt) = if Self::is_untyped_literal(lhs) && !Self::is_untyped_literal(rhs) {
+            let r = self.check_expr(rhs, None)?;
+            let l = self.check_expr(lhs, Some(r.ty))?;
+            (l, r)
+        } else if !Self::is_untyped_literal(lhs) && Self::is_untyped_literal(rhs) {
+            let l = self.check_expr(lhs, None)?;
+            let r = self.check_expr(rhs, Some(l.ty))?;
+            (l, r)
+        } else {
+            let l = self.check_expr(lhs, None)?;
+            let r = self.check_expr(rhs, None)?;
+            (l, r)
+        };
+        self.finish_cmp3(lt, rt, span)
+    }
+
+    fn check_cmp3_from_lhs(
+        &mut self,
+        lt: TypedExpr,
+        rhs: &Expr,
+        span: Span,
+    ) -> Result<TypedExpr, CompileError> {
+        let r_hint = if Self::is_untyped_literal(rhs) {
+            Some(lt.ty)
+        } else {
+            None
+        };
+        let rt = self.check_expr(rhs, r_hint)?;
+        self.finish_cmp3(lt, rt, span)
+    }
+
     fn check_method_call(
         &mut self,
         recv_expr: &Expr,
@@ -2497,6 +2611,9 @@ impl<'a> FnChecker<'a> {
         span: Span,
         is_infix: bool,
     ) -> Result<TypedExpr, CompileError> {
+        if method == "cmp" && explicit_args.len() == 1 && Self::is_untyped_literal(recv_expr) {
+            return self.check_cmp3(recv_expr, &explicit_args[0], span);
+        }
         let recv_typed = self.check_expr(recv_expr, None)?;
         if method == "cmp"
             && recv_typed.ty.is_int()
@@ -2505,7 +2622,7 @@ impl<'a> FnChecker<'a> {
                 .methods
                 .contains_key(&(recv_typed.ty, "cmp".to_string()))
         {
-            return self.check_cmp3(recv_expr, &explicit_args[0], span);
+            return self.check_cmp3_from_lhs(recv_typed, &explicit_args[0], span);
         }
         if let Type::Vec(vid) = recv_typed.ty {
             if let Some(builtin) = self.check_vec_builtin_method(
@@ -2541,17 +2658,12 @@ impl<'a> FnChecker<'a> {
                 ),
             ));
         }
-        let pre_recv = if sig.params[0].0 {
-            None
-        } else {
-            Some(recv_typed)
-        };
         let mut all_args = Vec::with_capacity(1 + explicit_args.len());
         all_args.push(recv_expr);
         for a in explicit_args {
             all_args.push(a);
         }
-        self.check_call_with_args(&sig, method, &all_args, pre_recv, span)
+        self.check_call_with_args(&sig, method, &all_args, Some(recv_typed), span)
     }
 
     fn check_vec_builtin_method(
@@ -2576,7 +2688,10 @@ impl<'a> FnChecker<'a> {
                     ));
                 }
                 Ok(Some(TypedExpr {
-                    kind: TypedExprKind::IntConst(i64::from(vdef.len)),
+                    kind: TypedExprKind::VecLen {
+                        vec: Box::new(recv_typed),
+                        len: vdef.len,
+                    },
                     ty: Type::I27,
                     span,
                 }))
@@ -2844,7 +2959,7 @@ impl<'a> FnChecker<'a> {
                         span: expr.span,
                     });
                 }
-                if let Some((self_id, _, fdef, _)) = self.lookup_self_field(name) {
+                if let Some((self_id, fidx, fdef, _)) = self.lookup_self_field(name) {
                     let self_ty = self.self_var.unwrap().1;
                     return Ok(TypedExpr {
                         kind: TypedExprKind::FieldAccess {
@@ -2856,6 +2971,7 @@ impl<'a> FnChecker<'a> {
                                 ty: self_ty,
                                 span: expr.span,
                             }),
+                            field_idx: fidx,
                             offset_trits: fdef.offset_trits,
                         },
                         ty: fdef.ty,
@@ -2966,10 +3082,11 @@ impl<'a> FnChecker<'a> {
                         ),
                     ));
                 };
-                let Some(fdef) = self.types.structs[sid.0]
+                let Some((fidx, fdef)) = self.types.structs[sid.0]
                     .fields
                     .iter()
-                    .find(|f| &f.name == member)
+                    .enumerate()
+                    .find(|(_, f)| &f.name == member)
                 else {
                     return Err(CompileError::new(
                         expr.span,
@@ -2981,6 +3098,7 @@ impl<'a> FnChecker<'a> {
                 };
                 Ok(TypedExpr {
                     kind: TypedExprKind::FieldAccess {
+                        field_idx: fidx,
                         offset_trits: fdef.offset_trits,
                         base: Box::new(base),
                     },
@@ -4064,7 +4182,8 @@ fn collect_expr_globals(expr: &TypedExpr, funcs: &[TypedFunc], out: &mut FuncGlo
         | TypedExprKind::Unary { expr: base, .. }
         | TypedExprKind::Cast { expr: base, .. }
         | TypedExprKind::VecRepeat { value: base, .. }
-        | TypedExprKind::VecSum { vec: base, .. } => {
+        | TypedExprKind::VecSum { vec: base, .. }
+        | TypedExprKind::VecLen { vec: base, .. } => {
             collect_expr_globals(base, funcs, out);
         }
         TypedExprKind::VecLit { elems, .. } => {

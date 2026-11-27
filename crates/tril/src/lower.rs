@@ -363,7 +363,9 @@ impl<'a> LowerCtx<'a> {
     fn lower_expr_addr_place(&mut self, expr: &TypedExpr) -> Place {
         match &expr.kind {
             TypedExprKind::Var { id, is_global } => self.var_place(*id, *is_global, expr.ty),
-            TypedExprKind::FieldAccess { base, offset_trits } => self
+            TypedExprKind::FieldAccess {
+                base, offset_trits, ..
+            } => self
                 .lower_expr_addr_place(base)
                 .project(i64::from(*offset_trits), expr.ty),
             TypedExprKind::Index {
@@ -407,7 +409,9 @@ impl<'a> LowerCtx<'a> {
     fn try_expr_place(&self, expr: &TypedExpr) -> Option<Place> {
         match &expr.kind {
             TypedExprKind::Var { id, is_global } => Some(self.var_place(*id, *is_global, expr.ty)),
-            TypedExprKind::FieldAccess { base, offset_trits } => Some(
+            TypedExprKind::FieldAccess {
+                base, offset_trits, ..
+            } => Some(
                 self.try_expr_place(base)?
                     .project(i64::from(*offset_trits), expr.ty),
             ),
@@ -964,7 +968,8 @@ impl<'a> LowerCtx<'a> {
             | TypedExprKind::Var { .. } => false,
             TypedExprKind::FieldAccess { base, .. }
             | TypedExprKind::VecRepeat { value: base, .. }
-            | TypedExprKind::VecSum { vec: base, .. } => self.expr_may_read_place(base, place),
+            | TypedExprKind::VecSum { vec: base, .. }
+            | TypedExprKind::VecLen { vec: base, .. } => self.expr_may_read_place(base, place),
             TypedExprKind::VecLit { elems, .. } => {
                 elems.iter().any(|e| self.expr_may_read_place(e, place))
             }
@@ -1060,7 +1065,8 @@ impl<'a> LowerCtx<'a> {
             | TypedExprKind::Unary { expr: inner, .. }
             | TypedExprKind::Cast { expr: inner, .. }
             | TypedExprKind::VecRepeat { value: inner, .. }
-            | TypedExprKind::VecSum { vec: inner, .. } => self.expr_may_mutate_place(inner, place),
+            | TypedExprKind::VecSum { vec: inner, .. }
+            | TypedExprKind::VecLen { vec: inner, .. } => self.expr_may_mutate_place(inner, place),
             TypedExprKind::VecLit { elems, .. } => {
                 elems.iter().any(|e| self.expr_may_mutate_place(e, place))
             }
@@ -1154,10 +1160,18 @@ impl<'a> LowerCtx<'a> {
             | TypedExprKind::Var { .. } => false,
             TypedExprKind::FieldAccess { base, .. }
             | TypedExprKind::Unary { expr: base, .. }
-            | TypedExprKind::Cast { expr: base, .. }
             | TypedExprKind::VecRepeat { value: base, .. }
-            | TypedExprKind::VecSum { vec: base, .. } => {
+            | TypedExprKind::VecSum { vec: base, .. }
+            | TypedExprKind::VecLen { vec: base, .. } => {
                 self.expr_has_control_or_side_effects(base)
+            }
+            TypedExprKind::Cast {
+                expr: base,
+                from_ty,
+                ..
+            } => {
+                (from_ty.is_float() && expr.ty.is_int())
+                    || self.expr_has_control_or_side_effects(base)
             }
             TypedExprKind::VecLit { elems, .. } => elems
                 .iter()
@@ -1179,10 +1193,17 @@ impl<'a> LowerCtx<'a> {
                 .iter()
                 .any(|(_, e)| self.expr_has_control_or_side_effects(e)),
             TypedExprKind::Cmp3 { lhs, rhs }
-            | TypedExprKind::Binary { lhs, rhs, .. }
             | TypedExprKind::VecDot { lhs, rhs, .. }
             | TypedExprKind::VecTDot { lhs, rhs, .. } => {
                 self.expr_has_control_or_side_effects(lhs)
+                    || self.expr_has_control_or_side_effects(rhs)
+            }
+            TypedExprKind::Binary { op, lhs, rhs } => {
+                let is_int_div_mod = matches!(op, BinaryOp::Div | BinaryOp::Mod)
+                    && (lhs.ty.is_int()
+                        || matches!(lhs.ty, Type::Vec(vid) if self.types.vec_def(vid).elem.is_int()));
+                is_int_div_mod
+                    || self.expr_has_control_or_side_effects(lhs)
                     || self.expr_has_control_or_side_effects(rhs)
             }
             TypedExprKind::VecSelect3 {
@@ -1266,7 +1287,9 @@ impl<'a> LowerCtx<'a> {
                     src
                 }
             }
-            TypedExprKind::FieldAccess { base, offset_trits } => {
+            TypedExprKind::FieldAccess {
+                base, offset_trits, ..
+            } => {
                 let base_place = if let Some(bp) = self.try_expr_place(base) {
                     bp
                 } else {
@@ -1509,6 +1532,17 @@ impl<'a> LowerCtx<'a> {
                     src,
                     elem_ty: vdef.elem,
                     len: vdef.len,
+                });
+                d
+            }
+            TypedExprKind::VecLen { vec, len } => {
+                if self.expr_has_control_or_side_effects(vec) {
+                    let _ = self.lower_expr(vec, None);
+                }
+                let d = self.alloc_dst(dst, expr.ty);
+                self.emit(MirStmt::ConstInt {
+                    dst: d,
+                    value: i64::from(*len),
                 });
                 d
             }

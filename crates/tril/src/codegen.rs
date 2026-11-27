@@ -14,8 +14,7 @@ use crate::types::Type;
 const GUARD_TRITS: i64 = 4_096;
 const MAIN_STACK_TRITS: i64 = 262_144;
 const TOTAL_STACK_TRITS: i64 = GUARD_TRITS + MAIN_STACK_TRITS;
-const RO_BASE: i64 = -1_000_000;
-const DATA_BASE: i64 = -2_000_000;
+const SEG_GAP_TRITS: i64 = 4_096;
 
 /// Reserved per-function codegen scratch slots placed directly below `func.locals_trits`:
 /// `t_rel(1T)`, `t_ord(1T)`, `t_w27(27T)`, `t_const(27T)`, `t_addr0..4(5 * 27T)`, `t_loop(27T)`.
@@ -35,13 +34,39 @@ pub fn emit_tasm(mir: &MirProgram) -> String {
         emitter.emit_func(func);
     }
 
+    let ro_size_trits: i64 = emitter
+        .ro_labels
+        .iter()
+        .map(|(_, trits)| i64::try_from(trits.len()).unwrap())
+        .sum();
+    let globals_size_trits: i64 = mir
+        .globals
+        .iter()
+        .map(|g| i64::from(mir.types.width_trits(g.ty)))
+        .sum();
+    let data_size_trits = 7 * 27 + globals_size_trits;
+
+    // Place `.ro` and `.data` dynamically in negative memory below `.segment code` (which starts at 0)
+    // with `SEG_GAP_TRITS` separation so arbitrarily large static globals never overlap code/ro.
+    let ro_base = -(ro_size_trits + SEG_GAP_TRITS);
+    let data_top = if ro_size_trits > 0 {
+        ro_base - SEG_GAP_TRITS
+    } else {
+        -SEG_GAP_TRITS
+    };
+    let data_base = data_top - data_size_trits;
+    assert!(
+        data_base > -H,
+        "static ro and data segments exceed BTVM 27T negative address space"
+    );
+
     let mut out = String::new();
     writeln!(out, ".entry 0").unwrap();
     writeln!(out, ".segment code, 0, rx").unwrap();
     out.push_str(&emitter.code);
 
     if !emitter.ro_labels.is_empty() {
-        writeln!(out, ".segment ro, {RO_BASE}, r").unwrap();
+        writeln!(out, ".segment ro, {ro_base}, r").unwrap();
         for (label, trits) in &emitter.ro_labels {
             let s: String = trits
                 .iter()
@@ -56,7 +81,7 @@ pub fn emit_tasm(mir: &MirProgram) -> String {
         }
     }
 
-    writeln!(out, ".segment data, {DATA_BASE}, rw").unwrap();
+    writeln!(out, ".segment data, {data_base}, rw").unwrap();
     writeln!(out, "__sys_blk: .word 0").unwrap();
     writeln!(out, ".word 0").unwrap();
     writeln!(out, ".word 0").unwrap();
@@ -66,7 +91,7 @@ pub fn emit_tasm(mir: &MirProgram) -> String {
     writeln!(out, "__root_fp: .word 0").unwrap();
     for (i, g) in mir.globals.iter().enumerate() {
         let w = mir.types.width_trits(g.ty);
-        writeln!(out, "__g_{i}_{}: .zero {w}", g.name).unwrap();
+        writeln!(out, "__g_{i}_{}: .reserve {w}", g.name).unwrap();
     }
 
     out

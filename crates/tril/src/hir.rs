@@ -159,6 +159,7 @@ pub enum TypedExprKind {
     },
     FieldAccess {
         base: Box<TypedExpr>,
+        field_idx: usize,
         offset_trits: u32,
     },
     StructLit {
@@ -189,6 +190,10 @@ pub enum TypedExprKind {
     VecSum {
         vec: Box<TypedExpr>,
         vec_id: VecId,
+    },
+    VecLen {
+        vec: Box<TypedExpr>,
+        len: u32,
     },
     VecDot {
         lhs: Box<TypedExpr>,

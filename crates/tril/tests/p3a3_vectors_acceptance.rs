@@ -387,6 +387,8 @@ fn rejects_a3_invalid_vector_programs() {
         "func main() -> i27 { val v: vec<i27, -1> = []; return 0 }",
         // Verify PlaceRoot import used cleanly
         "func main() -> i27 { val x: vec<i27, 2> = [1, 2, 3]; return 0 }",
+        // Immutable value cannot invoke `var func` method even with indexed/complex receiver
+        "var func i27.bump(n: i27) -> unit { self += n }\nfunc main() -> i27 { val v: vec<i27, 2> = [1, 2]; v[0].bump(1); return 0 }",
     ];
     for bad in invalid_cases {
         assert!(
@@ -394,4 +396,77 @@ fn rejects_a3_invalid_vector_programs() {
             "expected compile error for:\n{bad}"
         );
     }
+}
+
+#[test]
+fn p3a3_review_fixes_len_side_effects_single_check_and_large_global() {
+    // 1. `.len()` must evaluate side-effecting receivers, deferred inits, and potential OOB traps.
+    let len_side_effect_src = "
+        var count: i27 = 0
+
+        func make_vec() -> vec<i27, 3> {
+            count += 1
+            return [1, 2, 3]
+        }
+
+        func main() -> i27 {
+            val x: i27
+            val n: i27 = make_vec().len()
+            val m: i27 = [if true { x = 10; 1 } else { x = 20; 2 }, 3].len()
+            return n + count + x + m
+        }
+    ";
+    let (code, state, vm, _) = run_tril(len_side_effect_src);
+    assert_eq!(state, ExecState::Halted);
+    assert!(!vm.any_faulted());
+    assert_eq!(code, 16); // n=3 + count=1 + x=10 + m=2
+
+    let len_trap_src = "
+        func main() -> i27 {
+            val mat: vec<vec<i27, 2>, 2> = [[1, 2], [3, 4]]
+            val oob: i27 = 5
+            return mat[oob].len()
+        }
+    ";
+    let (_, tstate, tvm, _) = run_tril(len_trap_src);
+    assert_eq!(tstate, ExecState::Faulted);
+    assert_eq!(tvm.fault().unwrap().kind, FaultKind::SoftwareTrap);
+
+    // 2. `var func` receiver and `cmp` receiver must not be typechecked twice (single deferred `val` init).
+    let single_check_src = "
+        var func i27.bump(n: i27) -> unit {
+            self += n
+        }
+
+        func main() -> i27 {
+            var v: vec<i27, 2> = [1, 2]
+            val i: i27
+            v[if true { i = 0; 0 } else { i = 1; 1 }].bump(5)
+
+            val j: i27
+            val ord: i27 = ((if true { j = 10; 2 } else { j = 20; 3 }) cmp 5) as i27
+            return v[i] + j + ord
+        }
+    ";
+    let (code, state, vm, _) = run_tril(single_check_src);
+    assert_eq!(state, ExecState::Halted);
+    assert!(!vm.any_faulted());
+    assert_eq!(code, 15); // v[0]=6 + j=10 + ord=-1
+
+    // 3. Large static globals (>1,000,000T) alongside `.ro` float data avoid `.ro`/`.data`/`code` overlap.
+    let large_global_src = "
+        val f_ro: f54 = 3.5
+        var big_data: vec<i27, 80000> = [0; 80000]
+
+        func main() -> i27 {
+            big_data[0] = 17
+            big_data[79999] = 25
+            return big_data[0] + big_data[79999] + (f_ro to i27)
+        }
+    ";
+    let (code, state, vm, tasm) = run_tril(large_global_src);
+    assert_eq!(state, ExecState::Halted);
+    assert!(!vm.any_faulted());
+    assert_eq!(code, 45); // 17 + 25 + 3
+    assert!(tasm.contains(".reserve 2160000"));
 }
