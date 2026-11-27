@@ -475,18 +475,19 @@ fn loop_short_circuit_and_global_init_order_enforcement() {
     let valid_var_loop = "
         val BASE: i27 = 10
         val DERIVED: i27 = BASE + 5
+        val PICKED: i27 = if true { 3 } else { 4 }
         func main() -> i27 {
             var x: i27
             loop {
                 x = 7
                 break
             }
-            return x + DERIVED
+            return x + DERIVED + PICKED
         }
     ";
     let (code1, state1, _) = run_tril(valid_var_loop);
     assert_eq!(state1, ExecState::Halted);
-    assert_eq!(code1, 22);
+    assert_eq!(code1, 25);
 
     let valid_val_loop = "
         func main() -> i27 {
@@ -519,6 +520,14 @@ fn loop_short_circuit_and_global_init_order_enforcement() {
         "func get_ready() -> bool { return ready }\nval seen: bool = get_ready()\nval ready: bool = true\nfunc main() -> i27 { return 0 }",
         // Global initializer cannot mutate earlier globals
         "var g: i27 = 1\nval h: i27 = if true { g = 2; 3 } else { 4 }\nfunc main() -> i27 { return g + h }",
+        // Global initializer cannot declare locals inside expression block
+        "val g: i27 = if true { val x: i27 = 42; x } else { 0 }\nfunc main() -> i27 { return g }",
+        // Global initializer cannot contain `return` inside expression block
+        "val g: i27 = if true { return; 1 } else { 0 }\nfunc main() -> i27 { return g }",
+        // Deferred `val` cannot be initialized in RHS branches and reassigned by outer `x = ...`
+        "func main() -> i27 { val x: i27; x = if true { x = 1; 2 } else { x = 3; 4 }; return x }",
+        // Deferred `val` cannot be conditionally initialized in RHS and overwritten by outer `x = ...`
+        "func main() -> i27 { val x: i27; var c: bool = true; x = if c { x = 1; 2 } else { 4 }; return x }",
     ];
     for bad in invalid_cases {
         assert!(tril::check(bad).is_err(), "expected error for:\n{bad}");

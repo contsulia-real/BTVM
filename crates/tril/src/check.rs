@@ -233,6 +233,7 @@ impl Checker {
             symbol_prefix: "__global",
         };
         let checked = fn_ctx.check_expr(expr, Some(target))?;
+        debug_assert!(fn_ctx.locals.is_empty());
         fn_ctx.coerce_to(checked, target, expr.span)
     }
 
@@ -501,6 +502,12 @@ impl<'a> FnChecker<'a> {
     }
 
     fn check_stmt(&mut self, stmt: &Stmt) -> Result<Vec<TypedStmt>, CompileError> {
+        if self.in_global_init {
+            return Err(CompileError::new(
+                stmt_span(stmt),
+                "statements are not allowed inside global initializers",
+            ));
+        }
         match stmt {
             Stmt::LocalFunc(_) => Ok(Vec::new()),
             Stmt::Binding(bind) => {
@@ -590,7 +597,15 @@ impl<'a> FnChecker<'a> {
                     }
                     let e = self.check_expr(value, Some(entry.ty))?;
                     let coerced = self.coerce_to(e, entry.ty, *span)?;
-                    self.init.mark_init(entry.id);
+                    if self.reachable {
+                        if !entry.is_var && self.init.may.contains(&entry.id) {
+                            return Err(CompileError::new(
+                                *span,
+                                format!("cannot reassign immutable `val` variable '{target}'"),
+                            ));
+                        }
+                        self.init.mark_init(entry.id);
+                    }
                     Ok(vec![TypedStmt::Assign {
                         target: entry.id,
                         is_global: entry.is_global,
@@ -1386,6 +1401,14 @@ impl<'a> FnChecker<'a> {
                 "expression block cannot be empty",
             ));
         }
+        if self.in_global_init && len > 1 {
+            self.func_scopes.pop();
+            self.local_scopes.pop();
+            return Err(CompileError::new(
+                block.span,
+                "statements are not allowed inside global initializer expressions",
+            ));
+        }
         for s in &block.stmts[..len - 1] {
             let cs = self.check_stmt(s)?;
             stmts.extend(cs);
@@ -1762,4 +1785,20 @@ fn parse_bt_digits(raw: &str) -> Option<i128> {
         return None;
     }
     decode_balanced_int(&trits).ok()
+}
+
+fn stmt_span(stmt: &Stmt) -> Span {
+    match stmt {
+        Stmt::Binding(b) => b.span,
+        Stmt::LocalFunc(f) => f.span,
+        Stmt::Assign { span, .. }
+        | Stmt::If { span, .. }
+        | Stmt::While { span, .. }
+        | Stmt::Loop { span, .. }
+        | Stmt::Break(span)
+        | Stmt::Continue(span)
+        | Stmt::Return { span, .. }
+        | Stmt::Expr { span, .. } => *span,
+        Stmt::Match(m) => m.span,
+    }
 }
