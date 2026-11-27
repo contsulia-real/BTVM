@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/tril"]
+resolver = "2"
+
 [package]
 name = "btvm"
 version = "0.1.0"

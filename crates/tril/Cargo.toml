@@ -1,0 +1,11 @@
+[package]
+name = "tril"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+btvm = { path = "../..", default-features = false }
+
+[[bin]]
+name = "tric"
+path = "src/main.rs"
