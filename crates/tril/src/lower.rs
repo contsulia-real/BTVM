@@ -759,6 +759,37 @@ impl<'a> LowerCtx<'a> {
         d
     }
 
+    fn pattern_may_read_place(&self, pat: &TypedPattern, place: Place) -> bool {
+        match pat {
+            TypedPattern::Predicate { .. } => matches!(
+                place.root,
+                PlaceRoot::Global(_) | PlaceRoot::IndirectParam(_) | PlaceRoot::SretPtr
+            ),
+            TypedPattern::ConstVar { id, is_global, ty } => {
+                self.places_may_alias(self.var_place(*id, *is_global, *ty), place)
+            }
+            TypedPattern::Wildcard
+            | TypedPattern::Trit(_)
+            | TypedPattern::Bool(_)
+            | TypedPattern::Int(_)
+            | TypedPattern::EnumVariant { .. } => false,
+        }
+    }
+
+    fn pattern_may_mutate_place(&self, pat: &TypedPattern, place: Place) -> bool {
+        match pat {
+            TypedPattern::Predicate { .. } => matches!(
+                place.root,
+                PlaceRoot::Global(_) | PlaceRoot::IndirectParam(_) | PlaceRoot::SretPtr
+            ),
+            _ => false,
+        }
+    }
+
+    fn pattern_has_side_effects(pat: &TypedPattern) -> bool {
+        matches!(pat, TypedPattern::Predicate { .. })
+    }
+
     fn expr_may_read_place(&self, expr: &TypedExpr, place: Place) -> bool {
         if let Some(ep) = self.try_expr_place(expr) {
             return self.places_may_alias(ep, place);
@@ -804,7 +835,8 @@ impl<'a> LowerCtx<'a> {
             TypedExprKind::MatchExpr { scrutinee, arms } => {
                 self.expr_may_read_place(scrutinee, place)
                     || arms.iter().any(|a| {
-                        block_may_read_place(self, &a.body, place)
+                        self.pattern_may_read_place(&a.pattern, place)
+                            || block_may_read_place(self, &a.body, place)
                             || a.result
                                 .as_ref()
                                 .is_some_and(|r| self.expr_may_read_place(r, place))
@@ -885,7 +917,8 @@ impl<'a> LowerCtx<'a> {
             TypedExprKind::MatchExpr { scrutinee, arms } => {
                 self.expr_may_mutate_place(scrutinee, place)
                     || arms.iter().any(|a| {
-                        block_may_mutate_place(self, &a.body, place)
+                        self.pattern_may_mutate_place(&a.pattern, place)
+                            || block_may_mutate_place(self, &a.body, place)
                             || a.result
                                 .as_ref()
                                 .is_some_and(|r| self.expr_may_mutate_place(r, place))
@@ -932,7 +965,8 @@ impl<'a> LowerCtx<'a> {
             TypedExprKind::MatchExpr { scrutinee, arms } => {
                 self.expr_has_control_or_side_effects(scrutinee)
                     || arms.iter().any(|a| {
-                        block_has_control_or_side_effects(self, &a.body)
+                        Self::pattern_has_side_effects(&a.pattern)
+                            || block_has_control_or_side_effects(self, &a.body)
                             || a.result
                                 .as_ref()
                                 .is_some_and(|r| self.expr_has_control_or_side_effects(r))
@@ -1431,9 +1465,10 @@ fn block_may_read_place(ctx: &LowerCtx<'_>, block: &TypedBlock, place: Place) ->
             }
             TypedStmt::Match { scrutinee, arms } => {
                 if ctx.expr_may_read_place(scrutinee, place)
-                    || arms
-                        .iter()
-                        .any(|a| block_may_read_place(ctx, &a.body, place))
+                    || arms.iter().any(|a| {
+                        ctx.pattern_may_read_place(&a.pattern, place)
+                            || block_may_read_place(ctx, &a.body, place)
+                    })
                 {
                     return true;
                 }
@@ -1492,9 +1527,10 @@ fn block_may_mutate_place(ctx: &LowerCtx<'_>, block: &TypedBlock, place: Place) 
             }
             TypedStmt::Match { scrutinee, arms } => {
                 if ctx.expr_may_mutate_place(scrutinee, place)
-                    || arms
-                        .iter()
-                        .any(|a| block_may_mutate_place(ctx, &a.body, place))
+                    || arms.iter().any(|a| {
+                        ctx.pattern_may_mutate_place(&a.pattern, place)
+                            || block_may_mutate_place(ctx, &a.body, place)
+                    })
                 {
                     return true;
                 }
@@ -1550,9 +1586,10 @@ fn block_has_control_or_side_effects(ctx: &LowerCtx<'_>, block: &TypedBlock) -> 
             }
             TypedStmt::Match { scrutinee, arms } => {
                 if ctx.expr_has_control_or_side_effects(scrutinee)
-                    || arms
-                        .iter()
-                        .any(|a| block_has_control_or_side_effects(ctx, &a.body))
+                    || arms.iter().any(|a| {
+                        LowerCtx::pattern_has_side_effects(&a.pattern)
+                            || block_has_control_or_side_effects(ctx, &a.body)
+                    })
                 {
                     return true;
                 }

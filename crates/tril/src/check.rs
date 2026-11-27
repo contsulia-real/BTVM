@@ -446,11 +446,13 @@ pub fn check_program(program: &Program) -> Result<TypedProgram, CompileError> {
         checker.check_func_body(pm.id, &pm.sig, pm.decl, &[], Some(pm.self_ty))?;
     }
 
-    let funcs = checker
+    let funcs: Vec<TypedFunc> = checker
         .funcs
         .into_iter()
         .map(|opt| opt.expect("every declared function checked"))
         .collect();
+
+    verify_global_borrow_exclusivity(&funcs, &checker.globals)?;
 
     Ok(TypedProgram {
         types: checker.types,
@@ -1784,6 +1786,12 @@ impl<'a> FnChecker<'a> {
                 Pattern::Name { name, span } => {
                     has_non_exhaustive_pat = true;
                     if let Some(sig) = self.lookup_func(name) {
+                        if self.in_global_init {
+                            return Err(CompileError::new(
+                                *span,
+                                "predicate match patterns are not allowed in global initializers",
+                            ));
+                        }
                         if sig.params.len() != 1
                             || sig.params[0].0
                             || sig.return_type != Type::Bool
@@ -1903,6 +1911,12 @@ impl<'a> FnChecker<'a> {
                         match b {
                             PatternBinding::Wildcard(_) => {}
                             PatternBinding::Ident(bname, bspan) => {
+                                if self.in_global_init {
+                                    return Err(CompileError::new(
+                                        *bspan,
+                                        "enum pattern bindings are not allowed in global initializers",
+                                    ));
+                                }
                                 let bid = self.alloc_pattern_binding(bname, fdef.ty, *bspan)?;
                                 typed_bindings.push((fdef.offset_trits, bid, fdef.ty));
                             }
@@ -3263,4 +3277,226 @@ fn stmt_span(stmt: &Stmt) -> Span {
         | Stmt::Expr { span, .. } => *span,
         Stmt::Match(m) => m.span,
     }
+}
+
+#[derive(Default)]
+struct FuncGlobalSummary {
+    direct_reads: HashSet<VarId>,
+    direct_writes: HashSet<VarId>,
+    direct_callees: HashSet<FuncId>,
+    borrow_sites: Vec<(FuncId, VarId, bool, Span)>,
+}
+
+fn extract_global_root(expr: &TypedExpr) -> Option<VarId> {
+    match &expr.kind {
+        TypedExprKind::Var {
+            id,
+            is_global: true,
+        } => Some(*id),
+        TypedExprKind::FieldAccess { base, .. } => extract_global_root(base),
+        _ => None,
+    }
+}
+
+fn collect_expr_globals(expr: &TypedExpr, funcs: &[TypedFunc], out: &mut FuncGlobalSummary) {
+    match &expr.kind {
+        TypedExprKind::IntConst(_)
+        | TypedExprKind::TritConst(_)
+        | TypedExprKind::BoolConst(_)
+        | TypedExprKind::FloatConst(_) => {}
+        TypedExprKind::Var { id, is_global } => {
+            if *is_global {
+                out.direct_reads.insert(*id);
+            }
+        }
+        TypedExprKind::FieldAccess { base, .. }
+        | TypedExprKind::Unary { expr: base, .. }
+        | TypedExprKind::Cast { expr: base, .. } => {
+            collect_expr_globals(base, funcs, out);
+        }
+        TypedExprKind::StructLit { fields, .. } => {
+            for (_, fexpr) in fields {
+                collect_expr_globals(fexpr, funcs, out);
+            }
+        }
+        TypedExprKind::EnumConstruct { args, .. } => {
+            for (_, aexpr) in args {
+                collect_expr_globals(aexpr, funcs, out);
+            }
+        }
+        TypedExprKind::Cmp3 { lhs, rhs } | TypedExprKind::Binary { lhs, rhs, .. } => {
+            collect_expr_globals(lhs, funcs, out);
+            collect_expr_globals(rhs, funcs, out);
+        }
+        TypedExprKind::Call {
+            func: callee_id,
+            args,
+        } => {
+            out.direct_callees.insert(*callee_id);
+            let callee = &funcs[callee_id.0];
+            for (arg, pid) in args.iter().zip(&callee.params) {
+                let pvar = &callee.locals[pid.0];
+                if let Some(gid) = extract_global_root(arg) {
+                    if pvar.is_var {
+                        out.direct_reads.insert(gid);
+                        out.direct_writes.insert(gid);
+                        out.borrow_sites.push((*callee_id, gid, true, arg.span));
+                    } else if pvar.ty.is_composite() {
+                        out.direct_reads.insert(gid);
+                        out.borrow_sites.push((*callee_id, gid, false, arg.span));
+                    }
+                }
+                collect_expr_globals(arg, funcs, out);
+            }
+        }
+        TypedExprKind::IfExpr {
+            cond,
+            then_block,
+            then_val,
+            else_block,
+            else_val,
+        } => {
+            collect_expr_globals(cond, funcs, out);
+            collect_block_globals(then_block, funcs, out);
+            collect_expr_globals(then_val, funcs, out);
+            collect_block_globals(else_block, funcs, out);
+            collect_expr_globals(else_val, funcs, out);
+        }
+        TypedExprKind::MatchExpr { scrutinee, arms } => {
+            collect_match_globals(scrutinee, arms, funcs, out);
+        }
+    }
+}
+
+fn collect_match_globals(
+    scrutinee: &TypedExpr,
+    arms: &[TypedMatchArm],
+    funcs: &[TypedFunc],
+    out: &mut FuncGlobalSummary,
+) {
+    collect_expr_globals(scrutinee, funcs, out);
+    for arm in arms {
+        match &arm.pattern {
+            TypedPattern::ConstVar {
+                id,
+                is_global: true,
+                ..
+            } => {
+                out.direct_reads.insert(*id);
+            }
+            TypedPattern::Predicate { func: pred_id, .. } => {
+                out.direct_callees.insert(*pred_id);
+                let pred_fn = &funcs[pred_id.0];
+                let param_ty = pred_fn.locals[pred_fn.params[0].0].ty;
+                if param_ty.is_composite() {
+                    if let Some(gid) = extract_global_root(scrutinee) {
+                        out.direct_reads.insert(gid);
+                        out.borrow_sites
+                            .push((*pred_id, gid, false, scrutinee.span));
+                    }
+                }
+            }
+            _ => {}
+        }
+        collect_block_globals(&arm.body, funcs, out);
+        if let Some(res) = &arm.result {
+            collect_expr_globals(res, funcs, out);
+        }
+    }
+}
+
+fn collect_block_globals(block: &TypedBlock, funcs: &[TypedFunc], out: &mut FuncGlobalSummary) {
+    for stmt in &block.stmts {
+        match stmt {
+            TypedStmt::Assign { target, value } => {
+                if target.is_global {
+                    out.direct_writes.insert(target.root);
+                }
+                collect_expr_globals(value, funcs, out);
+            }
+            TypedStmt::If {
+                cond,
+                then_block,
+                else_block,
+            } => {
+                collect_expr_globals(cond, funcs, out);
+                collect_block_globals(then_block, funcs, out);
+                if let Some(eb) = else_block {
+                    collect_block_globals(eb, funcs, out);
+                }
+            }
+            TypedStmt::While { cond, body } => {
+                collect_expr_globals(cond, funcs, out);
+                collect_block_globals(body, funcs, out);
+            }
+            TypedStmt::Loop { body } => collect_block_globals(body, funcs, out),
+            TypedStmt::Match { scrutinee, arms } => {
+                collect_match_globals(scrutinee, arms, funcs, out);
+            }
+            TypedStmt::Return { value: Some(v) } | TypedStmt::Expr(v) => {
+                collect_expr_globals(v, funcs, out);
+            }
+            TypedStmt::Break | TypedStmt::Continue | TypedStmt::Return { value: None } => {}
+        }
+    }
+}
+
+/// Rejects global borrows whose callee (directly or transitively) accesses the same global directly,
+/// preserving §5.2 exclusive mutable borrow guarantees across global aliasing.
+fn verify_global_borrow_exclusivity(
+    funcs: &[TypedFunc],
+    globals: &[TypedGlobal],
+) -> Result<(), CompileError> {
+    let n = funcs.len();
+    let mut summaries: Vec<FuncGlobalSummary> = Vec::with_capacity(n);
+    for f in funcs {
+        let mut s = FuncGlobalSummary::default();
+        collect_block_globals(&f.body, funcs, &mut s);
+        summaries.push(s);
+    }
+
+    let mut trans_reads: Vec<HashSet<VarId>> = vec![HashSet::new(); n];
+    let mut trans_writes: Vec<HashSet<VarId>> = vec![HashSet::new(); n];
+    for root_id in 0..n {
+        let mut visited = vec![false; n];
+        let mut stack = vec![root_id];
+        visited[root_id] = true;
+        while let Some(cur) = stack.pop() {
+            trans_reads[root_id].extend(&summaries[cur].direct_reads);
+            trans_writes[root_id].extend(&summaries[cur].direct_writes);
+            for &callee in &summaries[cur].direct_callees {
+                if !visited[callee.0] {
+                    visited[callee.0] = true;
+                    stack.push(callee.0);
+                }
+            }
+        }
+    }
+
+    for summary in &summaries {
+        for &(callee_id, gid, is_var_borrow, span) in &summary.borrow_sites {
+            let gname = &globals[gid.0].name;
+            if is_var_borrow {
+                if trans_reads[callee_id.0].contains(&gid)
+                    || trans_writes[callee_id.0].contains(&gid)
+                {
+                    return Err(CompileError::new(
+                        span,
+                        format!(
+                            "cannot pass global '{gname}' as mutable `var` borrow while callee accesses '{gname}' directly"
+                        ),
+                    ));
+                }
+            } else if trans_writes[callee_id.0].contains(&gid) {
+                return Err(CompileError::new(
+                    span,
+                    format!(
+                        "cannot borrow global '{gname}' while callee mutates '{gname}' directly"
+                    ),
+                ));
+            }
+        }
+    }
+
+    Ok(())
 }

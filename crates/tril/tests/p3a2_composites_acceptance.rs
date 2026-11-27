@@ -398,8 +398,102 @@ fn rejects_a2_cycle_borrow_mutability_match_and_header_errors() {
         "struct P { val x: i27, val y: i27 }\nfunc main() -> i27 { val p: P = P { x: 1, x: 2, y: 3 }; return p.x }",
         // Control header struct literal without parentheses rejected
         "struct P { val x: i27 }\nfunc main() -> i27 { if P { x: 1 }.x == 1 { return 1 }; return 0 }",
+        // Global initializer cannot use `match` predicates (indirect uninitialized global read)
+        "func get_ready(n: i27) -> bool { return ready }\nval seen: bool = match 1 { get_ready -> true, _ -> false }\nval ready: bool = true\nfunc main() -> i27 { return 0 }",
+        // Global initializer cannot use `match` enum bindings (no local frame in global init)
+        "enum Value { Number(val n: i27), Empty }\nval res: i27 = match Value.Number(42) { Value.Number(n) -> n, Value.Empty -> 0 }\nfunc main() -> i27 { return res }",
+        // Global `var` borrow cannot alias direct global write in callee (`update(g)`)
+        "var g: i27 = 10\nfunc update(var x: i27) -> unit { x = 20; g = 30 }\nfunc main() -> i27 { update(g); return g }",
+        // Global `var` borrow cannot alias transitive read of `g` in helper
+        "var g: i27 = 10\nfunc peek() -> i27 { return g }\nfunc update(var x: i27) -> unit { x = peek() + 1 }\nfunc main() -> i27 { update(g); return g }",
+        // Global composite `val` borrow cannot alias direct global mutation in callee
+        "struct Boxed { var v: i27 }\nvar g_box: Boxed = Boxed { v: 1 }\nfunc clash(b: Boxed) -> i27 { g_box = Boxed { v: 9 }; return b.v }\nfunc main() -> i27 { return clash(g_box) }",
     ];
     for bad in invalid_cases {
         assert!(tril::check(bad).is_err(), "expected error for:\n{bad}");
     }
+}
+
+#[test]
+fn match_predicate_side_effects_and_combined_stack_probing() {
+    let pred_effects = "
+        enum Tag { One, Two }
+
+        var g: i27 = 1
+        var g_alias: i27 = 10
+        val K_MATCH: i27 = match Tag.One {
+            Tag.One -> 5
+            _ -> 0
+        }
+
+        func change(n: i27) -> bool {
+            g = 9
+            return true
+        }
+
+        func pred_reads_alias(n: i27) -> bool {
+            return g_alias == 10
+        }
+
+        func main() -> i27 {
+            // `g` must be read (=1) BEFORE `change(0)` mutates `g = 9`, yielding 1 + 2 = 3 (not 11).
+            val lhs_pinned: i27 = g + (match 0 { change -> 2, _ -> 0 })
+            // `g_alias = (1 + 2) + match ...` must NOT overwrite `g_alias` before `pred_reads_alias` runs.
+            g_alias = (1 + 2) + (match 0 { pred_reads_alias -> 4, _ -> 100 })
+            // 3 + 7 + 5 = 15
+            return lhs_pinned + g_alias + K_MATCH
+        }
+    ";
+    let (code, state, vm, _) = run_tril(pred_effects);
+    assert_eq!(state, ExecState::Halted);
+    assert!(!vm.any_faulted());
+    assert_eq!(code, 15);
+
+    // Combined span: frame_locals (~3,700T < 4,096) + child io_size (~621T < 4,096) > 4,096T
+    // MUST emit a continuous probe at [FP-4096] before writing child arguments.
+    let combined_span = "
+        struct Chunk270 {
+            val a0: i27, val a1: i27, val a2: i27, val a3: i27, val a4: i27,
+            val a5: i27, val a6: i27, val a7: i27, val a8: i27, val a9: i27,
+        }
+        struct Frame3510 {
+            val c0: Chunk270, val c1: Chunk270, val c2: Chunk270, val c3: Chunk270,
+            val c4: Chunk270, val c5: Chunk270, val c6: Chunk270, val c7: Chunk270,
+            val c8: Chunk270, val c9: Chunk270, val c10: Chunk270, val c11: Chunk270,
+            val c12: Chunk270,
+        }
+        func make_c(v: i27) -> Chunk270 {
+            return Chunk270 { a0: v, a1: 0, a2: 0, a3: 0, a4: 0, a5: 0, a6: 0, a7: 0, a8: 0, a9: 0 }
+        }
+        func many_args(
+            a0: i27, a1: i27, a2: i27, a3: i27, a4: i27,
+            a5: i27, a6: i27, a7: i27, a8: i27, a9: i27,
+            b0: i27, b1: i27, b2: i27, b3: i27, b4: i27,
+            b5: i27, b6: i27, b7: i27, b8: i27, b9: i27
+        ) -> i27 {
+            return a0 + b9
+        }
+        func combined(flag: bool) -> i27 {
+            if flag {
+                val c: Chunk270 = make_c(0)
+                val f: Frame3510 = Frame3510 {
+                    c0: c, c1: c, c2: c, c3: c, c4: c, c5: c, c6: c,
+                    c7: c, c8: c, c9: c, c10: c, c11: c, c12: c,
+                }
+                return f.c0.a0
+            }
+            return many_args(1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 41)
+        }
+        func main() -> i27 {
+            return combined(false)
+        }
+    ";
+    let (code2, state2, vm2, tasm2) = run_tril(combined_span);
+    assert_eq!(state2, ExecState::Halted);
+    assert!(!vm2.any_faulted());
+    assert_eq!(code2, 42);
+    assert!(
+        tasm2.contains("FILL.1 [FP-4096], 0, 1"),
+        "expected continuous combined-span probe at [FP-4096]:\n{tasm2}"
+    );
 }

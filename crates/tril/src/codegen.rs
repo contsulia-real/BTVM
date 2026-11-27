@@ -313,7 +313,7 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_stack_probe_range(&mut self, start_neg: i64, end_neg: i64) {
-        if end_neg <= start_neg {
+        if end_neg < start_neg {
             return;
         }
         let mut off = start_neg;
@@ -327,19 +327,22 @@ impl<'a> Emitter<'a> {
     fn emit_func(&mut self, func: &MirFunc) {
         writeln!(self.code, "__fn_{}:", func.symbol).unwrap();
         let frame_locals = func.locals_trits + CODEGEN_SCRATCH_TRITS;
-        if frame_locals > GUARD_TRITS {
+        let probed_to = if frame_locals >= GUARD_TRITS {
             self.emit_stack_probe_range(GUARD_TRITS, frame_locals);
-        }
+            frame_locals
+        } else {
+            0
+        };
         for (idx, bb) in func.blocks.iter().enumerate() {
             writeln!(self.code, "__fn_{}_bb{idx}:", func.symbol).unwrap();
             for stmt in &bb.stmts {
-                self.emit_stmt(func, frame_locals, stmt);
+                self.emit_stmt(func, frame_locals, probed_to, stmt);
             }
             self.emit_term(func, &bb.term);
         }
     }
 
-    fn emit_stmt(&mut self, func: &MirFunc, frame_locals: i64, stmt: &MirStmt) {
+    fn emit_stmt(&mut self, func: &MirFunc, frame_locals: i64, probed_to: i64, stmt: &MirStmt) {
         match stmt {
             MirStmt::ConstInt { dst, value } => {
                 let w = self.mir.types.width_trits(dst.ty);
@@ -476,9 +479,10 @@ impl<'a> Emitter<'a> {
             } => {
                 let callee = &self.mir.funcs[callee_id.0];
                 let child_fp_neg = frame_locals + callee.io_size;
-                // 0. Guard-aware stack probe before writing child interface area (§7).
-                if callee.io_size > GUARD_TRITS {
-                    self.emit_stack_probe_range(frame_locals + GUARD_TRITS, child_fp_neg);
+                // 0. Guard-aware continuous stack probe across frame_locals + child interface (§7).
+                let first_probe = probed_to + GUARD_TRITS;
+                if child_fp_neg >= first_probe {
+                    self.emit_stack_probe_range(first_probe, child_fp_neg);
                 }
                 // 1. Store caller's FP into callee's `[child_FP + 27]` slot.
                 writeln!(self.code, "    GETFP {}", fp_offset(-(child_fp_neg - 27))).unwrap();
