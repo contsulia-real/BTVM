@@ -156,8 +156,29 @@ pub enum CallArg {
 }
 
 #[derive(Clone, Debug)]
+pub enum MirAsmPart {
+    Raw(String),
+    PlaceAddr(Place),
+    IndirectPtrPlace(Place),
+}
+
+#[derive(Clone, Debug)]
 pub enum MirStmt {
     LifetimeStart(LocalId),
+    AddrOf {
+        dst: Place,
+        src: Place,
+    },
+    PtrOffset {
+        dst: Place,
+        ptr: Place,
+        count: Place,
+        stride_trits: u32,
+    },
+    AsmBlock {
+        parts: Vec<MirAsmPart>,
+        touched_places: Vec<Place>,
+    },
     BoundsCheck {
         index: Place,
         len: u32,

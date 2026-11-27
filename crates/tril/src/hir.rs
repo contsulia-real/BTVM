@@ -1,4 +1,4 @@
-//! Typed High-level IR (HIR) for Tril v0.1 (P3-A3: vectors, indexing, TCIM reductions).
+//! Typed High-level IR (HIR) for Tril v0.1 (P3-A4a: ownership, move/drop, pointers, unsafe/asm).
 
 use btvm::btf::DecodedFloat;
 
@@ -37,6 +37,7 @@ pub struct TypedVar {
     pub ty: Type,
     pub is_var: bool,
     pub is_param: bool,
+    pub is_move_param: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -52,10 +53,11 @@ pub struct TypedFunc {
 
 #[derive(Clone, Debug)]
 pub struct TypedBlock {
+    pub owned_locals: Vec<VarId>,
     pub stmts: Vec<TypedStmt>,
 }
 
-/// Storage projection step from a root variable or global.
+/// Storage projection step from a root variable, global, or dereferenced pointer.
 #[derive(Clone, Debug)]
 pub enum TypedPlaceStep {
     StaticOffset(u32),
@@ -66,13 +68,30 @@ pub enum TypedPlaceStep {
     },
 }
 
-/// Addressed storage target for assignments and `var` borrows.
+#[derive(Clone, Debug)]
+pub enum TypedPlaceRoot {
+    Var { id: VarId, is_global: bool },
+    Deref(Box<TypedExpr>),
+}
+
+/// Addressed storage target for assignments and `var` / `ptr_of` borrows.
 #[derive(Clone, Debug)]
 pub struct TypedPlace {
-    pub root: VarId,
-    pub is_global: bool,
+    pub root: TypedPlaceRoot,
     pub steps: Vec<TypedPlaceStep>,
     pub ty: Type,
+}
+
+#[derive(Clone, Debug)]
+pub enum TypedAsmPart {
+    Raw(String),
+    Slot {
+        root: VarId,
+        is_global: bool,
+        field_offset: i64,
+        double_deref: bool,
+        extra_trit_offset: i64,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -98,8 +117,13 @@ pub enum TypedStmt {
     Loop {
         body: TypedBlock,
     },
+    Unsafe(TypedBlock),
+    Asm {
+        parts: Vec<TypedAsmPart>,
+    },
     Match {
         scrutinee: TypedExpr,
+        consumes_scrutinee: bool,
         arms: Vec<TypedMatchArm>,
     },
     Break,
@@ -128,14 +152,15 @@ pub enum TypedPattern {
     EnumVariant {
         enum_id: EnumId,
         variant_idx: usize,
-        /// `(payload_field_offset_from_enum_base, local_var_id, field_ty)`
-        bindings: Vec<(u32, VarId, Type)>,
+        /// `(payload_field_offset_from_enum_base, local_var_id, field_ty, is_unbound_wildcard)`
+        bindings: Vec<(u32, Option<VarId>, Type)>,
     },
 }
 
 #[derive(Clone, Debug)]
 pub struct TypedMatchArm {
     pub pattern: TypedPattern,
+    pub pattern_owned_locals: Vec<VarId>,
     pub body: TypedBlock,
     pub result: Option<TypedExpr>,
 }
@@ -153,9 +178,34 @@ pub enum TypedExprKind {
     TritConst(i8),
     BoolConst(bool),
     FloatConst(DecodedFloat),
+    NullPtr,
     Var {
         id: VarId,
         is_global: bool,
+    },
+    Move {
+        id: VarId,
+    },
+    Deref {
+        ptr: Box<TypedExpr>,
+    },
+    PtrOf {
+        place: TypedPlace,
+    },
+    PtrOffset {
+        ptr: Box<TypedExpr>,
+        count: Box<TypedExpr>,
+        elem_width_trits: u32,
+    },
+    PtrAddr {
+        ptr: Box<TypedExpr>,
+    },
+    PtrIsNull {
+        ptr: Box<TypedExpr>,
+    },
+    UnsafeBlock {
+        block: TypedBlock,
+        val: Option<Box<TypedExpr>>,
     },
     FieldAccess {
         base: Box<TypedExpr>,
@@ -244,6 +294,7 @@ pub enum TypedExprKind {
     },
     MatchExpr {
         scrutinee: Box<TypedExpr>,
+        consumes_scrutinee: bool,
         arms: Vec<TypedMatchArm>,
     },
 }

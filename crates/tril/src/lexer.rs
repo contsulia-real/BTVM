@@ -23,6 +23,7 @@ pub enum Kw {
     Continue,
     Return,
     Use,
+    Pub,
     Const,
     Move,
     Unsafe,
@@ -52,6 +53,7 @@ pub enum TokenKind {
     TritLit { raw: String, single_trit: bool },
     FloatLit(String),
     StringLit(String),
+    AsmBody(String),
     Kw(Kw),
     LParen,
     RParen,
@@ -119,6 +121,7 @@ fn keyword_of(ident: &str) -> Option<Kw> {
         "continue" => Some(Kw::Continue),
         "return" => Some(Kw::Return),
         "use" => Some(Kw::Use),
+        "pub" => Some(Kw::Pub),
         "const" => Some(Kw::Const),
         "move" => Some(Kw::Move),
         "unsafe" => Some(Kw::Unsafe),
@@ -481,7 +484,8 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
                 col += 1;
             }
             let ident = src[start..i].to_string();
-            let kind = match keyword_of(&ident) {
+            let kw_opt = keyword_of(&ident);
+            let kind = match kw_opt {
                 Some(kw) => TokenKind::Kw(kw),
                 None => TokenKind::Ident(ident),
             };
@@ -489,6 +493,106 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
                 kind,
                 span: Span::new(start, i, start_line, start_col),
             });
+            if kw_opt == Some(Kw::Asm) {
+                let mut look_i = i;
+                let mut look_line = line;
+                let mut look_col = col;
+                while look_i < bytes.len() {
+                    let ch = bytes[look_i];
+                    if matches!(ch, b' ' | b'\t' | b'\r' | b'\n') {
+                        advance_char(&mut look_i, &mut look_line, &mut look_col);
+                    } else if ch == b'/' && bytes.get(look_i + 1) == Some(&b'/') {
+                        while look_i < bytes.len() && bytes[look_i] != b'\n' {
+                            advance_char(&mut look_i, &mut look_line, &mut look_col);
+                        }
+                    } else if ch == b'/' && bytes.get(look_i + 1) == Some(&b'*') {
+                        advance_char(&mut look_i, &mut look_line, &mut look_col);
+                        advance_char(&mut look_i, &mut look_line, &mut look_col);
+                        while look_i < bytes.len() {
+                            if bytes[look_i] == b'*' && bytes.get(look_i + 1) == Some(&b'/') {
+                                advance_char(&mut look_i, &mut look_line, &mut look_col);
+                                advance_char(&mut look_i, &mut look_line, &mut look_col);
+                                break;
+                            }
+                            advance_char(&mut look_i, &mut look_line, &mut look_col);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if bytes.get(look_i) == Some(&b'{') {
+                    let body_start = look_i;
+                    let body_line = look_line;
+                    let body_col = look_col;
+                    i = look_i;
+                    line = look_line;
+                    col = look_col;
+                    advance_char(&mut i, &mut line, &mut col); // consume '{'
+                    let raw_start = i;
+                    let mut raw_end = i;
+                    let mut depth = 1usize;
+                    let mut closed = false;
+                    while i < bytes.len() {
+                        let ch = bytes[i];
+                        if ch == b'"' {
+                            advance_char(&mut i, &mut line, &mut col);
+                            while i < bytes.len() {
+                                let sc = bytes[i];
+                                if sc == b'\\' {
+                                    advance_char(&mut i, &mut line, &mut col);
+                                    advance_char(&mut i, &mut line, &mut col);
+                                } else if sc == b'"' {
+                                    advance_char(&mut i, &mut line, &mut col);
+                                    break;
+                                } else if sc == b'\n' {
+                                    break;
+                                } else {
+                                    advance_char(&mut i, &mut line, &mut col);
+                                }
+                            }
+                        } else if ch == b';' || (ch == b'/' && bytes.get(i + 1) == Some(&b'/')) {
+                            while i < bytes.len() && bytes[i] != b'\n' {
+                                advance_char(&mut i, &mut line, &mut col);
+                            }
+                        } else if ch == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                            advance_char(&mut i, &mut line, &mut col);
+                            advance_char(&mut i, &mut line, &mut col);
+                            while i < bytes.len() {
+                                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                                    advance_char(&mut i, &mut line, &mut col);
+                                    advance_char(&mut i, &mut line, &mut col);
+                                    break;
+                                }
+                                advance_char(&mut i, &mut line, &mut col);
+                            }
+                        } else if ch == b'{' {
+                            depth += 1;
+                            advance_char(&mut i, &mut line, &mut col);
+                        } else if ch == b'}' {
+                            depth -= 1;
+                            if depth == 0 {
+                                raw_end = i;
+                                advance_char(&mut i, &mut line, &mut col);
+                                closed = true;
+                                break;
+                            }
+                            advance_char(&mut i, &mut line, &mut col);
+                        } else {
+                            advance_char(&mut i, &mut line, &mut col);
+                        }
+                    }
+                    if !closed {
+                        return Err(CompileError::new(
+                            Span::new(body_start, i, body_line, body_col),
+                            "unterminated asm block",
+                        ));
+                    }
+                    tokens.push(Token {
+                        kind: TokenKind::AsmBody(src[raw_start..raw_end].to_string()),
+                        span: Span::new(body_start, i, body_line, body_col),
+                    });
+                }
+            }
             continue;
         }
 
@@ -604,5 +708,19 @@ mod tests {
         assert!(tokenize("0t+__0").is_err());
         assert!(tokenize("'bad\\q'").is_err());
         assert!(tokenize("'line\nbreak'").is_err());
+    }
+
+    #[test]
+    fn lexes_pub_keyword_and_raw_asm_block() {
+        let toks = tokenize(
+            "pub func f() -> unit { unsafe { asm { ADD.27 [x], [a], [b], 1 ; } comment\n SYSCALL [resp], [req] } }",
+        )
+        .unwrap();
+        assert!(matches!(toks[0].kind, TokenKind::Kw(Kw::Pub)));
+        assert!(toks.iter().any(|t| matches!(
+            &t.kind,
+            TokenKind::AsmBody(raw) if raw.contains("ADD.27 [x]") && raw.contains("SYSCALL [resp]")
+        )));
+        assert!(tokenize("asm { ADD.27 [x], [a], [b], 1").is_err());
     }
 }

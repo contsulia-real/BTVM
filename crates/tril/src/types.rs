@@ -15,6 +15,9 @@ pub struct EnumId(pub usize);
 pub struct VecId(pub usize);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct PtrId(pub usize);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Type {
     Trit,
     Bool,
@@ -27,6 +30,15 @@ pub enum Type {
     Struct(StructId),
     Enum(EnumId),
     Vec(VecId),
+    Ptr(PtrId),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PtrDef {
+    pub id: PtrId,
+    pub elem: Type,
+    pub is_var: bool,
+    pub nullable: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -40,6 +52,7 @@ pub struct VecDef {
 
 #[derive(Clone, Debug)]
 pub struct FieldDef {
+    pub is_pub: bool,
     pub name: String,
     pub ty: Type,
     pub is_var: bool,
@@ -50,9 +63,12 @@ pub struct FieldDef {
 #[derive(Clone, Debug)]
 pub struct StructDef {
     pub id: StructId,
+    pub owner_mod: usize,
+    pub is_pub: bool,
     pub name: String,
     pub fields: Vec<FieldDef>,
     pub width_trits: u32,
+    pub drop_fn: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -66,6 +82,8 @@ pub struct EnumVariantDef {
 #[derive(Clone, Debug)]
 pub struct EnumDef {
     pub id: EnumId,
+    pub owner_mod: usize,
+    pub is_pub: bool,
     pub name: String,
     pub tag_ty: Type,
     pub payload_offset_trits: u32,
@@ -79,7 +97,9 @@ pub struct TypeRegistry {
     pub structs: Vec<StructDef>,
     pub enums: Vec<EnumDef>,
     pub vecs: Vec<VecDef>,
+    pub ptrs: Vec<PtrDef>,
     vec_intern: HashMap<(Type, u32), VecId>,
+    ptr_intern: HashMap<(Type, bool, bool), PtrId>,
 }
 
 impl TypeRegistry {
@@ -132,11 +152,93 @@ impl TypeRegistry {
         Ok(id)
     }
 
+    pub fn ptr_def(&self, id: PtrId) -> &PtrDef {
+        &self.ptrs[id.0]
+    }
+
+    pub fn intern_ptr(&mut self, elem: Type, is_var: bool, nullable: bool) -> PtrId {
+        if let Some(&id) = self.ptr_intern.get(&(elem, is_var, nullable)) {
+            return id;
+        }
+        let id = PtrId(self.ptrs.len());
+        self.ptrs.push(PtrDef {
+            id,
+            elem,
+            is_var,
+            nullable,
+        });
+        self.ptr_intern.insert((elem, is_var, nullable), id);
+        id
+    }
+
+    pub fn is_move(&self, ty: Type) -> bool {
+        match ty {
+            Type::Struct(sid) => {
+                let st = &self.structs[sid.0];
+                st.drop_fn.is_some() || st.fields.iter().any(|f| self.is_move(f.ty))
+            }
+            Type::Enum(eid) => self.enums[eid.0]
+                .variants
+                .iter()
+                .any(|v| v.fields.iter().any(|f| self.is_move(f.ty))),
+            Type::Vec(vid) => {
+                let v = &self.vecs[vid.0];
+                v.len > 0 && self.is_move(v.elem)
+            }
+            _ => false,
+        }
+    }
+
+    pub fn needs_drop(&self, ty: Type) -> bool {
+        self.is_move(ty)
+    }
+
+    pub fn can_implicit_widen(&self, from: Type, to: Type) -> bool {
+        if from == to {
+            return true;
+        }
+        if let (Type::Ptr(a), Type::Ptr(b)) = (from, to) {
+            let pa = &self.ptrs[a.0];
+            let pb = &self.ptrs[b.0];
+            return pa.elem == pb.elem
+                && (!pa.nullable || pb.nullable)
+                && (pa.is_var || !pb.is_var);
+        }
+        from.can_implicit_widen(to)
+    }
+
+    pub fn unify_branch(&self, a: Type, b: Type) -> Option<Type> {
+        if a == b {
+            return Some(a);
+        }
+        if let (Type::Ptr(pa_id), Type::Ptr(pb_id)) = (a, b) {
+            let pa = &self.ptrs[pa_id.0];
+            let pb = &self.ptrs[pb_id.0];
+            if pa.elem == pb.elem {
+                if self.can_implicit_widen(a, b) {
+                    return Some(b);
+                }
+                if self.can_implicit_widen(b, a) {
+                    return Some(a);
+                }
+                // `var ptr<T>` + `ptr<T>?` => `ptr<T>?`
+                let is_var = pa.is_var && pb.is_var;
+                let nullable = pa.nullable || pb.nullable;
+                if let Some(&pid) = self.ptr_intern.get(&(pa.elem, is_var, nullable)) {
+                    return Some(Type::Ptr(pid));
+                }
+            }
+            return None;
+        }
+        a.unify_branch(b)
+    }
+
     pub fn width_trits(&self, ty: Type) -> u32 {
         match ty {
             Type::Struct(id) => self.structs[id.0].width_trits,
             Type::Enum(id) => self.enums[id.0].width_trits,
             Type::Vec(id) => self.vecs[id.0].width_trits,
+            Type::Ptr(_) => 27,
             _ => ty.width_trits(),
         }
     }
@@ -148,6 +250,18 @@ impl TypeRegistry {
             Type::Vec(id) => {
                 let v = &self.vecs[id.0];
                 format!("vec<{}, {}>", self.type_name(v.elem), v.len)
+            }
+            Type::Ptr(id) => {
+                let p = &self.ptrs[id.0];
+                let mut s = if p.is_var {
+                    format!("var ptr<{}>", self.type_name(p.elem))
+                } else {
+                    format!("ptr<{}>", self.type_name(p.elem))
+                };
+                if p.nullable {
+                    s.push('?');
+                }
+                s
             }
             _ => ty.name().to_string(),
         }
@@ -205,6 +319,7 @@ impl Type {
             Self::Struct(_) => "<struct>",
             Self::Enum(_) => "<enum>",
             Self::Vec(_) => "<vec>",
+            Self::Ptr(_) => "<ptr>",
         }
     }
 
@@ -218,7 +333,7 @@ impl Type {
             Self::Trit | Self::Bool => 1,
             Self::I3 => 3,
             Self::I9 => 9,
-            Self::I27 | Self::F27 => 27,
+            Self::I27 | Self::F27 | Self::Ptr(_) => 27,
             Self::F54 => 54,
             Self::Unit => 0,
             Self::Struct(_) | Self::Enum(_) | Self::Vec(_) => 0,

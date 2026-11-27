@@ -4,6 +4,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
+use std::path::Path;
 use std::process;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -53,12 +54,9 @@ where
                 let _ = writeln!(err, "{}", usage());
                 return 2;
             };
-            let Ok(src) = fs::read_to_string(&path) else {
-                let _ = writeln!(err, "tric: failed to read '{}'", path.to_string_lossy());
-                return 1;
-            };
+            let in_file = Path::new(&path);
             match emit {
-                EmitKind::Mir => match tril::compile_to_mir(&src) {
+                EmitKind::Mir => match tril::compile_file_to_mir(in_file) {
                     Ok(mir) => {
                         let _ = write!(out, "{mir}");
                         0
@@ -68,7 +66,7 @@ where
                         1
                     }
                 },
-                _ => match tril::check(&src) {
+                _ => match tril::check_file(in_file) {
                     Ok(_) => 0,
                     Err(e) => {
                         let _ = writeln!(err, "compile error: {e}");
@@ -113,19 +111,16 @@ where
                 let _ = writeln!(err, "{}", usage());
                 return 2;
             };
-            let Ok(src) = fs::read_to_string(&in_path) else {
-                let _ = writeln!(err, "tric: failed to read '{}'", in_path.to_string_lossy());
-                return 1;
-            };
+            let in_file = Path::new(&in_path);
             match emit {
-                EmitKind::Mir => match tril::compile_to_mir(&src) {
+                EmitKind::Mir => match tril::compile_file_to_mir(in_file) {
                     Ok(mir) => write_or_stdout(output, format!("{mir}").as_bytes(), out, err),
                     Err(e) => {
                         let _ = writeln!(err, "compile error: {e}");
                         1
                     }
                 },
-                EmitKind::Tasm => match tril::compile_to_tasm(&src) {
+                EmitKind::Tasm => match tril::compile_file_to_tasm(in_file) {
                     Ok(tasm) => write_or_stdout(output, tasm.as_bytes(), out, err),
                     Err(e) => {
                         let _ = writeln!(err, "compile error: {e}");
@@ -137,7 +132,7 @@ where
                         let _ = writeln!(err, "tric build: missing -o <output.tef>");
                         return 2;
                     };
-                    match tril::compile_to_tef_bytes(&src) {
+                    match tril::compile_file_to_tef_bytes(in_file) {
                         Ok(bytes) => match fs::write(&out_path, bytes) {
                             Ok(()) => 0,
                             Err(e) => {

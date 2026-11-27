@@ -1,4 +1,4 @@
-//! Abstract Syntax Tree for Tril v0.1 (P3-A2: scalars, composites, methods, patterns).
+//! Abstract Syntax Tree for Tril v0.1 (P3-A4: modules, visibility, ownership, pointers, asm).
 
 use crate::span::Span;
 
@@ -9,16 +9,46 @@ pub struct Program {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TopItem {
+    Use(UseDecl),
     Func(FuncDecl),
     Binding(BindingStmt),
     Struct(StructDecl),
     Enum(EnumDecl),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UseGroupItem {
+    pub name: String,
+    pub alias: Option<String>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UseKind {
+    Path { alias: Option<String> },
+    Group(Vec<UseGroupItem>),
+    Glob,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UseDecl {
+    pub is_pub: bool,
+    pub path: Vec<String>,
+    pub kind: UseKind,
+    pub span: Span,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mutability {
     Val,
     Var,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParamMode {
+    Val,
+    Var,
+    Move,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,15 +59,26 @@ pub enum TypeArg {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TypeRef {
-    pub name: String,
+    pub is_var_ptr: bool,
+    pub path: Vec<String>,
     pub generics: Vec<TypeArg>,
     pub nullable: bool,
     pub span: Span,
 }
 
+impl TypeRef {
+    pub fn single_name(&self) -> Option<&str> {
+        if self.path.len() == 1 {
+            Some(self.path[0].as_str())
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Param {
-    pub is_var: bool,
+    pub mode: ParamMode,
     pub name: String,
     pub ty: TypeRef,
     pub span: Span,
@@ -47,13 +88,15 @@ pub struct Param {
 pub enum SelfParam {
     Val,
     Var,
+    Move,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FuncDecl {
+    pub is_pub: bool,
     pub self_param: Option<SelfParam>,
     pub name: String,
-    pub receiver: Option<String>,
+    pub receiver: Option<Vec<String>>,
     pub params: Vec<Param>,
     pub return_type: TypeRef,
     pub body: Block,
@@ -62,6 +105,7 @@ pub struct FuncDecl {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FieldDecl {
+    pub is_pub: bool,
     pub mutability: Mutability,
     pub name: String,
     pub ty: TypeRef,
@@ -70,6 +114,7 @@ pub struct FieldDecl {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StructDecl {
+    pub is_pub: bool,
     pub name: String,
     pub fields: Vec<FieldDecl>,
     pub methods: Vec<FuncDecl>,
@@ -85,6 +130,7 @@ pub struct EnumVariantDecl {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnumDecl {
+    pub is_pub: bool,
     pub name: String,
     pub variants: Vec<EnumVariantDecl>,
     pub span: Span,
@@ -98,10 +144,17 @@ pub struct Block {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BindingStmt {
+    pub is_pub: bool,
     pub mutability: Mutability,
     pub name: String,
     pub ty: Option<TypeRef>,
     pub init: Option<Expr>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AsmBlock {
+    pub raw: String,
     pub span: Span,
 }
 
@@ -122,8 +175,14 @@ pub enum AssignStep {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AssignRoot {
+    Ident(String),
+    Deref(Box<Expr>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssignTarget {
-    pub base: String,
+    pub root: AssignRoot,
     pub steps: Vec<AssignStep>,
     pub span: Span,
 }
@@ -153,6 +212,11 @@ pub enum Stmt {
         body: Block,
         span: Span,
     },
+    Unsafe {
+        body: Block,
+        span: Span,
+    },
+    Asm(AsmBlock),
     Match(MatchNode),
     Break(Span),
     Continue(Span),
@@ -213,10 +277,10 @@ pub enum Pattern {
         name: String,
         span: Span,
     },
-    EnumVariant {
-        enum_name: String,
-        variant: String,
+    Path {
+        path: Vec<String>,
         bindings: Vec<PatternBinding>,
+        has_parens: bool,
         span: Span,
     },
 }
@@ -232,6 +296,7 @@ pub enum UnaryOp {
     Neg,
     NotBool,
     NotTrit,
+    Deref,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -279,9 +344,11 @@ pub enum ExprKind {
     StringLit(String),
     NullLit,
     StructLit {
-        type_name: String,
+        type_path: Vec<String>,
         fields: Vec<(String, Expr, Span)>,
     },
+    Move(Box<Expr>),
+    UnsafeBlock(Block),
     VecLit(Vec<Expr>),
     VecRepeat {
         value: Box<Expr>,

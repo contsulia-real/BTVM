@@ -9,25 +9,72 @@ pub mod hir;
 pub mod lexer;
 pub mod lower;
 pub mod mir;
+pub mod module;
 pub mod parser;
 pub mod span;
 pub mod types;
+
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use btvm::tef::TefProgram;
 
 use crate::diag::CompileError;
 use crate::mir::MirProgram;
 
-/// Parses and type-checks a Tril source file without emitting MIR or TASM.
+/// Parses and type-checks a single Tril source file without external modules.
 pub fn check(source: &str) -> Result<hir::TypedProgram, CompileError> {
-    let tokens = lexer::tokenize(source)?;
-    let ast = parser::parse(tokens)?;
-    check::check_program(&ast)
+    let graph = module::load_program(source, None, &module::EmptyModuleSource)?;
+    check::check_loaded_graph(&graph)
+}
+
+/// Parses and type-checks a multi-module Tril program from in-memory modules.
+pub fn check_modules(
+    entry_src: &str,
+    modules: &[(&str, &str)],
+) -> Result<hir::TypedProgram, CompileError> {
+    let source = module::MemoryModuleSource::from_pairs(modules);
+    let graph = module::load_program(entry_src, None, &source)?;
+    check::check_loaded_graph(&graph)
+}
+
+/// Parses and type-checks a Tril entry file and its imported module DAG on disk.
+pub fn check_file(entry_path: &Path) -> Result<hir::TypedProgram, CompileError> {
+    let entry_src = fs::read_to_string(entry_path).map_err(|e| {
+        CompileError::new(
+            span::Span::default(),
+            format!("failed to read '{}': {e}", entry_path.display()),
+        )
+    })?;
+    let root_dir = entry_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let stem = entry_path.file_stem().and_then(|s| s.to_str());
+    let fs_source = module::FsModuleSource { root_dir };
+    let graph = module::load_program(&entry_src, stem, &fs_source)?;
+    check::check_loaded_graph(&graph)
 }
 
 /// Compiles Tril source code through Place-based TCIM-MIR.
 pub fn compile_to_mir(source: &str) -> Result<MirProgram, CompileError> {
     let typed = check(source)?;
+    Ok(lower::lower_program(&typed))
+}
+
+/// Compiles multi-module in-memory Tril sources through Place-based TCIM-MIR.
+pub fn compile_modules_to_mir(
+    entry_src: &str,
+    modules: &[(&str, &str)],
+) -> Result<MirProgram, CompileError> {
+    let typed = check_modules(entry_src, modules)?;
+    Ok(lower::lower_program(&typed))
+}
+
+/// Compiles a Tril file and its imported modules through Place-based TCIM-MIR.
+pub fn compile_file_to_mir(entry_path: &Path) -> Result<MirProgram, CompileError> {
+    let typed = check_file(entry_path)?;
     Ok(lower::lower_program(&typed))
 }
 
@@ -37,10 +84,23 @@ pub fn compile_to_tasm(source: &str) -> Result<String, CompileError> {
     Ok(codegen::emit_tasm(&mir))
 }
 
-/// Compiles Tril source code to an executable in-memory TEF program image.
-pub fn compile_to_tef(source: &str) -> Result<TefProgram, CompileError> {
-    let tasm = compile_to_tasm(source)?;
-    btvm::assembler::assemble(&tasm).map_err(|err| {
+/// Compiles multi-module in-memory Tril sources to readable BTVM TASM assembly text.
+pub fn compile_modules_to_tasm(
+    entry_src: &str,
+    modules: &[(&str, &str)],
+) -> Result<String, CompileError> {
+    let mir = compile_modules_to_mir(entry_src, modules)?;
+    Ok(codegen::emit_tasm(&mir))
+}
+
+/// Compiles a Tril file and its imported modules to readable BTVM TASM assembly text.
+pub fn compile_file_to_tasm(entry_path: &Path) -> Result<String, CompileError> {
+    let mir = compile_file_to_mir(entry_path)?;
+    Ok(codegen::emit_tasm(&mir))
+}
+
+fn assemble_tasm(tasm: &str) -> Result<TefProgram, CompileError> {
+    btvm::assembler::assemble(tasm).map_err(|err| {
         CompileError::new(
             span::Span::default(),
             format!("internal assembler error: {err}\n--- emitted TASM ---\n{tasm}"),
@@ -48,9 +108,38 @@ pub fn compile_to_tef(source: &str) -> Result<TefProgram, CompileError> {
     })
 }
 
+/// Compiles Tril source code to an executable in-memory TEF program image.
+pub fn compile_to_tef(source: &str) -> Result<TefProgram, CompileError> {
+    let tasm = compile_to_tasm(source)?;
+    assemble_tasm(&tasm)
+}
+
+/// Compiles multi-module in-memory Tril sources to an executable TEF program image.
+pub fn compile_modules_to_tef(
+    entry_src: &str,
+    modules: &[(&str, &str)],
+) -> Result<TefProgram, CompileError> {
+    let tasm = compile_modules_to_tasm(entry_src, modules)?;
+    assemble_tasm(&tasm)
+}
+
+/// Compiles a Tril file and its imported modules to an executable TEF program image.
+pub fn compile_file_to_tef(entry_path: &Path) -> Result<TefProgram, CompileError> {
+    let tasm = compile_file_to_tasm(entry_path)?;
+    assemble_tasm(&tasm)
+}
+
 /// Compiles Tril source code to serialized TEF binary bytes.
 pub fn compile_to_tef_bytes(source: &str) -> Result<Vec<u8>, CompileError> {
     let program = compile_to_tef(source)?;
+    program
+        .to_bytes()
+        .map_err(|err| CompileError::new(span::Span::default(), format!("TEF encode error: {err}")))
+}
+
+/// Compiles a Tril file and its imported modules to serialized TEF binary bytes.
+pub fn compile_file_to_tef_bytes(entry_path: &Path) -> Result<Vec<u8>, CompileError> {
+    let program = compile_file_to_tef(entry_path)?;
     program
         .to_bytes()
         .map_err(|err| CompileError::new(span::Span::default(), format!("TEF encode error: {err}")))

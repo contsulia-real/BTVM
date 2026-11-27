@@ -1,4 +1,4 @@
-//! Lowers Typed HIR into Place-based TCIM-MIR (§6.1, §7, P3-A2).
+//! Lowers Typed HIR into Place-based TCIM-MIR (§5.1, §6.1, §6.4, §7, P3-A4a).
 
 use std::collections::{HashMap, HashSet};
 
@@ -10,7 +10,7 @@ use crate::types::{Type, TypeRegistry};
 struct FuncIoInfo {
     return_type: Type,
     has_sret: bool,
-    params: Vec<(Type, bool)>, // (type, is_var)
+    params: Vec<(Type, bool, bool)>, // (type, is_var, is_move_param)
 }
 
 pub fn lower_program(prog: &TypedProgram) -> MirProgram {
@@ -34,7 +34,7 @@ pub fn lower_program(prog: &TypedProgram) -> MirProgram {
                 .iter()
                 .map(|pid| {
                     let v = &f.locals[pid.0];
-                    (v.ty, v.is_var)
+                    (v.ty, v.is_var, v.is_move_param)
                 })
                 .collect(),
         })
@@ -68,7 +68,7 @@ pub fn lower_program(prog: &TypedProgram) -> MirProgram {
 fn compute_io_layout(
     types: &TypeRegistry,
     ret_ty: Type,
-    param_specs: &[(Type, bool)],
+    param_specs: &[(Type, bool, bool)],
 ) -> (bool, Vec<MirParam>, i64) {
     let has_sret = ret_ty.is_composite();
     let mut off = if has_sret {
@@ -77,7 +77,7 @@ fn compute_io_layout(
         54 + i64::from(types.width_trits(ret_ty))
     };
     let mut params = Vec::with_capacity(param_specs.len());
-    for &(pty, is_var) in param_specs {
+    for &(pty, is_var, _is_move) in param_specs {
         let is_indirect = is_var || pty.is_composite();
         let slot_w = if is_indirect {
             27
@@ -109,7 +109,11 @@ fn lower_global_init(
         func_ret_ty: Type::Unit,
         param_info: HashMap::new(),
         local_places: HashMap::new(),
+        local_tys: HashMap::new(),
         local_is_var: HashMap::new(),
+        drop_flags: HashMap::new(),
+        scope_stack: Vec::new(),
+        temp_drop_stack: Vec::new(),
         temp_locals: HashSet::new(),
         addr_taken_temps: HashSet::new(),
         locals: Vec::new(),
@@ -157,15 +161,15 @@ fn lower_func(
     func_ios: &[FuncIoInfo],
     global_is_var: &[bool],
 ) -> MirFunc {
-    let param_specs: Vec<(Type, bool)> = f
+    let param_specs: Vec<(Type, bool, bool)> = f
         .params
         .iter()
         .map(|pid| {
             let v = &f.locals[pid.0];
-            (v.ty, v.is_var)
+            (v.ty, v.is_var, v.is_move_param)
         })
         .collect();
-    let param_is_var: Vec<bool> = param_specs.iter().map(|&(_, iv)| iv).collect();
+    let param_is_var: Vec<bool> = param_specs.iter().map(|&(_, iv, _)| iv).collect();
     let (has_sret, params, io_size) = compute_io_layout(types, f.return_type, &param_specs);
 
     let mut ctx = LowerCtx {
@@ -176,7 +180,11 @@ fn lower_func(
         func_ret_ty: f.return_type,
         param_info: HashMap::new(),
         local_places: HashMap::new(),
+        local_tys: HashMap::new(),
         local_is_var: HashMap::new(),
+        drop_flags: HashMap::new(),
+        scope_stack: Vec::new(),
+        temp_drop_stack: Vec::new(),
         temp_locals: HashSet::new(),
         addr_taken_temps: HashSet::new(),
         locals: Vec::new(),
@@ -192,8 +200,20 @@ fn lower_func(
         temp_counter: 0,
     };
 
+    let mut entry_owned_params = Vec::new();
     for (i, (pid, mp)) in f.params.iter().zip(&params).enumerate() {
         ctx.param_info.insert(*pid, (i, mp.is_indirect));
+        let v = &f.locals[pid.0];
+        ctx.local_tys.insert(*pid, v.ty);
+        if v.is_move_param && types.needs_drop(v.ty) {
+            let flag = ctx.alloc_local(format!("__drop_{}", v.name), Type::Bool);
+            ctx.emit(MirStmt::ConstBool {
+                dst: flag,
+                value: true,
+            });
+            ctx.drop_flags.insert(*pid, flag);
+            entry_owned_params.push(*pid);
+        }
     }
     for v in &f.locals {
         if !v.is_param {
@@ -202,13 +222,25 @@ fn lower_func(
                 ctx.local_is_var.insert(lid, v.is_var);
             }
             ctx.local_places.insert(v.id, p);
+            ctx.local_tys.insert(v.id, v.ty);
+            if types.needs_drop(v.ty) {
+                let flag = ctx.alloc_local(format!("__drop_{}", v.name), Type::Bool);
+                ctx.emit(MirStmt::ConstBool {
+                    dst: flag,
+                    value: false,
+                });
+                ctx.drop_flags.insert(v.id, flag);
+            }
         }
     }
 
+    ctx.scope_stack.push(entry_owned_params);
     ctx.lower_block(&f.body);
     if !ctx.terminated {
+        ctx.drop_var_list_rev(&ctx.scope_stack[0].clone());
         ctx.set_term(MirTerm::Return);
     }
+    ctx.scope_stack.pop();
 
     let mut mir_fn = MirFunc {
         id: f.id,
@@ -233,7 +265,11 @@ struct LowerCtx<'a> {
     func_ret_ty: Type,
     param_info: HashMap<VarId, (usize, bool)>,
     local_places: HashMap<VarId, Place>,
+    local_tys: HashMap<VarId, Type>,
     local_is_var: HashMap<LocalId, bool>,
+    drop_flags: HashMap<VarId, Place>,
+    scope_stack: Vec<Vec<VarId>>,
+    temp_drop_stack: Vec<Vec<(Place, Type)>>,
     temp_locals: HashSet<LocalId>,
     addr_taken_temps: HashSet<LocalId>,
     locals: Vec<MirLocal>,
@@ -241,7 +277,7 @@ struct LowerCtx<'a> {
     blocks: Vec<BasicBlock>,
     cur_bb: BlockId,
     terminated: bool,
-    loop_stack: Vec<(BlockId, BlockId)>,
+    loop_stack: Vec<(BlockId, BlockId, usize)>,
     temp_counter: usize,
 }
 
@@ -322,7 +358,22 @@ impl<'a> LowerCtx<'a> {
     }
 
     fn lower_typed_place(&mut self, p: &TypedPlace) -> Place {
-        let mut cur = self.var_place(p.root, p.is_global, p.ty);
+        let mut cur = match &p.root {
+            TypedPlaceRoot::Var { id, is_global } => self.var_place(*id, *is_global, p.ty),
+            TypedPlaceRoot::Deref(ptr_expr) => {
+                let raw_ptr = self.lower_expr(ptr_expr, None);
+                let ptr_tmp = self.new_temp(ptr_expr.ty);
+                self.emit(MirStmt::Copy {
+                    dst: ptr_tmp,
+                    src: raw_ptr,
+                });
+                let PlaceRoot::Local(ptr_lid) = ptr_tmp.root else {
+                    unreachable!();
+                };
+                self.addr_taken_temps.insert(ptr_lid);
+                Place::indirect_local(ptr_lid, p.ty)
+            }
+        };
         for step in &p.steps {
             match step {
                 TypedPlaceStep::StaticOffset(off) => {
@@ -363,6 +414,19 @@ impl<'a> LowerCtx<'a> {
     fn lower_expr_addr_place(&mut self, expr: &TypedExpr) -> Place {
         match &expr.kind {
             TypedExprKind::Var { id, is_global } => self.var_place(*id, *is_global, expr.ty),
+            TypedExprKind::Deref { ptr } => {
+                let raw_ptr = self.lower_expr(ptr, None);
+                let ptr_tmp = self.new_temp(ptr.ty);
+                self.emit(MirStmt::Copy {
+                    dst: ptr_tmp,
+                    src: raw_ptr,
+                });
+                let PlaceRoot::Local(ptr_lid) = ptr_tmp.root else {
+                    unreachable!();
+                };
+                self.addr_taken_temps.insert(ptr_lid);
+                Place::indirect_local(ptr_lid, expr.ty)
+            }
             TypedExprKind::FieldAccess {
                 base, offset_trits, ..
             } => self
@@ -428,6 +492,213 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    fn push_temp_scope(&mut self) {
+        self.temp_drop_stack.push(Vec::new());
+    }
+
+    fn register_temp_drop(&mut self, place: Place, ty: Type) {
+        if self.types.needs_drop(ty) {
+            if let Some(top) = self.temp_drop_stack.last_mut() {
+                top.push((place, ty));
+            }
+        }
+    }
+
+    fn flush_temp_scope(&mut self) {
+        if let Some(items) = self.temp_drop_stack.pop() {
+            if !self.terminated {
+                for (place, ty) in items.into_iter().rev() {
+                    self.emit_drop_place(place, ty);
+                }
+            }
+        }
+    }
+
+    fn emit_drop_var_if_live(&mut self, vid: VarId) {
+        let Some(&flag) = self.drop_flags.get(&vid) else {
+            return;
+        };
+        let ty = self.local_tys[&vid];
+        let drop_bb = self.new_block();
+        let skip_bb = self.new_block();
+        self.set_term(MirTerm::BranchBool {
+            cond: flag,
+            true_bb: drop_bb,
+            false_bb: skip_bb,
+        });
+        self.switch_to(drop_bb);
+        self.emit(MirStmt::ConstBool {
+            dst: flag,
+            value: false,
+        });
+        let place = self.var_place(vid, false, ty);
+        self.emit_drop_place(place, ty);
+        self.set_term(MirTerm::Goto(skip_bb));
+        self.switch_to(skip_bb);
+    }
+
+    fn drop_var_list_rev(&mut self, vars: &[VarId]) {
+        for &vid in vars.iter().rev() {
+            if self.terminated {
+                break;
+            }
+            self.emit_drop_var_if_live(vid);
+        }
+    }
+
+    fn drop_scopes_from(&mut self, from_depth: usize) {
+        let scopes: Vec<Vec<VarId>> = self.scope_stack[from_depth..].to_vec();
+        for scope_vars in scopes.into_iter().rev() {
+            self.drop_var_list_rev(&scope_vars);
+        }
+    }
+
+    fn emit_drop_place(&mut self, place: Place, ty: Type) {
+        if !self.types.needs_drop(ty) {
+            return;
+        }
+        match ty {
+            Type::Struct(sid) => {
+                let st = self.types.structs[sid.0].clone();
+                if let Some(df) = st.drop_fn {
+                    self.emit(MirStmt::Call {
+                        dst: None,
+                        func: FuncId(df),
+                        args: vec![CallArg::ByAddr(place)],
+                    });
+                }
+                for f in st.fields.iter().rev() {
+                    if self.types.needs_drop(f.ty) {
+                        self.emit_drop_place(place.project(i64::from(f.offset_trits), f.ty), f.ty);
+                    }
+                }
+            }
+            Type::Enum(eid) => {
+                let edef = self.types.enums[eid.0].clone();
+                let tag_ty = edef.tag_ty;
+                let tag_p = place.project(0, tag_ty);
+                let join_bb = self.new_block();
+                let mut drop_arms: Vec<(BlockId, usize)> = Vec::new();
+                for (vidx, vdef) in edef.variants.iter().enumerate() {
+                    if vdef.fields.iter().any(|f| self.types.needs_drop(f.ty)) {
+                        let vbb = self.new_block();
+                        drop_arms.push((vbb, vidx));
+                    }
+                }
+                for (vbb, vidx) in &drop_arms {
+                    let lit = self.new_temp(tag_ty);
+                    let tv = edef.variants[*vidx].tag_value;
+                    if tag_ty == Type::Trit {
+                        self.emit(MirStmt::ConstTrit {
+                            dst: lit,
+                            value: tv as i8,
+                        });
+                    } else {
+                        self.emit(MirStmt::ConstInt {
+                            dst: lit,
+                            value: tv,
+                        });
+                    }
+                    let cmp = self.new_temp(Type::Bool);
+                    self.emit(MirStmt::Binary {
+                        dst: cmp,
+                        op: BinaryOp::Eq,
+                        lhs: tag_p,
+                        rhs: lit,
+                    });
+                    let next_bb = self.new_block();
+                    self.set_term(MirTerm::BranchBool {
+                        cond: cmp,
+                        true_bb: *vbb,
+                        false_bb: next_bb,
+                    });
+                    self.switch_to(next_bb);
+                }
+                self.set_term(MirTerm::Goto(join_bb));
+                for (vbb, vidx) in drop_arms {
+                    self.switch_to(vbb);
+                    for f in edef.variants[vidx].fields.iter().rev() {
+                        if self.types.needs_drop(f.ty) {
+                            self.emit_drop_place(
+                                place.project(i64::from(f.offset_trits), f.ty),
+                                f.ty,
+                            );
+                        }
+                    }
+                    self.set_term(MirTerm::Goto(join_bb));
+                }
+                self.switch_to(join_bb);
+            }
+            Type::Vec(vid) => {
+                let vdef = self.types.vec_def(vid).clone();
+                if vdef.len == 0 || !self.types.needs_drop(vdef.elem) {
+                    return;
+                }
+                if let PlaceRoot::Local(lid) = place.root {
+                    if self.temp_locals.contains(&lid) {
+                        self.addr_taken_temps.insert(lid);
+                    }
+                }
+                let idx_p = self.new_temp(Type::I27);
+                self.emit(MirStmt::ConstInt {
+                    dst: idx_p,
+                    value: i64::from(vdef.len - 1),
+                });
+                let zero_p = self.new_temp(Type::I27);
+                self.emit(MirStmt::ConstInt {
+                    dst: zero_p,
+                    value: 0,
+                });
+                let one_p = self.new_temp(Type::I27);
+                self.emit(MirStmt::ConstInt {
+                    dst: one_p,
+                    value: 1,
+                });
+                let cond_bb = self.new_block();
+                let body_bb = self.new_block();
+                let done_bb = self.new_block();
+                self.set_term(MirTerm::Goto(cond_bb));
+
+                self.switch_to(cond_bb);
+                let cond_p = self.new_temp(Type::Bool);
+                self.emit(MirStmt::Binary {
+                    dst: cond_p,
+                    op: BinaryOp::Ge,
+                    lhs: idx_p,
+                    rhs: zero_p,
+                });
+                self.set_term(MirTerm::BranchBool {
+                    cond: cond_p,
+                    true_bb: body_bb,
+                    false_bb: done_bb,
+                });
+
+                self.switch_to(body_bb);
+                let ptr_p = self.new_temp(Type::I27);
+                let PlaceRoot::Local(ptr_lid) = ptr_p.root else {
+                    unreachable!();
+                };
+                self.emit(MirStmt::IndexAddr {
+                    dst_ptr: ptr_p,
+                    base: place,
+                    index: idx_p,
+                    stride_trits: vdef.elem_width_trits,
+                });
+                self.emit_drop_place(Place::indirect_local(ptr_lid, vdef.elem), vdef.elem);
+                self.emit(MirStmt::Binary {
+                    dst: idx_p,
+                    op: BinaryOp::Sub,
+                    lhs: idx_p,
+                    rhs: one_p,
+                });
+                self.set_term(MirTerm::Goto(cond_bb));
+
+                self.switch_to(done_bb);
+            }
+            _ => {}
+        }
+    }
+
     fn places_may_alias(&self, a: Place, b: Place) -> bool {
         let wa = i64::from(self.types.width_trits(a.ty));
         let wb = i64::from(self.types.width_trits(b.ty));
@@ -469,24 +740,147 @@ impl<'a> LowerCtx<'a> {
     }
 
     fn lower_block(&mut self, block: &TypedBlock) {
+        self.scope_stack.push(block.owned_locals.clone());
         for stmt in &block.stmts {
             if self.terminated {
                 break;
             }
             self.lower_stmt(stmt);
         }
+        let popped = self.scope_stack.pop().unwrap_or_default();
+        if !self.terminated {
+            self.drop_var_list_rev(&popped);
+        }
     }
 
     fn lower_stmt(&mut self, stmt: &TypedStmt) {
         match stmt {
+            TypedStmt::Unsafe(block) => {
+                self.lower_block(block);
+            }
+            TypedStmt::Asm { parts } => {
+                let mut mir_parts = Vec::with_capacity(parts.len());
+                let mut touched_places = Vec::new();
+                for part in parts {
+                    match part {
+                        TypedAsmPart::Raw(s) => mir_parts.push(MirAsmPart::Raw(s.clone())),
+                        TypedAsmPart::Slot {
+                            root,
+                            is_global,
+                            field_offset,
+                            double_deref,
+                            extra_trit_offset,
+                        } => {
+                            let base_p = self.var_place(*root, *is_global, Type::I27);
+                            touched_places.push(base_p);
+                            if let PlaceRoot::Local(lid) = base_p.root {
+                                if self.temp_locals.contains(&lid) {
+                                    self.addr_taken_temps.insert(lid);
+                                }
+                            }
+                            let total_off = *field_offset + *extra_trit_offset;
+                            if let PlaceRoot::IndirectParam(_) = base_p.root {
+                                if total_off == 0 {
+                                    mir_parts.push(MirAsmPart::PlaceAddr(base_p));
+                                } else {
+                                    // §6.4: Pre-compute indirect parameter field address into private `__asm_addr_k`
+                                    let tmp = self.new_temp(Type::I27);
+                                    if let PlaceRoot::Local(lid) = tmp.root {
+                                        self.addr_taken_temps.insert(lid);
+                                    }
+                                    self.emit(MirStmt::AddrOf {
+                                        dst: tmp,
+                                        src: base_p.project(total_off, Type::I27),
+                                    });
+                                    touched_places.push(tmp);
+                                    mir_parts.push(MirAsmPart::IndirectPtrPlace(tmp));
+                                }
+                            } else if *double_deref {
+                                mir_parts.push(MirAsmPart::IndirectPtrPlace(
+                                    base_p.project(total_off, Type::I27),
+                                ));
+                            } else {
+                                mir_parts.push(MirAsmPart::PlaceAddr(
+                                    base_p.project(total_off, Type::I27),
+                                ));
+                            }
+                        }
+                    }
+                }
+                self.emit(MirStmt::AsmBlock {
+                    parts: mir_parts,
+                    touched_places,
+                });
+            }
             TypedStmt::Assign { target, value } => {
-                let dst = self.lower_typed_place(target);
-                let res = self.lower_expr(value, Some(dst));
-                if res != dst && self.types.width_trits(dst.ty) > 0 {
-                    self.emit(MirStmt::Copy { dst, src: res });
+                self.push_temp_scope();
+                let is_whole_local_owned = matches!(
+                    target.root,
+                    TypedPlaceRoot::Var {
+                        is_global: false,
+                        ..
+                    }
+                ) && target.steps.is_empty()
+                    && self.types.needs_drop(target.ty);
+                let is_projected_owned = matches!(
+                    target.root,
+                    TypedPlaceRoot::Var {
+                        is_global: false,
+                        ..
+                    }
+                ) && !target.steps.is_empty()
+                    && self.types.needs_drop(target.ty);
+
+                if is_whole_local_owned {
+                    let TypedPlaceRoot::Var { id, .. } = target.root else {
+                        unreachable!();
+                    };
+                    // §5.1 Reassignment order:
+                    // 1) Evaluate RHS completely into independent temporary slot
+                    let tmp = self.new_temp(target.ty);
+                    let res = self.lower_expr(value, Some(tmp));
+                    let val_p = if res != tmp {
+                        self.emit(MirStmt::Copy { dst: tmp, src: res });
+                        tmp
+                    } else {
+                        tmp
+                    };
+                    self.flush_temp_scope();
+                    // 2) Drop old `x` if still live (skipped if RHS moved `x`)
+                    self.emit_drop_var_if_live(id);
+                    // 3) Move new value into `x` and mark live
+                    let dst = self.lower_typed_place(target);
+                    self.emit(MirStmt::Copy { dst, src: val_p });
+                    if let Some(&flag) = self.drop_flags.get(&id) {
+                        self.emit(MirStmt::ConstBool {
+                            dst: flag,
+                            value: true,
+                        });
+                    }
+                } else if is_projected_owned {
+                    let tmp = self.new_temp(target.ty);
+                    let res = self.lower_expr(value, Some(tmp));
+                    let val_p = if res != tmp {
+                        self.emit(MirStmt::Copy { dst: tmp, src: res });
+                        tmp
+                    } else {
+                        tmp
+                    };
+                    let dst = self.lower_typed_place(target);
+                    self.emit_drop_place(dst, target.ty);
+                    self.emit(MirStmt::Copy { dst, src: val_p });
+                    self.flush_temp_scope();
+                } else {
+                    let dst = self.lower_typed_place(target);
+                    let res = self.lower_expr(value, Some(dst));
+                    if res != dst && self.types.width_trits(dst.ty) > 0 {
+                        self.emit(MirStmt::Copy { dst, src: res });
+                    }
+                    self.flush_temp_scope();
                 }
             }
             TypedStmt::CompoundAssign { target, op, value } => {
+                self.push_temp_scope();
                 let dst = self.lower_typed_place(target);
                 let lhs = if self.expr_may_mutate_place(value, dst) {
                     let pinned = self.new_temp(dst.ty);
@@ -527,13 +921,17 @@ impl<'a> LowerCtx<'a> {
                         rhs,
                     });
                 }
+                self.flush_temp_scope();
             }
             TypedStmt::If {
                 cond,
                 then_block,
                 else_block,
             } => {
+                self.push_temp_scope();
                 let c = self.lower_expr(cond, None);
+                self.flush_temp_scope();
+
                 let then_bb = self.new_block();
                 let else_bb = self.new_block();
                 let join_bb = self.new_block();
@@ -577,14 +975,17 @@ impl<'a> LowerCtx<'a> {
                 self.set_term(MirTerm::Goto(cond_bb));
 
                 self.switch_to(cond_bb);
+                self.push_temp_scope();
                 let c = self.lower_expr(cond, None);
+                self.flush_temp_scope();
                 self.set_term(MirTerm::BranchBool {
                     cond: c,
                     true_bb: body_bb,
                     false_bb: exit_bb,
                 });
 
-                self.loop_stack.push((cond_bb, exit_bb));
+                let loop_depth = self.scope_stack.len();
+                self.loop_stack.push((cond_bb, exit_bb, loop_depth));
                 self.switch_to(body_bb);
                 self.lower_block(body);
                 if !self.terminated {
@@ -599,7 +1000,8 @@ impl<'a> LowerCtx<'a> {
                 let exit_bb = self.new_block();
                 self.set_term(MirTerm::Goto(body_bb));
 
-                self.loop_stack.push((body_bb, exit_bb));
+                let loop_depth = self.scope_stack.len();
+                self.loop_stack.push((body_bb, exit_bb, loop_depth));
                 self.switch_to(body_bb);
                 self.lower_block(body);
                 if !self.terminated {
@@ -610,14 +1012,17 @@ impl<'a> LowerCtx<'a> {
                 self.switch_to(exit_bb);
             }
             TypedStmt::Break => {
-                let &(_, break_bb) = self.loop_stack.last().expect("checked loop");
+                let &(_, break_bb, depth) = self.loop_stack.last().expect("checked loop");
+                self.drop_scopes_from(depth);
                 self.set_term(MirTerm::Goto(break_bb));
             }
             TypedStmt::Continue => {
-                let &(cont_bb, _) = self.loop_stack.last().expect("checked loop");
+                let &(cont_bb, _, depth) = self.loop_stack.last().expect("checked loop");
+                self.drop_scopes_from(depth);
                 self.set_term(MirTerm::Goto(cont_bb));
             }
             TypedStmt::Return { value } => {
+                self.push_temp_scope();
                 if let Some(expr) = value {
                     let dst = if self.func_ret_ty.is_composite() {
                         Place::sret_ptr(self.func_ret_ty)
@@ -625,17 +1030,27 @@ impl<'a> LowerCtx<'a> {
                         Place::return_slot(expr.ty)
                     };
                     let res = self.lower_expr(expr, Some(dst));
-                    if res != dst {
+                    if res != dst && self.types.width_trits(expr.ty) > 0 {
                         self.emit(MirStmt::Copy { dst, src: res });
                     }
                 }
+                self.flush_temp_scope();
+                self.drop_scopes_from(0);
                 self.set_term(MirTerm::Return);
             }
-            TypedStmt::Match { scrutinee, arms } => {
-                self.lower_match(scrutinee, arms, None);
+            TypedStmt::Match {
+                scrutinee,
+                consumes_scrutinee,
+                arms,
+            } => {
+                self.push_temp_scope();
+                self.lower_match(scrutinee, *consumes_scrutinee, arms, None);
+                self.flush_temp_scope();
             }
             TypedStmt::Expr(expr) => {
+                self.push_temp_scope();
                 self.lower_expr(expr, None);
+                self.flush_temp_scope();
             }
         }
     }
@@ -643,6 +1058,7 @@ impl<'a> LowerCtx<'a> {
     fn lower_match(
         &mut self,
         scrutinee: &TypedExpr,
+        consumes_scrutinee: bool,
         arms: &[TypedMatchArm],
         expr_dst: Option<Place>,
     ) {
@@ -681,14 +1097,19 @@ impl<'a> LowerCtx<'a> {
                 (pos_bb, pick_arm(1)),
             ] {
                 self.switch_to(bb);
+                self.scope_stack.push(arm.pattern_owned_locals.clone());
                 self.lower_block(&arm.body);
                 if let (Some(dst), Some(res_expr)) = (expr_dst, &arm.result) {
+                    self.push_temp_scope();
                     let r = self.lower_expr(res_expr, Some(dst));
                     if r != dst {
                         self.emit(MirStmt::Copy { dst, src: r });
                     }
+                    self.flush_temp_scope();
                 }
+                let pat_vars = self.scope_stack.pop().unwrap_or_default();
                 if !self.terminated {
+                    self.drop_var_list_rev(&pat_vars);
                     any_falls = true;
                     self.set_term(MirTerm::Goto(join_bb));
                 }
@@ -702,8 +1123,20 @@ impl<'a> LowerCtx<'a> {
             return;
         }
 
-        // General match: evaluate scrutinee once (snapshot if predicates might mutate it).
-        let mut scr = self.lower_expr(scrutinee, None);
+        // General match: evaluate scrutinee once.
+        let mut scr = if consumes_scrutinee && self.types.needs_drop(scrutinee.ty) {
+            let scr_slot = self.new_temp(scrutinee.ty);
+            let res = self.lower_expr(scrutinee, Some(scr_slot));
+            if res != scr_slot {
+                self.emit(MirStmt::Copy {
+                    dst: scr_slot,
+                    src: res,
+                });
+            }
+            scr_slot
+        } else {
+            self.lower_expr(scrutinee, None)
+        };
         if !self.is_temp_place(scr)
             && arms
                 .iter()
@@ -875,21 +1308,44 @@ impl<'a> LowerCtx<'a> {
         let mut any_falls = false;
         for (idx, arm) in arms.iter().enumerate() {
             self.switch_to(arm_bbs[idx]);
-            if let TypedPattern::EnumVariant { bindings, .. } = &arm.pattern {
-                for &(off, bid, bty) in bindings {
-                    let dst = self.var_place(bid, false, bty);
-                    let src = scr.project(i64::from(off), bty);
-                    self.emit(MirStmt::Copy { dst, src });
+            self.scope_stack.push(arm.pattern_owned_locals.clone());
+            match &arm.pattern {
+                TypedPattern::EnumVariant { bindings, .. } => {
+                    for &(off, bid_opt, bty) in bindings {
+                        let src = scr.project(i64::from(off), bty);
+                        if let Some(bid) = bid_opt {
+                            let dst = self.var_place(bid, false, bty);
+                            self.emit(MirStmt::Copy { dst, src });
+                            if let Some(&flag) = self.drop_flags.get(&bid) {
+                                self.emit(MirStmt::ConstBool {
+                                    dst: flag,
+                                    value: true,
+                                });
+                            }
+                        } else if consumes_scrutinee && self.types.needs_drop(bty) {
+                            // Drop ignored `_` payload of owned enum variant.
+                            self.emit_drop_place(src, bty);
+                        }
+                    }
                 }
+                _ if consumes_scrutinee && self.types.needs_drop(scr.ty) => {
+                    // Wildcard / predicate on owned scrutinee drops unconsumed scrutinee before arm body.
+                    self.emit_drop_place(scr, scr.ty);
+                }
+                _ => {}
             }
             self.lower_block(&arm.body);
             if let (Some(dst), Some(res_expr)) = (expr_dst, &arm.result) {
+                self.push_temp_scope();
                 let r = self.lower_expr(res_expr, Some(dst));
                 if r != dst {
                     self.emit(MirStmt::Copy { dst, src: r });
                 }
+                self.flush_temp_scope();
             }
+            let pat_vars = self.scope_stack.pop().unwrap_or_default();
             if !self.terminated {
+                self.drop_var_list_rev(&pat_vars);
                 any_falls = true;
                 self.set_term(MirTerm::Goto(join_bb));
             }
@@ -905,6 +1361,11 @@ impl<'a> LowerCtx<'a> {
     fn coerce_temp(&mut self, src: Place, target: Type) -> Place {
         if src.ty == target {
             return src;
+        }
+        if matches!(src.ty, Type::Ptr(_)) && matches!(target, Type::Ptr(_)) {
+            let d = self.new_temp(target);
+            self.emit(MirStmt::Copy { dst: d, src });
+            return d;
         }
         let d = self.new_temp(target);
         if src.ty.is_int() && target.is_int() {
@@ -965,7 +1426,33 @@ impl<'a> LowerCtx<'a> {
             | TypedExprKind::TritConst(_)
             | TypedExprKind::BoolConst(_)
             | TypedExprKind::FloatConst(_)
+            | TypedExprKind::NullPtr
             | TypedExprKind::Var { .. } => false,
+            TypedExprKind::Move { id } => {
+                self.places_may_alias(self.var_place(*id, false, expr.ty), place)
+            }
+            TypedExprKind::Deref { ptr } => {
+                matches!(
+                    place.root,
+                    PlaceRoot::Global(_)
+                        | PlaceRoot::IndirectParam(_)
+                        | PlaceRoot::IndirectLocal(_)
+                        | PlaceRoot::SretPtr
+                ) || self.expr_may_read_place(ptr, place)
+            }
+            TypedExprKind::PtrOf { place: tp } => typed_place_may_alias(self, tp, place),
+            TypedExprKind::PtrOffset { ptr, count, .. } => {
+                self.expr_may_read_place(ptr, place) || self.expr_may_read_place(count, place)
+            }
+            TypedExprKind::PtrAddr { ptr } | TypedExprKind::PtrIsNull { ptr } => {
+                self.expr_may_read_place(ptr, place)
+            }
+            TypedExprKind::UnsafeBlock { block, val } => {
+                block_may_read_place(self, block, place)
+                    || val
+                        .as_ref()
+                        .is_some_and(|v| self.expr_may_read_place(v, place))
+            }
             TypedExprKind::FieldAccess { base, .. }
             | TypedExprKind::VecRepeat { value: base, .. }
             | TypedExprKind::VecSum { vec: base, .. }
@@ -1025,7 +1512,9 @@ impl<'a> LowerCtx<'a> {
                     || block_may_read_place(self, else_block, place)
                     || self.expr_may_read_place(else_val, place)
             }
-            TypedExprKind::MatchExpr { scrutinee, arms } => {
+            TypedExprKind::MatchExpr {
+                scrutinee, arms, ..
+            } => {
                 self.expr_may_read_place(scrutinee, place)
                     || arms.iter().any(|a| {
                         self.pattern_may_read_place(&a.pattern, place)
@@ -1060,7 +1549,22 @@ impl<'a> LowerCtx<'a> {
             | TypedExprKind::TritConst(_)
             | TypedExprKind::BoolConst(_)
             | TypedExprKind::FloatConst(_)
-            | TypedExprKind::Var { .. } => false,
+            | TypedExprKind::NullPtr
+            | TypedExprKind::Var { .. }
+            | TypedExprKind::Move { .. } => false,
+            TypedExprKind::PtrOf { .. } => false,
+            TypedExprKind::Deref { ptr }
+            | TypedExprKind::PtrAddr { ptr }
+            | TypedExprKind::PtrIsNull { ptr } => self.expr_may_mutate_place(ptr, place),
+            TypedExprKind::PtrOffset { ptr, count, .. } => {
+                self.expr_may_mutate_place(ptr, place) || self.expr_may_mutate_place(count, place)
+            }
+            TypedExprKind::UnsafeBlock { block, val } => {
+                block_may_mutate_place(self, block, place)
+                    || val
+                        .as_ref()
+                        .is_some_and(|v| self.expr_may_mutate_place(v, place))
+            }
             TypedExprKind::FieldAccess { base: inner, .. }
             | TypedExprKind::Unary { expr: inner, .. }
             | TypedExprKind::Cast { expr: inner, .. }
@@ -1109,7 +1613,7 @@ impl<'a> LowerCtx<'a> {
                     return true;
                 }
                 let callee_params = &self.func_ios[func.0].params;
-                for (arg, (_, is_var)) in args.iter().zip(callee_params) {
+                for (arg, (_, is_var, _)) in args.iter().zip(callee_params) {
                     if *is_var {
                         if let Some(ap) = self.try_expr_place(arg) {
                             if self.places_may_alias(ap, place) {
@@ -1138,7 +1642,9 @@ impl<'a> LowerCtx<'a> {
                     || block_may_mutate_place(self, else_block, place)
                     || self.expr_may_mutate_place(else_val, place)
             }
-            TypedExprKind::MatchExpr { scrutinee, arms } => {
+            TypedExprKind::MatchExpr {
+                scrutinee, arms, ..
+            } => {
                 self.expr_may_mutate_place(scrutinee, place)
                     || arms.iter().any(|a| {
                         self.pattern_may_mutate_place(&a.pattern, place)
@@ -1157,7 +1663,24 @@ impl<'a> LowerCtx<'a> {
             | TypedExprKind::TritConst(_)
             | TypedExprKind::BoolConst(_)
             | TypedExprKind::FloatConst(_)
-            | TypedExprKind::Var { .. } => false,
+            | TypedExprKind::NullPtr
+            | TypedExprKind::Var { .. }
+            | TypedExprKind::Move { .. } => false,
+            TypedExprKind::Deref { .. } => true,
+            TypedExprKind::PtrOf { .. } => false,
+            TypedExprKind::PtrOffset { ptr, count, .. } => {
+                self.expr_has_control_or_side_effects(ptr)
+                    || self.expr_has_control_or_side_effects(count)
+            }
+            TypedExprKind::PtrAddr { ptr } | TypedExprKind::PtrIsNull { ptr } => {
+                self.expr_has_control_or_side_effects(ptr)
+            }
+            TypedExprKind::UnsafeBlock { block, val } => {
+                block_has_control_or_side_effects(self, block)
+                    || val
+                        .as_ref()
+                        .is_some_and(|v| self.expr_has_control_or_side_effects(v))
+            }
             TypedExprKind::FieldAccess { base, .. }
             | TypedExprKind::Unary { expr: base, .. }
             | TypedExprKind::VecRepeat { value: base, .. }
@@ -1232,7 +1755,9 @@ impl<'a> LowerCtx<'a> {
                     || block_has_control_or_side_effects(self, else_block)
                     || self.expr_has_control_or_side_effects(else_val)
             }
-            TypedExprKind::MatchExpr { scrutinee, arms } => {
+            TypedExprKind::MatchExpr {
+                scrutinee, arms, ..
+            } => {
                 self.expr_has_control_or_side_effects(scrutinee)
                     || arms.iter().any(|a| {
                         Self::pattern_has_side_effects(&a.pattern)
@@ -1276,6 +1801,14 @@ impl<'a> LowerCtx<'a> {
                 self.emit(MirStmt::ConstFloat { dst: d, value: *v });
                 d
             }
+            TypedExprKind::NullPtr => {
+                let d = self.alloc_dst(dst, expr.ty);
+                self.emit(MirStmt::ConstInt {
+                    dst: d,
+                    value: -btvm::core::H,
+                });
+                d
+            }
             TypedExprKind::Var { id, is_global } => {
                 let src = self.var_place(*id, *is_global, expr.ty);
                 if let Some(d) = dst {
@@ -1286,6 +1819,149 @@ impl<'a> LowerCtx<'a> {
                 } else {
                     src
                 }
+            }
+            TypedExprKind::Move { id } => {
+                let src = self.var_place(*id, false, expr.ty);
+                if let Some(&flag) = self.drop_flags.get(id) {
+                    self.emit(MirStmt::ConstBool {
+                        dst: flag,
+                        value: false,
+                    });
+                }
+                if let Some(d) = dst {
+                    if d != src && self.types.width_trits(expr.ty) > 0 {
+                        self.emit(MirStmt::Copy { dst: d, src });
+                    }
+                    d
+                } else if self.types.needs_drop(expr.ty) {
+                    let tmp = self.new_temp(expr.ty);
+                    self.emit(MirStmt::Copy { dst: tmp, src });
+                    self.register_temp_drop(tmp, expr.ty);
+                    tmp
+                } else {
+                    src
+                }
+            }
+            TypedExprKind::Deref { ptr } => {
+                let raw_ptr = self.lower_expr(ptr, None);
+                let ptr_tmp = self.new_temp(ptr.ty);
+                self.emit(MirStmt::Copy {
+                    dst: ptr_tmp,
+                    src: raw_ptr,
+                });
+                let PlaceRoot::Local(ptr_lid) = ptr_tmp.root else {
+                    unreachable!();
+                };
+                self.addr_taken_temps.insert(ptr_lid);
+                let src = Place::indirect_local(ptr_lid, expr.ty);
+                if let Some(d) = dst {
+                    if self.types.width_trits(expr.ty) > 0 {
+                        self.emit(MirStmt::Copy { dst: d, src });
+                    }
+                    d
+                } else {
+                    let out = self.new_temp(expr.ty);
+                    if self.types.width_trits(expr.ty) > 0 {
+                        self.emit(MirStmt::Copy { dst: out, src });
+                    }
+                    out
+                }
+            }
+            TypedExprKind::PtrOf { place } => {
+                let target_p = self.lower_typed_place(place);
+                if let PlaceRoot::Local(lid) = target_p.root {
+                    if self.temp_locals.contains(&lid) {
+                        self.addr_taken_temps.insert(lid);
+                    }
+                }
+                let d = self.alloc_dst(dst, expr.ty);
+                self.emit(MirStmt::AddrOf {
+                    dst: d,
+                    src: target_p,
+                });
+                d
+            }
+            TypedExprKind::PtrOffset {
+                ptr,
+                count,
+                elem_width_trits,
+            } => {
+                let mut p = self.lower_expr(ptr, None);
+                if self.expr_may_mutate_place(count, p) {
+                    let pinned = self.new_temp(p.ty);
+                    self.emit(MirStmt::Copy {
+                        dst: pinned,
+                        src: p,
+                    });
+                    p = pinned;
+                }
+                let c = self.lower_expr(count, None);
+                let d = self.alloc_dst(dst, expr.ty);
+                self.emit(MirStmt::PtrOffset {
+                    dst: d,
+                    ptr: p,
+                    count: c,
+                    stride_trits: *elem_width_trits,
+                });
+                d
+            }
+            TypedExprKind::PtrAddr { ptr } => {
+                let p = self.lower_expr(ptr, dst);
+                if let Some(d) = dst {
+                    if p != d {
+                        self.emit(MirStmt::Copy { dst: d, src: p });
+                    }
+                    d
+                } else {
+                    p
+                }
+            }
+            TypedExprKind::PtrIsNull { ptr } => {
+                let p = self.lower_expr(ptr, None);
+                let neg_h = self.new_temp(Type::I27);
+                self.emit(MirStmt::ConstInt {
+                    dst: neg_h,
+                    value: -btvm::core::H,
+                });
+                let d = self.alloc_dst(dst, Type::Bool);
+                self.emit(MirStmt::Binary {
+                    dst: d,
+                    op: BinaryOp::Eq,
+                    lhs: p,
+                    rhs: neg_h,
+                });
+                d
+            }
+            TypedExprKind::UnsafeBlock { block, val } => {
+                self.scope_stack.push(block.owned_locals.clone());
+                for stmt in &block.stmts {
+                    if self.terminated {
+                        break;
+                    }
+                    self.lower_stmt(stmt);
+                }
+                let out = if let Some(val_expr) = val {
+                    let d = self.alloc_dst(dst, expr.ty);
+                    if !self.terminated {
+                        self.push_temp_scope();
+                        let v = self.lower_expr(val_expr, Some(d));
+                        if v != d && self.types.width_trits(expr.ty) > 0 {
+                            self.emit(MirStmt::Copy { dst: d, src: v });
+                        }
+                        self.flush_temp_scope();
+                    }
+                    d
+                } else {
+                    Place::return_slot(Type::Unit)
+                };
+                let popped = self.scope_stack.pop().unwrap_or_default();
+                if !self.terminated {
+                    self.drop_var_list_rev(&popped);
+                }
+                if dst.is_none() && need_place {
+                    self.register_temp_drop(out, expr.ty);
+                }
+                out
             }
             TypedExprKind::FieldAccess {
                 base, offset_trits, ..
@@ -1331,6 +2007,9 @@ impl<'a> LowerCtx<'a> {
                             src: res,
                         });
                     }
+                }
+                if dst.is_none() {
+                    self.register_temp_drop(d, expr.ty);
                 }
                 d
             }
@@ -1386,6 +2065,9 @@ impl<'a> LowerCtx<'a> {
                         len_trits: tail_len,
                     });
                 }
+                if dst.is_none() {
+                    self.register_temp_drop(d, expr.ty);
+                }
                 d
             }
             TypedExprKind::VecLit { vec_id, elems } => {
@@ -1415,6 +2097,9 @@ impl<'a> LowerCtx<'a> {
                             src: res,
                         });
                     }
+                }
+                if dst.is_none() {
+                    self.register_temp_drop(d, expr.ty);
                 }
                 d
             }
@@ -1454,17 +2139,38 @@ impl<'a> LowerCtx<'a> {
                         d
                     }
                     _ => {
-                        let elem_p = self.lower_expr(value, None);
                         let d = match dst {
-                            Some(cand) if !self.places_may_alias(cand, elem_p) => cand,
+                            Some(cand)
+                                if self.is_temp_place(cand)
+                                    || (!self.expr_may_read_place(value, cand)
+                                        && !self.expr_may_mutate_place(value, cand)) =>
+                            {
+                                cand
+                            }
                             _ => self.new_temp(expr.ty),
                         };
-                        self.emit(MirStmt::VecRepeatCopy {
-                            dst: d,
-                            elem: elem_p,
-                            elem_width_trits: vdef.elem_width_trits,
-                            len: *len,
-                        });
+                        if *len == 1 && self.types.needs_drop(vdef.elem) {
+                            let res = self.lower_expr(value, Some(d.project(0, vdef.elem)));
+                            if res != d.project(0, vdef.elem)
+                                && self.types.width_trits(vdef.elem) > 0
+                            {
+                                self.emit(MirStmt::Copy {
+                                    dst: d.project(0, vdef.elem),
+                                    src: res,
+                                });
+                            }
+                        } else {
+                            let elem_p = self.lower_expr(value, None);
+                            self.emit(MirStmt::VecRepeatCopy {
+                                dst: d,
+                                elem: elem_p,
+                                elem_width_trits: vdef.elem_width_trits,
+                                len: *len,
+                            });
+                        }
+                        if dst.is_none() {
+                            self.register_temp_drop(d, expr.ty);
+                        }
                         d
                     }
                 }
@@ -1884,6 +2590,13 @@ impl<'a> LowerCtx<'a> {
                 let src = self.lower_expr(inner, None);
                 if *from_ty == Type::Bool && to_ty == Type::Trit {
                     self.emit(MirStmt::BoolToTrit { dst: d, src });
+                } else if (matches!(from_ty, Type::Ptr(_))
+                    && (to_ty == Type::I27 || matches!(to_ty, Type::Ptr(_))))
+                    || (*from_ty == Type::I27 && matches!(to_ty, Type::Ptr(_)))
+                {
+                    if src != d {
+                        self.emit(MirStmt::Copy { dst: d, src });
+                    }
                 } else if from_ty.is_int() && to_ty.is_int() {
                     if self.types.width_trits(to_ty) > self.types.width_trits(*from_ty) {
                         self.emit(MirStmt::WidenInt { dst: d, src });
@@ -1907,14 +2620,27 @@ impl<'a> LowerCtx<'a> {
                 let callee_params = &callee_info.params;
 
                 let mut arg_entries: Vec<(Place, bool)> = Vec::with_capacity(args.len());
-                for (i, (arg, (pty, is_var))) in args.iter().zip(callee_params).enumerate() {
-                    let is_indirect = *is_var || pty.is_composite();
-                    let mut p = if *is_var {
+                for (i, (arg, &(pty, is_var, is_move))) in
+                    args.iter().zip(callee_params).enumerate()
+                {
+                    let is_indirect = is_var || pty.is_composite();
+                    let mut p = if is_var {
                         self.lower_expr_addr_place(arg)
+                    } else if is_move && self.types.needs_drop(pty) {
+                        let move_tmp = self.new_temp(pty);
+                        let res = self.lower_expr(arg, Some(move_tmp));
+                        if res != move_tmp && self.types.width_trits(pty) > 0 {
+                            self.emit(MirStmt::Copy {
+                                dst: move_tmp,
+                                src: res,
+                            });
+                        }
+                        move_tmp
                     } else {
                         self.lower_expr(arg, None)
                     };
-                    if !*is_var
+                    if !is_var
+                        && !is_move
                         && args[i + 1..]
                             .iter()
                             .any(|later| self.expr_may_mutate_place(later, p))
@@ -1966,6 +2692,9 @@ impl<'a> LowerCtx<'a> {
                         func: *func,
                         args: call_args,
                     });
+                    if dst.is_none() {
+                        self.register_temp_drop(sret_dst, ret_ty);
+                    }
                     sret_dst
                 } else {
                     let call_dst = if ret_ty == Type::Unit {
@@ -2001,28 +2730,49 @@ impl<'a> LowerCtx<'a> {
                     false_bb: else_bb,
                 });
 
-                self.switch_to(then_bb);
-                self.lower_block(then_block);
-                let tv = self.lower_expr(then_val, Some(d));
-                if tv != d {
-                    self.emit(MirStmt::Copy { dst: d, src: tv });
+                for (bb, blk, val_e) in [
+                    (then_bb, then_block, then_val),
+                    (else_bb, else_block, else_val),
+                ] {
+                    self.switch_to(bb);
+                    self.scope_stack.push(blk.owned_locals.clone());
+                    for s in &blk.stmts {
+                        if self.terminated {
+                            break;
+                        }
+                        self.lower_stmt(s);
+                    }
+                    if !self.terminated {
+                        self.push_temp_scope();
+                        let v = self.lower_expr(val_e, Some(d));
+                        if v != d && self.types.width_trits(expr.ty) > 0 {
+                            self.emit(MirStmt::Copy { dst: d, src: v });
+                        }
+                        self.flush_temp_scope();
+                    }
+                    let popped = self.scope_stack.pop().unwrap_or_default();
+                    if !self.terminated {
+                        self.drop_var_list_rev(&popped);
+                        self.set_term(MirTerm::Goto(join_bb));
+                    }
                 }
-                self.set_term(MirTerm::Goto(join_bb));
-
-                self.switch_to(else_bb);
-                self.lower_block(else_block);
-                let ev = self.lower_expr(else_val, Some(d));
-                if ev != d {
-                    self.emit(MirStmt::Copy { dst: d, src: ev });
-                }
-                self.set_term(MirTerm::Goto(join_bb));
 
                 self.switch_to(join_bb);
+                if dst.is_none() {
+                    self.register_temp_drop(d, expr.ty);
+                }
                 d
             }
-            TypedExprKind::MatchExpr { scrutinee, arms } => {
+            TypedExprKind::MatchExpr {
+                scrutinee,
+                consumes_scrutinee,
+                arms,
+            } => {
                 let d = self.alloc_dst(dst, expr.ty);
-                self.lower_match(scrutinee, arms, Some(d));
+                self.lower_match(scrutinee, *consumes_scrutinee, arms, Some(d));
+                if dst.is_none() {
+                    self.register_temp_drop(d, expr.ty);
+                }
                 d
             }
         }
@@ -2033,38 +2783,24 @@ fn block_may_read_place(ctx: &LowerCtx<'_>, block: &TypedBlock, place: Place) ->
     for stmt in &block.stmts {
         match stmt {
             TypedStmt::Assign { target, value } => {
-                if target.steps.iter().any(|s| match s {
-                    TypedPlaceStep::DynamicIndex { index, .. } => {
-                        ctx.expr_may_read_place(index, place)
-                    }
-                    TypedPlaceStep::StaticOffset(_) => false,
-                }) || ctx.expr_may_read_place(value, place)
+                let deref_reads = match &target.root {
+                    TypedPlaceRoot::Deref(p) => ctx.expr_may_read_place(p, place),
+                    TypedPlaceRoot::Var { .. } => false,
+                };
+                if deref_reads
+                    || target.steps.iter().any(|s| match s {
+                        TypedPlaceStep::DynamicIndex { index, .. } => {
+                            ctx.expr_may_read_place(index, place)
+                        }
+                        TypedPlaceStep::StaticOffset(_) => false,
+                    })
+                    || ctx.expr_may_read_place(value, place)
                 {
                     return true;
                 }
             }
             TypedStmt::CompoundAssign { target, value, .. } => {
-                let tp = Place::global(target.root.0, target.ty);
-                let _ = tp;
-                let base_ty = target.ty;
-                let root_place = if target.is_global {
-                    Place::global(target.root.0, base_ty)
-                } else if let Some(&(pidx, is_ind)) = ctx.param_info.get(&target.root) {
-                    if is_ind {
-                        Place::indirect_param(pidx, base_ty)
-                    } else {
-                        Place::param(pidx, base_ty)
-                    }
-                } else {
-                    Place::local(
-                        match ctx.local_places[&target.root].root {
-                            PlaceRoot::Local(lid) => lid,
-                            _ => unreachable!(),
-                        },
-                        base_ty,
-                    )
-                };
-                if root_place.root == place.root
+                if typed_place_may_alias(ctx, target, place)
                     || target.steps.iter().any(|s| match s {
                         TypedPlaceStep::DynamicIndex { index, .. } => {
                             ctx.expr_may_read_place(index, place)
@@ -2100,12 +2836,15 @@ fn block_may_read_place(ctx: &LowerCtx<'_>, block: &TypedBlock, place: Place) ->
                     return true;
                 }
             }
-            TypedStmt::Loop { body } => {
+            TypedStmt::Loop { body } | TypedStmt::Unsafe(body) => {
                 if block_may_read_place(ctx, body, place) {
                     return true;
                 }
             }
-            TypedStmt::Match { scrutinee, arms } => {
+            TypedStmt::Asm { .. } => return true,
+            TypedStmt::Match {
+                scrutinee, arms, ..
+            } => {
                 if ctx.expr_may_read_place(scrutinee, place)
                     || arms.iter().any(|a| {
                         ctx.pattern_may_read_place(&a.pattern, place)
@@ -2128,7 +2867,18 @@ fn block_may_read_place(ctx: &LowerCtx<'_>, block: &TypedBlock, place: Place) ->
 
 fn typed_place_may_alias(ctx: &LowerCtx<'_>, target: &TypedPlace, place: Place) -> bool {
     let base_ty = target.ty;
-    let base = ctx.var_place(target.root, target.is_global, base_ty);
+    let base = match &target.root {
+        TypedPlaceRoot::Var { id, is_global } => ctx.var_place(*id, *is_global, base_ty),
+        TypedPlaceRoot::Deref(_) => {
+            return matches!(
+                place.root,
+                PlaceRoot::Global(_)
+                    | PlaceRoot::IndirectParam(_)
+                    | PlaceRoot::IndirectLocal(_)
+                    | PlaceRoot::SretPtr
+            );
+        }
+    };
     let has_dyn = target
         .steps
         .iter()
@@ -2161,7 +2911,12 @@ fn block_may_mutate_place(ctx: &LowerCtx<'_>, block: &TypedBlock, place: Place) 
         match stmt {
             TypedStmt::Assign { target, value }
             | TypedStmt::CompoundAssign { target, value, .. } => {
-                if typed_place_may_alias(ctx, target, place)
+                let deref_mut = match &target.root {
+                    TypedPlaceRoot::Deref(p) => ctx.expr_may_mutate_place(p, place),
+                    TypedPlaceRoot::Var { .. } => false,
+                };
+                if deref_mut
+                    || typed_place_may_alias(ctx, target, place)
                     || target.steps.iter().any(|s| match s {
                         TypedPlaceStep::DynamicIndex { index, .. } => {
                             ctx.expr_may_mutate_place(index, place)
@@ -2199,12 +2954,15 @@ fn block_may_mutate_place(ctx: &LowerCtx<'_>, block: &TypedBlock, place: Place) 
                     return true;
                 }
             }
-            TypedStmt::Loop { body } => {
+            TypedStmt::Loop { body } | TypedStmt::Unsafe(body) => {
                 if block_may_mutate_place(ctx, body, place) {
                     return true;
                 }
             }
-            TypedStmt::Match { scrutinee, arms } => {
+            TypedStmt::Asm { .. } => return true,
+            TypedStmt::Match {
+                scrutinee, arms, ..
+            } => {
                 if ctx.expr_may_mutate_place(scrutinee, place)
                     || arms.iter().any(|a| {
                         ctx.pattern_may_mutate_place(&a.pattern, place)
@@ -2230,6 +2988,7 @@ fn block_has_control_or_side_effects(ctx: &LowerCtx<'_>, block: &TypedBlock) -> 
         match stmt {
             TypedStmt::Assign { .. }
             | TypedStmt::CompoundAssign { .. }
+            | TypedStmt::Asm { .. }
             | TypedStmt::Return { .. }
             | TypedStmt::Break
             | TypedStmt::Continue => return true,
@@ -2259,12 +3018,14 @@ fn block_has_control_or_side_effects(ctx: &LowerCtx<'_>, block: &TypedBlock) -> 
                     return true;
                 }
             }
-            TypedStmt::Loop { body } => {
+            TypedStmt::Loop { body } | TypedStmt::Unsafe(body) => {
                 if block_has_control_or_side_effects(ctx, body) {
                     return true;
                 }
             }
-            TypedStmt::Match { scrutinee, arms } => {
+            TypedStmt::Match {
+                scrutinee, arms, ..
+            } => {
                 if ctx.expr_has_control_or_side_effects(scrutinee)
                     || arms.iter().any(|a| {
                         LowerCtx::pattern_has_side_effects(&a.pattern)
@@ -2346,6 +3107,23 @@ fn pack_temp_slots(
             MirStmt::LifetimeStart(lid) => {
                 if reusable[lid.0] {
                     defs.push(lid.0);
+                }
+            }
+            MirStmt::AddrOf { dst, src } => {
+                add_read(*src, &mut uses);
+                add_write(*dst, false, &mut uses, &mut defs);
+            }
+            MirStmt::PtrOffset {
+                dst, ptr, count, ..
+            } => {
+                add_read(*ptr, &mut uses);
+                add_read(*count, &mut uses);
+                add_write(*dst, false, &mut uses, &mut defs);
+            }
+            MirStmt::AsmBlock { touched_places, .. } => {
+                for &p in touched_places {
+                    add_read(p, &mut uses);
+                    add_write(p, true, &mut uses, &mut defs);
                 }
             }
             MirStmt::BoundsCheck { index, .. } => add_read(*index, &mut uses),

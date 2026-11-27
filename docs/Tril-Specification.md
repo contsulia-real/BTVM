@@ -28,7 +28,7 @@ Tril 是专为 **BTVM 存算一体（TCIM）无通用寄存器架构**设计的*
 - **路径分隔符**：模块导入、枚举变体、静态构造、成员访问统一使用 `.`（不存在 `::`）。
 - **标识符**：`[A-Za-z_][A-Za-z0-9_]*`，严格区分大小写，不可与硬关键字同名。
 - **硬保留关键字（禁止用作变量、字段、类型或普通函数名）**：
-  - 声明与控制：`val` `var` `func` `struct` `enum` `interface` `extend` `match` `if` `else` `while` `for` `in` `loop` `break` `continue` `return` `use` `const` `move` `unsafe` `asm`
+  - 声明与控制：`val` `var` `func` `struct` `enum` `interface` `extend` `match` `if` `else` `while` `for` `in` `loop` `break` `continue` `return` `use` `pub` `const` `move` `unsafe` `asm`
   - 布尔与字面关键字：`true` `false` `null`
   - **保留文字运算符**：`add` `sub` `mul` `div` `mod` `and` `or` `not` `xor` `is` `is_not` `as` `to`（严禁两词连写 `is not`）。
 
@@ -120,6 +120,15 @@ Tril 是专为 **BTVM 存算一体（TCIM）无通用寄存器架构**设计的*
 - **普通名称分支模式**：仅能解析为命名常量、无载荷枚举变体或**唯一可解析的单参 `bool` 谓词函数**（形参不得为 `var`，且允许 `scrutinee` 按 §4.2 无损隐式拓宽至其形参类型）。
 - **穷尽性与融合降级**：谓词分支不参与静态穷尽证明（含谓词或未覆盖全值的 `match` 必须写 `_`）。纯常量三路模式（`trit`、`a cmp b`、`sign(x)`、`fx fcmp fy`）通过静态穷尽检查并直接融合降级为 `BR3`/`BRCMP`/`BRS`/`FCMP`。
 - 若 `match` 用作表达式，所有分支体类型必须相同或按 §4.2 存在唯一统一无损目标类型。
+
+### 2.7 多模块、文件映射、`use` 导入与 `pub` 可见性规则
+
+1. **1 文件 = 1 模块**：无需 `mod` 声明或项目清单文件；传给 `tric` 的入口文件 `<entry.tril>` 所在目录为模块根 `<root>`，所有 `use` 均采用相对 `<root>` 的路径（如 `use a.b` 对应 `<root>/a/b.tril`）。`<root>/math.tril` 与 `<root>/math/vec.tril` 可自然共存；`std` / `std.*` 保留给内置标准库，用户文件不可抢占或遮蔽。
+2. **`use` 导入与 `pub use` 重导出**：支持 `use a.b`、`use a.b.Sym`、`use a.b as alias` / `use a.b.Sym as Alias`、`use a.b.{X, Y as Z}` 与 `use a.b.*`；支持 `pub use` 对目标模块中已标为 `pub` 的符号/模块/通配符进行重导出（严禁重导出私有项）。
+3. **跨模块解析与消歧**：跨模块引用须通过 `use` 静态声明；`use a.b` 同时绑定短名 `b` 与完整路径 `a.b`。若导入名称发生冲突，直接写无限定短名将编译报错，须通过完整路径 `a.b.Sym` 或 `as` 别名消歧。
+4. **`pub` 可见性**：顶层声明（`func` / `struct` / `enum` / `interface` / `val` / `var` / 扩展方法 `func T.m`）默认模块私有，须显式加 `pub` 对外导出。`pub struct` 内部字段（`pub val` / `pub var`）与方法（`pub func`）亦默认私有；只要存在任何私有字段，模块外部禁止直接用结构体字面量构造（须通过 `pub func` 工厂构造）。`pub enum` 自动导出其全部变体与载荷。
+5. **跨模块扩展方法**：`pub func T.m(self / var self, ...)` 须显式导入其定义模块（`use a.b` / `use a.b.*`）或方法名（`use a.b.m`）后方可在当前文件调用；若同时引入多个同名扩展方法则编译报错。
+6. **严格 DAG、拓扑全局初始化与入口**：禁止模块级循环 `use`；跨模块全局变量按模块依赖拓扑序（被依赖模块先于依赖模块、模块内自上而下）完成初始化；仅入口文件可定义程序入口 `func main()`。
 
 ---
 
@@ -220,6 +229,7 @@ Tril 是专为 **BTVM 存算一体（TCIM）无通用寄存器架构**设计的*
 | `func f(move x: T)`（显式 `move` 形参） | **消耗所有权**：调用点按 `move` 语义移交，由被调函数负责最终 Drop |
 
 - **拥有型变量重新赋值顺序（`x = expr`，`x` 为 `Move` 类型）**：必须严格按以下顺序执行——**先将 `expr` 完整求值至独立临时槽 → 再对旧 `x` 执行 `Drop` → 最后将新值移动到 `x`**，彻底避免在 `x = x.concat("!")` 或类似自引用右值尚未读完旧 `x` 时提前释放底层内存。
+- **自定义 RAII 析构器（`func drop(var self) -> unit`）**：结构体只要声明 `func drop(var self) -> unit`，即自动成为 `Move`/`Drop` 拥有型类型（包含其作为字段、变体载荷或非空定长向量元素的复合类型亦自动继承 `Move`/`Drop` 属性）；编译器在作用域退出、`return`/`break`/`continue`/`?` 提前退出及重新赋值时按逆序确定性调用，且禁止用户代码显式手动调用 `.drop()`。
 
 ### 5.2 独占可变借用与显式 `self` / `var self` 签名
 

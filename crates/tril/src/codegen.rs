@@ -387,6 +387,55 @@ impl<'a> Emitter<'a> {
     fn emit_stmt(&mut self, func: &MirFunc, frame_locals: i64, probed_to: i64, stmt: &MirStmt) {
         match stmt {
             MirStmt::LifetimeStart(_) => {}
+            MirStmt::AddrOf { dst, src } => {
+                let d = self.resolve_place_addr(func, *dst, 0, 0);
+                self.emit_addr_of(func, &d, *src);
+            }
+            MirStmt::PtrOffset {
+                dst,
+                ptr,
+                count,
+                stride_trits,
+            } => {
+                let d = self.resolve_place_addr(func, *dst, 0, 0);
+                let p = self.resolve_place_addr(func, *ptr, 0, 1);
+                if *stride_trits == 0 {
+                    if dst != ptr {
+                        writeln!(self.code, "    COPY {d}, {p}, 27").unwrap();
+                    }
+                } else {
+                    let c = self.resolve_place_addr(func, *count, 0, 2);
+                    let t_const = self.scratch_const(func);
+                    let t_w27 = self.scratch_w27(func);
+                    writeln!(self.code, "    FILL.27 {t_const}, {stride_trits}, 1").unwrap();
+                    writeln!(self.code, "    MUL.27 {t_w27}, {c}, {t_const}, 1").unwrap();
+                    writeln!(self.code, "    ADD.27 {d}, {p}, {t_w27}, 1").unwrap();
+                }
+            }
+            MirStmt::AsmBlock { parts, .. } => {
+                let mut rendered = String::new();
+                for part in parts {
+                    match part {
+                        MirAsmPart::Raw(text) => rendered.push_str(text),
+                        MirAsmPart::PlaceAddr(place) => {
+                            let s = self.resolve_place_addr(func, *place, 0, 0);
+                            rendered.push_str(&s);
+                        }
+                        MirAsmPart::IndirectPtrPlace(place) => {
+                            let inner = self.resolve_place_addr(func, *place, 0, 0);
+                            rendered.push('[');
+                            rendered.push_str(&inner);
+                            rendered.push(']');
+                        }
+                    }
+                }
+                for line in rendered.lines() {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        writeln!(self.code, "    {trimmed}").unwrap();
+                    }
+                }
+            }
             MirStmt::BoundsCheck { index, len } => {
                 if *len == 0 {
                     writeln!(self.code, "    TRAP 1").unwrap();
@@ -546,6 +595,7 @@ impl<'a> Emitter<'a> {
                     UnaryOp::NotBool | UnaryOp::NotTrit => {
                         writeln!(self.code, "    NOT {d}, {s}, 1").unwrap();
                     }
+                    UnaryOp::Deref => unreachable!("deref lowered via IndirectLocal"),
                 }
             }
             MirStmt::Cmp3 { dst, lhs, rhs } => {
@@ -649,6 +699,7 @@ impl<'a> Emitter<'a> {
                         writeln!(self.code, "    NOT {d}, {s}, {len}").unwrap();
                     }
                     UnaryOp::NotBool => unreachable!("bool vectors do not have `!`"),
+                    UnaryOp::Deref => unreachable!("deref lowered via IndirectLocal"),
                 }
             }
             MirStmt::VecBinary {
