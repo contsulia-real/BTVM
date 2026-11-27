@@ -130,7 +130,7 @@ impl Parser {
         if self.peek().kind == TokenKind::Lt {
             self.advance();
             loop {
-                generics.push(self.parse_type()?);
+                generics.push(self.parse_type_arg()?);
                 if self.peek().kind == TokenKind::Comma {
                     self.advance();
                     continue;
@@ -152,6 +152,26 @@ impl Parser {
             nullable,
             span: start_span.merge(end_span),
         })
+    }
+
+    fn parse_type_arg(&mut self) -> Result<TypeArg, CompileError> {
+        match &self.peek().kind {
+            TokenKind::IntLit(_) => {
+                let tok = self.advance();
+                let TokenKind::IntLit(raw) = tok.kind else {
+                    unreachable!();
+                };
+                let n = raw.parse::<u32>().map_err(|_| {
+                    CompileError::new(tok.span, "const generic integer length out of range")
+                })?;
+                Ok(TypeArg::ConstInt(n, tok.span))
+            }
+            TokenKind::Minus => Err(CompileError::new(
+                self.peek().span,
+                "vector length must be a non-negative integer",
+            )),
+            _ => Ok(TypeArg::Type(self.parse_type()?)),
+        }
     }
 
     fn parse_field_decl(&mut self) -> Result<FieldDecl, CompileError> {
@@ -737,7 +757,12 @@ impl Parser {
             // `a b c` / `a b(c)` / `rect move_x (-5)` (`InfixCall`), or `f x` (`PrefixCall`).
             TokenKind::Ident(_) => {
                 let (mid_name, mid_span) = self.expect_ident("expected identifier")?;
-                let expr = if matches!(self.peek().kind, TokenKind::Dot | TokenKind::LBracket)
+                let is_attached_index = matches!(first.kind, ExprKind::Ident(_))
+                    && self.peek().kind == TokenKind::LBracket
+                    && mid_span.end == self.peek().span.start
+                    && !self.looks_like_vec_literal();
+                let expr = if matches!(self.peek().kind, TokenKind::Dot)
+                    || is_attached_index
                     || (!in_header && self.peek().kind == TokenKind::LBrace)
                     || (self.peek().kind == TokenKind::Lt
                         && self.looks_like_generic_call_or_member())
@@ -828,7 +853,32 @@ impl Parser {
                 | TokenKind::StringLit(_)
                 | TokenKind::Kw(Kw::True | Kw::False | Kw::Null)
                 | TokenKind::LParen
+                | TokenKind::LBracket
         )
+    }
+
+    fn looks_like_vec_literal(&self) -> bool {
+        if self.peek().kind != TokenKind::LBracket {
+            return false;
+        }
+        let mut depth = 0usize;
+        let mut idx = self.pos;
+        while idx < self.tokens.len() {
+            match self.tokens[idx].kind {
+                TokenKind::LBracket | TokenKind::LParen | TokenKind::LBrace => depth += 1,
+                TokenKind::RBracket | TokenKind::RParen | TokenKind::RBrace => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return idx == self.pos + 1;
+                    }
+                }
+                TokenKind::Comma | TokenKind::Semi if depth == 1 => return true,
+                TokenKind::Eof => return false,
+                _ => {}
+            }
+            idx += 1;
+        }
+        false
     }
 
     fn ensure_no_paren_call_terminated(&self) -> Result<(), CompileError> {
@@ -1040,6 +1090,7 @@ impl Parser {
                     span: tok.span.merge(close.span),
                 }
             }
+            TokenKind::LBracket => self.parse_vec_literal_or_repeat(tok.span)?,
             _ => {
                 return Err(CompileError::new(
                     tok.span,
@@ -1048,6 +1099,54 @@ impl Parser {
             }
         };
         self.parse_postfix(primary)
+    }
+
+    fn parse_vec_literal_or_repeat(&mut self, open_span: Span) -> Result<Expr, CompileError> {
+        if self.peek().kind == TokenKind::RBracket {
+            let close = self.advance();
+            return Ok(Expr {
+                kind: ExprKind::VecLit(Vec::new()),
+                span: open_span.merge(close.span),
+            });
+        }
+        let first = self.parse_expr(false)?;
+        if self.peek().kind == TokenKind::Semi {
+            self.advance();
+            let count_tok = self.advance();
+            let len = match count_tok.kind {
+                TokenKind::IntLit(raw) => raw.parse::<u32>().map_err(|_| {
+                    CompileError::new(count_tok.span, "vector repeat length exceeds u32 capacity")
+                })?,
+                _ => {
+                    return Err(CompileError::new(
+                        count_tok.span,
+                        "expected non-negative integer repeat length after ';'",
+                    ));
+                }
+            };
+            let close = self.expect(TokenKind::RBracket, "expected ']' closing repeat vector")?;
+            return Ok(Expr {
+                kind: ExprKind::VecRepeat {
+                    value: Box::new(first),
+                    len,
+                    len_span: count_tok.span,
+                },
+                span: open_span.merge(close.span),
+            });
+        }
+        let mut elems = vec![first];
+        while self.peek().kind == TokenKind::Comma {
+            self.advance();
+            if self.peek().kind == TokenKind::RBracket {
+                break;
+            }
+            elems.push(self.parse_expr(false)?);
+        }
+        let close = self.expect(TokenKind::RBracket, "expected ']' closing vector literal")?;
+        Ok(Expr {
+            kind: ExprKind::VecLit(elems),
+            span: open_span.merge(close.span),
+        })
     }
 
     fn parse_atom_from_ident(
@@ -1212,14 +1311,14 @@ impl Parser {
         false
     }
 
-    fn try_parse_generic_args(&mut self) -> Vec<TypeRef> {
+    fn try_parse_generic_args(&mut self) -> Vec<TypeArg> {
         if !self.looks_like_generic_call_or_member() {
             return Vec::new();
         }
         let saved = self.pos;
         self.advance(); // '<'
         let mut out = Vec::new();
-        while let Ok(t) = self.parse_type() {
+        while let Ok(t) = self.parse_type_arg() {
             out.push(t);
             if self.peek().kind == TokenKind::Comma {
                 self.advance();
@@ -1289,16 +1388,21 @@ impl Parser {
 
 fn expr_to_assign_target(expr: Expr) -> Option<AssignTarget> {
     let span = expr.span;
-    let mut fields = Vec::new();
+    let mut steps = Vec::new();
     let mut cur = expr;
     loop {
+        let cur_span = cur.span;
         match cur.kind {
             ExprKind::Ident(base) => {
-                fields.reverse();
-                return Some(AssignTarget { base, fields, span });
+                steps.reverse();
+                return Some(AssignTarget { base, steps, span });
             }
             ExprKind::MemberAccess { target, member } => {
-                fields.push(member);
+                steps.push(AssignStep::Field(member, cur_span));
+                cur = *target;
+            }
+            ExprKind::Index { target, index } => {
+                steps.push(AssignStep::Index(*index, cur_span));
                 cur = *target;
             }
             _ => return None,
@@ -1427,6 +1531,32 @@ mod tests {
             parse_expr_str("a b 5").unwrap().kind,
             ExprKind::InfixCall { .. }
         ));
+        assert!(matches!(
+            parse_expr_str("a dot [1, 2]").unwrap().kind,
+            ExprKind::InfixCall { .. }
+        ));
+        assert!(matches!(
+            parse_expr_str("[1, 2] dot [3, 4]").unwrap().kind,
+            ExprKind::InfixCall { .. }
+        ));
+    }
+
+    #[test]
+    fn parses_vectors_repeats_and_indexed_assign_targets() {
+        let src = "
+            struct Box { var arr: vec<vec<i3, 2>, 3> }
+            func main() -> i27 {
+                var a: vec<i27, 4> = [1, 2, 3, 4]
+                val b: vec<i27, 4> = [0; 4]
+                val e: vec<i27, 0> = []
+                var bx: Box = Box { arr: [[1, 2]; 3] }
+                a[1] = 10
+                bx.arr[0][1] += 2
+                return a[1]
+            }
+        ";
+        let prog = parse(tokenize(src).unwrap()).unwrap();
+        assert_eq!(prog.items.len(), 2);
     }
 
     #[test]

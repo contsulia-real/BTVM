@@ -22,9 +22,15 @@ pub enum Mutability {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TypeArg {
+    Type(TypeRef),
+    ConstInt(u32, Span),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TypeRef {
     pub name: String,
-    pub generics: Vec<TypeRef>,
+    pub generics: Vec<TypeArg>,
     pub nullable: bool,
     pub span: Span,
 }
@@ -104,9 +110,15 @@ pub enum AssignOp {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AssignStep {
+    Field(String, Span),
+    Index(Expr, Span),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssignTarget {
     pub base: String,
-    pub fields: Vec<String>,
+    pub steps: Vec<AssignStep>,
     pub span: Span,
 }
 
@@ -264,9 +276,15 @@ pub enum ExprKind {
         type_name: String,
         fields: Vec<(String, Expr, Span)>,
     },
+    VecLit(Vec<Expr>),
+    VecRepeat {
+        value: Box<Expr>,
+        len: u32,
+        len_span: Span,
+    },
     Call {
         callee: Box<Expr>,
-        generics: Vec<TypeRef>,
+        generics: Vec<TypeArg>,
         args: Vec<Expr>,
     },
     MemberAccess {
@@ -276,7 +294,7 @@ pub enum ExprKind {
     MemberCall {
         target: Box<Expr>,
         member: String,
-        generics: Vec<TypeRef>,
+        generics: Vec<TypeArg>,
         args: Vec<Expr>,
     },
     Index {

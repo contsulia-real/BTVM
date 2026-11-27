@@ -105,11 +105,13 @@ fn lower_global_init(
         types,
         func_ios,
         global_is_var,
+        param_is_var: Vec::new(),
         func_ret_ty: Type::Unit,
         param_info: HashMap::new(),
         local_places: HashMap::new(),
         local_is_var: HashMap::new(),
         temp_locals: HashSet::new(),
+        addr_taken_temps: HashSet::new(),
         locals: Vec::new(),
         locals_trits: 0,
         blocks: vec![BasicBlock {
@@ -127,14 +129,14 @@ fn lower_global_init(
         if let Some(init) = &g.init {
             let dst = Place::global(idx, g.ty);
             let res = ctx.lower_expr(init, Some(dst));
-            if res != dst {
+            if res != dst && types.width_trits(g.ty) > 0 {
                 ctx.emit(MirStmt::Copy { dst, src: res });
             }
         }
     }
     ctx.set_term(MirTerm::Return);
 
-    MirFunc {
+    let mut mir_fn = MirFunc {
         id,
         symbol: "__init_globals".to_string(),
         has_sret: false,
@@ -144,7 +146,9 @@ fn lower_global_init(
         locals: ctx.locals,
         locals_trits: ctx.locals_trits,
         blocks: ctx.blocks,
-    }
+    };
+    pack_temp_slots(&mut mir_fn, types, &ctx.temp_locals, &ctx.addr_taken_temps);
+    mir_fn
 }
 
 fn lower_func(
@@ -161,17 +165,20 @@ fn lower_func(
             (v.ty, v.is_var)
         })
         .collect();
+    let param_is_var: Vec<bool> = param_specs.iter().map(|&(_, iv)| iv).collect();
     let (has_sret, params, io_size) = compute_io_layout(types, f.return_type, &param_specs);
 
     let mut ctx = LowerCtx {
         types,
         func_ios,
         global_is_var,
+        param_is_var,
         func_ret_ty: f.return_type,
         param_info: HashMap::new(),
         local_places: HashMap::new(),
         local_is_var: HashMap::new(),
         temp_locals: HashSet::new(),
+        addr_taken_temps: HashSet::new(),
         locals: Vec::new(),
         locals_trits: 0,
         blocks: vec![BasicBlock {
@@ -203,7 +210,7 @@ fn lower_func(
         ctx.set_term(MirTerm::Return);
     }
 
-    MirFunc {
+    let mut mir_fn = MirFunc {
         id: f.id,
         symbol: f.symbol.clone(),
         has_sret,
@@ -213,18 +220,22 @@ fn lower_func(
         locals: ctx.locals,
         locals_trits: ctx.locals_trits,
         blocks: ctx.blocks,
-    }
+    };
+    pack_temp_slots(&mut mir_fn, types, &ctx.temp_locals, &ctx.addr_taken_temps);
+    mir_fn
 }
 
 struct LowerCtx<'a> {
     types: &'a TypeRegistry,
     func_ios: &'a [FuncIoInfo],
     global_is_var: &'a [bool],
+    param_is_var: Vec<bool>,
     func_ret_ty: Type,
     param_info: HashMap<VarId, (usize, bool)>,
     local_places: HashMap<VarId, Place>,
     local_is_var: HashMap<LocalId, bool>,
     temp_locals: HashSet<LocalId>,
+    addr_taken_temps: HashSet<LocalId>,
     locals: Vec<MirLocal>,
     locals_trits: i64,
     blocks: Vec<BasicBlock>,
@@ -237,7 +248,6 @@ struct LowerCtx<'a> {
 impl<'a> LowerCtx<'a> {
     fn alloc_local(&mut self, name: String, ty: Type) -> Place {
         let w = i64::from(self.types.width_trits(ty));
-        assert!(w > 0);
         self.locals_trits += w;
         let id = LocalId(self.locals.len());
         self.locals.push(MirLocal {
@@ -256,6 +266,7 @@ impl<'a> LowerCtx<'a> {
         if let PlaceRoot::Local(lid) = p.root {
             self.local_is_var.insert(lid, false);
             self.temp_locals.insert(lid);
+            self.emit(MirStmt::LifetimeStart(lid));
         }
         p
     }
@@ -310,12 +321,86 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    fn lower_typed_place(&self, p: &TypedPlace) -> Place {
-        let base = self.var_place(p.root, p.is_global, p.ty);
-        Place {
-            root: base.root,
-            offset_trits: i64::from(p.offset_trits),
-            ty: p.ty,
+    fn lower_typed_place(&mut self, p: &TypedPlace) -> Place {
+        let mut cur = self.var_place(p.root, p.is_global, p.ty);
+        for step in &p.steps {
+            match step {
+                TypedPlaceStep::StaticOffset(off) => {
+                    cur = cur.project(i64::from(*off), p.ty);
+                }
+                TypedPlaceStep::DynamicIndex {
+                    index,
+                    len,
+                    elem_width_trits,
+                } => {
+                    let idx_p = self.lower_expr(index, None);
+                    self.emit(MirStmt::BoundsCheck {
+                        index: idx_p,
+                        len: *len,
+                    });
+                    let ptr_p = self.new_temp(Type::I27);
+                    let PlaceRoot::Local(ptr_lid) = ptr_p.root else {
+                        unreachable!();
+                    };
+                    if let PlaceRoot::Local(base_lid) = cur.root {
+                        if self.temp_locals.contains(&base_lid) {
+                            self.addr_taken_temps.insert(base_lid);
+                        }
+                    }
+                    self.emit(MirStmt::IndexAddr {
+                        dst_ptr: ptr_p,
+                        base: cur,
+                        index: idx_p,
+                        stride_trits: *elem_width_trits,
+                    });
+                    cur = Place::indirect_local(ptr_lid, p.ty);
+                }
+            }
+        }
+        cur
+    }
+
+    fn lower_expr_addr_place(&mut self, expr: &TypedExpr) -> Place {
+        match &expr.kind {
+            TypedExprKind::Var { id, is_global } => self.var_place(*id, *is_global, expr.ty),
+            TypedExprKind::FieldAccess { base, offset_trits } => self
+                .lower_expr_addr_place(base)
+                .project(i64::from(*offset_trits), expr.ty),
+            TypedExprKind::Index {
+                target,
+                index,
+                len,
+                elem_width_trits,
+                const_index,
+            } => {
+                let base_p = self.lower_expr_addr_place(target);
+                if let Some(k) = const_index {
+                    base_p.project(i64::from(k * elem_width_trits), expr.ty)
+                } else {
+                    let idx_p = self.lower_expr(index, None);
+                    self.emit(MirStmt::BoundsCheck {
+                        index: idx_p,
+                        len: *len,
+                    });
+                    let ptr_p = self.new_temp(Type::I27);
+                    let PlaceRoot::Local(ptr_lid) = ptr_p.root else {
+                        unreachable!();
+                    };
+                    if let PlaceRoot::Local(base_lid) = base_p.root {
+                        if self.temp_locals.contains(&base_lid) {
+                            self.addr_taken_temps.insert(base_lid);
+                        }
+                    }
+                    self.emit(MirStmt::IndexAddr {
+                        dst_ptr: ptr_p,
+                        base: base_p,
+                        index: idx_p,
+                        stride_trits: *elem_width_trits,
+                    });
+                    Place::indirect_local(ptr_lid, expr.ty)
+                }
+            }
+            _ => unreachable!("checked addressable place expression"),
         }
     }
 
@@ -326,28 +411,57 @@ impl<'a> LowerCtx<'a> {
                 self.try_expr_place(base)?
                     .project(i64::from(*offset_trits), expr.ty),
             ),
+            TypedExprKind::Index {
+                target,
+                elem_width_trits,
+                const_index: Some(k),
+                ..
+            } => Some(
+                self.try_expr_place(target)?
+                    .project(i64::from(k * elem_width_trits), expr.ty),
+            ),
             _ => None,
         }
     }
 
     fn places_may_alias(&self, a: Place, b: Place) -> bool {
+        let wa = i64::from(self.types.width_trits(a.ty));
+        let wb = i64::from(self.types.width_trits(b.ty));
+        if wa == 0 || wb == 0 {
+            return false;
+        }
         match (a.root, b.root) {
             (r1, r2) if r1 == r2 => {
-                let wa = i64::from(self.types.width_trits(a.ty));
-                let wb = i64::from(self.types.width_trits(b.ty));
-                if wa == 0 || wb == 0 {
-                    return false;
+                if matches!(r1, PlaceRoot::IndirectLocal(_)) {
+                    return true;
                 }
                 let a_end = a.offset_trits + wa;
                 let b_end = b.offset_trits + wb;
                 a.offset_trits < b_end && b.offset_trits < a_end
             }
-            (
-                PlaceRoot::Global(_) | PlaceRoot::IndirectParam(_) | PlaceRoot::SretPtr,
-                PlaceRoot::Global(_) | PlaceRoot::IndirectParam(_) | PlaceRoot::SretPtr,
-            ) => true,
+            (PlaceRoot::IndirectLocal(_), other) | (other, PlaceRoot::IndirectLocal(_)) => {
+                !matches!(
+                    other,
+                    PlaceRoot::Local(lid)
+                        if self.temp_locals.contains(&lid) && !self.addr_taken_temps.contains(&lid)
+                )
+            }
+            (PlaceRoot::SretPtr, PlaceRoot::Global(_) | PlaceRoot::IndirectParam(_))
+            | (PlaceRoot::Global(_) | PlaceRoot::IndirectParam(_), PlaceRoot::SretPtr) => false,
+            (PlaceRoot::IndirectParam(i), PlaceRoot::IndirectParam(j)) => {
+                !(self.param_is_var[i] || self.param_is_var[j])
+            }
+            (PlaceRoot::Global(_), PlaceRoot::IndirectParam(i))
+            | (PlaceRoot::IndirectParam(i), PlaceRoot::Global(_)) => !self.param_is_var[i],
+            (PlaceRoot::Global(_), PlaceRoot::Global(_)) => false,
             _ => false,
         }
+    }
+
+    fn can_write_vec_op_directly(&self, dst: Place, inputs: &[Place]) -> bool {
+        inputs
+            .iter()
+            .all(|&inp| inp == dst || !self.places_may_alias(dst, inp))
     }
 
     fn lower_block(&mut self, block: &TypedBlock) {
@@ -364,8 +478,50 @@ impl<'a> LowerCtx<'a> {
             TypedStmt::Assign { target, value } => {
                 let dst = self.lower_typed_place(target);
                 let res = self.lower_expr(value, Some(dst));
-                if res != dst {
+                if res != dst && self.types.width_trits(dst.ty) > 0 {
                     self.emit(MirStmt::Copy { dst, src: res });
+                }
+            }
+            TypedStmt::CompoundAssign { target, op, value } => {
+                let dst = self.lower_typed_place(target);
+                let lhs = if self.expr_may_mutate_place(value, dst) {
+                    let pinned = self.new_temp(dst.ty);
+                    self.emit(MirStmt::Copy {
+                        dst: pinned,
+                        src: dst,
+                    });
+                    pinned
+                } else {
+                    dst
+                };
+                let rhs = self.lower_expr(value, None);
+                if let Type::Vec(vid) = dst.ty {
+                    let vdef = self.types.vec_def(vid);
+                    if vdef.len > 0 {
+                        let out = if self.can_write_vec_op_directly(dst, &[lhs, rhs]) {
+                            dst
+                        } else {
+                            self.new_temp(dst.ty)
+                        };
+                        self.emit(MirStmt::VecBinary {
+                            dst: out,
+                            op: *op,
+                            lhs,
+                            rhs,
+                            elem_ty: vdef.elem,
+                            len: vdef.len,
+                        });
+                        if out != dst {
+                            self.emit(MirStmt::Copy { dst, src: out });
+                        }
+                    }
+                } else {
+                    self.emit(MirStmt::Binary {
+                        dst,
+                        op: *op,
+                        lhs,
+                        rhs,
+                    });
                 }
             }
             TypedStmt::If {
@@ -763,7 +919,10 @@ impl<'a> LowerCtx<'a> {
         match pat {
             TypedPattern::Predicate { .. } => matches!(
                 place.root,
-                PlaceRoot::Global(_) | PlaceRoot::IndirectParam(_) | PlaceRoot::SretPtr
+                PlaceRoot::Global(_)
+                    | PlaceRoot::IndirectParam(_)
+                    | PlaceRoot::IndirectLocal(_)
+                    | PlaceRoot::SretPtr
             ),
             TypedPattern::ConstVar { id, is_global, ty } => {
                 self.places_may_alias(self.var_place(*id, *is_global, *ty), place)
@@ -780,7 +939,10 @@ impl<'a> LowerCtx<'a> {
         match pat {
             TypedPattern::Predicate { .. } => matches!(
                 place.root,
-                PlaceRoot::Global(_) | PlaceRoot::IndirectParam(_) | PlaceRoot::SretPtr
+                PlaceRoot::Global(_)
+                    | PlaceRoot::IndirectParam(_)
+                    | PlaceRoot::IndirectLocal(_)
+                    | PlaceRoot::SretPtr
             ),
             _ => false,
         }
@@ -800,15 +962,38 @@ impl<'a> LowerCtx<'a> {
             | TypedExprKind::BoolConst(_)
             | TypedExprKind::FloatConst(_)
             | TypedExprKind::Var { .. } => false,
-            TypedExprKind::FieldAccess { base, .. } => self.expr_may_read_place(base, place),
+            TypedExprKind::FieldAccess { base, .. }
+            | TypedExprKind::VecRepeat { value: base, .. }
+            | TypedExprKind::VecSum { vec: base, .. } => self.expr_may_read_place(base, place),
+            TypedExprKind::VecLit { elems, .. } => {
+                elems.iter().any(|e| self.expr_may_read_place(e, place))
+            }
+            TypedExprKind::Index { target, index, .. } => {
+                self.expr_may_read_place(target, place) || self.expr_may_read_place(index, place)
+            }
             TypedExprKind::StructLit { fields, .. } => fields
                 .iter()
                 .any(|(_, e)| self.expr_may_read_place(e, place)),
             TypedExprKind::EnumConstruct { args, .. } => {
                 args.iter().any(|(_, e)| self.expr_may_read_place(e, place))
             }
-            TypedExprKind::Cmp3 { lhs, rhs } | TypedExprKind::Binary { lhs, rhs, .. } => {
+            TypedExprKind::Cmp3 { lhs, rhs }
+            | TypedExprKind::Binary { lhs, rhs, .. }
+            | TypedExprKind::VecDot { lhs, rhs, .. }
+            | TypedExprKind::VecTDot { lhs, rhs, .. } => {
                 self.expr_may_read_place(lhs, place) || self.expr_may_read_place(rhs, place)
+            }
+            TypedExprKind::VecSelect3 {
+                mask,
+                neg,
+                zero,
+                pos,
+                ..
+            } => {
+                self.expr_may_read_place(mask, place)
+                    || self.expr_may_read_place(neg, place)
+                    || self.expr_may_read_place(zero, place)
+                    || self.expr_may_read_place(pos, place)
             }
             TypedExprKind::Unary { expr: inner, .. } | TypedExprKind::Cast { expr: inner, .. } => {
                 self.expr_may_read_place(inner, place)
@@ -816,7 +1001,10 @@ impl<'a> LowerCtx<'a> {
             TypedExprKind::Call { args, .. } => {
                 matches!(
                     place.root,
-                    PlaceRoot::Global(_) | PlaceRoot::IndirectParam(_) | PlaceRoot::SretPtr
+                    PlaceRoot::Global(_)
+                        | PlaceRoot::IndirectParam(_)
+                        | PlaceRoot::IndirectLocal(_)
+                        | PlaceRoot::SretPtr
                 ) || args.iter().any(|a| self.expr_may_read_place(a, place))
             }
             TypedExprKind::IfExpr {
@@ -850,8 +1038,11 @@ impl<'a> LowerCtx<'a> {
             PlaceRoot::Global(idx) => !self.global_is_var[idx],
             PlaceRoot::Local(lid) => !self.local_is_var.get(&lid).copied().unwrap_or(false),
             PlaceRoot::Param(_) => true,
-            // IndirectParam / SretPtr might alias a mutable global or var caller slot.
-            PlaceRoot::IndirectParam(_) | PlaceRoot::SretPtr | PlaceRoot::ReturnSlot => false,
+            // IndirectParam / IndirectLocal / SretPtr might alias a mutable global or var caller slot.
+            PlaceRoot::IndirectParam(_)
+            | PlaceRoot::IndirectLocal(_)
+            | PlaceRoot::SretPtr
+            | PlaceRoot::ReturnSlot => false,
         }
     }
 
@@ -867,20 +1058,47 @@ impl<'a> LowerCtx<'a> {
             | TypedExprKind::Var { .. } => false,
             TypedExprKind::FieldAccess { base: inner, .. }
             | TypedExprKind::Unary { expr: inner, .. }
-            | TypedExprKind::Cast { expr: inner, .. } => self.expr_may_mutate_place(inner, place),
+            | TypedExprKind::Cast { expr: inner, .. }
+            | TypedExprKind::VecRepeat { value: inner, .. }
+            | TypedExprKind::VecSum { vec: inner, .. } => self.expr_may_mutate_place(inner, place),
+            TypedExprKind::VecLit { elems, .. } => {
+                elems.iter().any(|e| self.expr_may_mutate_place(e, place))
+            }
+            TypedExprKind::Index { target, index, .. } => {
+                self.expr_may_mutate_place(target, place)
+                    || self.expr_may_mutate_place(index, place)
+            }
             TypedExprKind::StructLit { fields, .. } => fields
                 .iter()
                 .any(|(_, e)| self.expr_may_mutate_place(e, place)),
             TypedExprKind::EnumConstruct { args, .. } => args
                 .iter()
                 .any(|(_, e)| self.expr_may_mutate_place(e, place)),
-            TypedExprKind::Cmp3 { lhs, rhs } | TypedExprKind::Binary { lhs, rhs, .. } => {
+            TypedExprKind::Cmp3 { lhs, rhs }
+            | TypedExprKind::Binary { lhs, rhs, .. }
+            | TypedExprKind::VecDot { lhs, rhs, .. }
+            | TypedExprKind::VecTDot { lhs, rhs, .. } => {
                 self.expr_may_mutate_place(lhs, place) || self.expr_may_mutate_place(rhs, place)
+            }
+            TypedExprKind::VecSelect3 {
+                mask,
+                neg,
+                zero,
+                pos,
+                ..
+            } => {
+                self.expr_may_mutate_place(mask, place)
+                    || self.expr_may_mutate_place(neg, place)
+                    || self.expr_may_mutate_place(zero, place)
+                    || self.expr_may_mutate_place(pos, place)
             }
             TypedExprKind::Call { func, args } => {
                 if matches!(
                     place.root,
-                    PlaceRoot::Global(_) | PlaceRoot::IndirectParam(_) | PlaceRoot::SretPtr
+                    PlaceRoot::Global(_)
+                        | PlaceRoot::IndirectParam(_)
+                        | PlaceRoot::IndirectLocal(_)
+                        | PlaceRoot::SretPtr
                 ) {
                     return true;
                 }
@@ -934,19 +1152,50 @@ impl<'a> LowerCtx<'a> {
             | TypedExprKind::BoolConst(_)
             | TypedExprKind::FloatConst(_)
             | TypedExprKind::Var { .. } => false,
-            TypedExprKind::FieldAccess { base, .. } => self.expr_has_control_or_side_effects(base),
+            TypedExprKind::FieldAccess { base, .. }
+            | TypedExprKind::Unary { expr: base, .. }
+            | TypedExprKind::Cast { expr: base, .. }
+            | TypedExprKind::VecRepeat { value: base, .. }
+            | TypedExprKind::VecSum { vec: base, .. } => {
+                self.expr_has_control_or_side_effects(base)
+            }
+            TypedExprKind::VecLit { elems, .. } => elems
+                .iter()
+                .any(|e| self.expr_has_control_or_side_effects(e)),
+            TypedExprKind::Index {
+                target,
+                index,
+                const_index,
+                ..
+            } => {
+                const_index.is_none()
+                    || self.expr_has_control_or_side_effects(target)
+                    || self.expr_has_control_or_side_effects(index)
+            }
             TypedExprKind::StructLit { fields, .. } => fields
                 .iter()
                 .any(|(_, e)| self.expr_has_control_or_side_effects(e)),
             TypedExprKind::EnumConstruct { args, .. } => args
                 .iter()
                 .any(|(_, e)| self.expr_has_control_or_side_effects(e)),
-            TypedExprKind::Unary { expr: inner, .. } | TypedExprKind::Cast { expr: inner, .. } => {
-                self.expr_has_control_or_side_effects(inner)
-            }
-            TypedExprKind::Cmp3 { lhs, rhs } | TypedExprKind::Binary { lhs, rhs, .. } => {
+            TypedExprKind::Cmp3 { lhs, rhs }
+            | TypedExprKind::Binary { lhs, rhs, .. }
+            | TypedExprKind::VecDot { lhs, rhs, .. }
+            | TypedExprKind::VecTDot { lhs, rhs, .. } => {
                 self.expr_has_control_or_side_effects(lhs)
                     || self.expr_has_control_or_side_effects(rhs)
+            }
+            TypedExprKind::VecSelect3 {
+                mask,
+                neg,
+                zero,
+                pos,
+                ..
+            } => {
+                self.expr_has_control_or_side_effects(mask)
+                    || self.expr_has_control_or_side_effects(neg)
+                    || self.expr_has_control_or_side_effects(zero)
+                    || self.expr_has_control_or_side_effects(pos)
             }
             TypedExprKind::Call { .. } => true,
             TypedExprKind::IfExpr {
@@ -1116,6 +1365,267 @@ impl<'a> LowerCtx<'a> {
                 }
                 d
             }
+            TypedExprKind::VecLit { vec_id, elems } => {
+                if elems.is_empty() {
+                    return self.alloc_dst(dst, expr.ty);
+                }
+                let elem_w = self.types.vec_def(*vec_id).elem_width_trits;
+                let d = match dst {
+                    Some(cand)
+                        if self.is_temp_place(cand)
+                            || !elems.iter().any(|e| {
+                                self.expr_may_read_place(e, cand)
+                                    || self.expr_may_mutate_place(e, cand)
+                                    || self.expr_has_control_or_side_effects(e)
+                            }) =>
+                    {
+                        cand
+                    }
+                    Some(_) | None => self.new_temp(expr.ty),
+                };
+                for (i, e) in elems.iter().enumerate() {
+                    let edst = d.project(i64::from(i as u32 * elem_w), e.ty);
+                    let res = self.lower_expr(e, Some(edst));
+                    if res != edst && self.types.width_trits(e.ty) > 0 {
+                        self.emit(MirStmt::Copy {
+                            dst: edst,
+                            src: res,
+                        });
+                    }
+                }
+                d
+            }
+            TypedExprKind::VecRepeat { vec_id, value, len } => {
+                let vdef = self.types.vec_def(*vec_id);
+                if *len == 0 {
+                    let _ = self.lower_expr(value, None);
+                    return self.alloc_dst(dst, expr.ty);
+                }
+                match &value.kind {
+                    TypedExprKind::IntConst(v) => {
+                        let d = self.alloc_dst(dst, expr.ty);
+                        self.emit(MirStmt::VecFillConstInt {
+                            dst: d,
+                            value: *v,
+                            elem_ty: vdef.elem,
+                            len: *len,
+                        });
+                        d
+                    }
+                    TypedExprKind::TritConst(v) => {
+                        let d = self.alloc_dst(dst, expr.ty);
+                        self.emit(MirStmt::VecFillConstTrit {
+                            dst: d,
+                            value: *v,
+                            len: *len,
+                        });
+                        d
+                    }
+                    TypedExprKind::BoolConst(v) => {
+                        let d = self.alloc_dst(dst, expr.ty);
+                        self.emit(MirStmt::VecFillConstBool {
+                            dst: d,
+                            value: *v,
+                            len: *len,
+                        });
+                        d
+                    }
+                    _ => {
+                        let elem_p = self.lower_expr(value, None);
+                        let d = match dst {
+                            Some(cand) if !self.places_may_alias(cand, elem_p) => cand,
+                            _ => self.new_temp(expr.ty),
+                        };
+                        self.emit(MirStmt::VecRepeatCopy {
+                            dst: d,
+                            elem: elem_p,
+                            elem_width_trits: vdef.elem_width_trits,
+                            len: *len,
+                        });
+                        d
+                    }
+                }
+            }
+            TypedExprKind::Index {
+                target,
+                index,
+                len,
+                elem_width_trits,
+                const_index,
+            } => {
+                let mut base_p = if let Some(bp) = self.try_expr_place(target) {
+                    bp
+                } else {
+                    self.lower_expr(target, None)
+                };
+                let src = if let Some(k) = const_index {
+                    base_p.project(i64::from(k * elem_width_trits), expr.ty)
+                } else {
+                    if self.expr_may_mutate_place(index, base_p) {
+                        let pinned = self.new_temp(base_p.ty);
+                        self.emit(MirStmt::Copy {
+                            dst: pinned,
+                            src: base_p,
+                        });
+                        base_p = pinned;
+                    }
+                    let idx_p = self.lower_expr(index, None);
+                    self.emit(MirStmt::BoundsCheck {
+                        index: idx_p,
+                        len: *len,
+                    });
+                    let ptr_p = self.new_temp(Type::I27);
+                    let PlaceRoot::Local(ptr_lid) = ptr_p.root else {
+                        unreachable!();
+                    };
+                    if let PlaceRoot::Local(base_lid) = base_p.root {
+                        if self.temp_locals.contains(&base_lid) {
+                            self.addr_taken_temps.insert(base_lid);
+                        }
+                    }
+                    self.emit(MirStmt::IndexAddr {
+                        dst_ptr: ptr_p,
+                        base: base_p,
+                        index: idx_p,
+                        stride_trits: *elem_width_trits,
+                    });
+                    Place::indirect_local(ptr_lid, expr.ty)
+                };
+                if let Some(d) = dst {
+                    if d != src && self.types.width_trits(expr.ty) > 0 {
+                        self.emit(MirStmt::Copy { dst: d, src });
+                    }
+                    d
+                } else {
+                    src
+                }
+            }
+            TypedExprKind::VecSum { vec, vec_id } => {
+                let vdef = self.types.vec_def(*vec_id);
+                let src = self.lower_expr(vec, None);
+                let d = self.alloc_dst(dst, expr.ty);
+                self.emit(MirStmt::VecSum {
+                    dst: d,
+                    src,
+                    elem_ty: vdef.elem,
+                    len: vdef.len,
+                });
+                d
+            }
+            TypedExprKind::VecDot { lhs, rhs, vec_id } => {
+                let vdef = self.types.vec_def(*vec_id);
+                let mut l = self.lower_expr(lhs, None);
+                if self.expr_may_mutate_place(rhs, l) {
+                    let pinned = self.new_temp(l.ty);
+                    self.emit(MirStmt::Copy {
+                        dst: pinned,
+                        src: l,
+                    });
+                    l = pinned;
+                }
+                let r = self.lower_expr(rhs, None);
+                let d = self.alloc_dst(dst, expr.ty);
+                self.emit(MirStmt::VecDot {
+                    dst: d,
+                    lhs: l,
+                    rhs: r,
+                    elem_ty: vdef.elem,
+                    len: vdef.len,
+                });
+                d
+            }
+            TypedExprKind::VecTDot {
+                lhs,
+                rhs,
+                int_vec_id,
+                int_is_lhs,
+            } => {
+                let vdef = self.types.vec_def(*int_vec_id);
+                let mut l = self.lower_expr(lhs, None);
+                if self.expr_may_mutate_place(rhs, l) {
+                    let pinned = self.new_temp(l.ty);
+                    self.emit(MirStmt::Copy {
+                        dst: pinned,
+                        src: l,
+                    });
+                    l = pinned;
+                }
+                let r = self.lower_expr(rhs, None);
+                let (int_vec, trit_vec) = if *int_is_lhs { (l, r) } else { (r, l) };
+                let d = self.alloc_dst(dst, expr.ty);
+                self.emit(MirStmt::VecTDot {
+                    dst: d,
+                    int_vec,
+                    trit_vec,
+                    elem_ty: vdef.elem,
+                    len: vdef.len,
+                });
+                d
+            }
+            TypedExprKind::VecSelect3 {
+                mask,
+                neg,
+                zero,
+                pos,
+                vec_id,
+            } => {
+                let vdef = self.types.vec_def(*vec_id);
+                let mut m = self.lower_expr(mask, None);
+                if self.expr_may_mutate_place(neg, m)
+                    || self.expr_may_mutate_place(zero, m)
+                    || self.expr_may_mutate_place(pos, m)
+                {
+                    let pinned = self.new_temp(m.ty);
+                    self.emit(MirStmt::Copy {
+                        dst: pinned,
+                        src: m,
+                    });
+                    m = pinned;
+                }
+                let mut n = self.lower_expr(neg, None);
+                if self.expr_may_mutate_place(zero, n) || self.expr_may_mutate_place(pos, n) {
+                    let pinned = self.new_temp(n.ty);
+                    self.emit(MirStmt::Copy {
+                        dst: pinned,
+                        src: n,
+                    });
+                    n = pinned;
+                }
+                let mut z = self.lower_expr(zero, None);
+                if self.expr_may_mutate_place(pos, z) {
+                    let pinned = self.new_temp(z.ty);
+                    self.emit(MirStmt::Copy {
+                        dst: pinned,
+                        src: z,
+                    });
+                    z = pinned;
+                }
+                let p = self.lower_expr(pos, None);
+                let d = self.alloc_dst(dst, expr.ty);
+                if vdef.len > 0 {
+                    let target = if self.can_write_vec_op_directly(d, &[m, n, z, p]) {
+                        d
+                    } else {
+                        self.new_temp(d.ty)
+                    };
+                    self.emit(MirStmt::VecSelect3 {
+                        dst: target,
+                        mask: m,
+                        neg: n,
+                        zero: z,
+                        pos: p,
+                        elem_ty: vdef.elem,
+                        len: vdef.len,
+                    });
+                    if target != d && self.types.width_trits(d.ty) > 0 {
+                        self.emit(MirStmt::Copy {
+                            dst: d,
+                            src: target,
+                        });
+                    }
+                }
+                d
+            }
             TypedExprKind::Cmp3 { lhs, rhs } => {
                 let d = self.alloc_dst(dst, expr.ty);
                 let mut l = self.lower_expr(lhs, None);
@@ -1144,11 +1654,35 @@ impl<'a> LowerCtx<'a> {
                         Some(d)
                     };
                 let src = self.lower_expr(inner, inner_dst);
-                self.emit(MirStmt::Unary {
-                    dst: d,
-                    op: *op,
-                    src,
-                });
+                if let Type::Vec(vid) = expr.ty {
+                    let vdef = self.types.vec_def(vid);
+                    if vdef.len > 0 {
+                        let target = if self.can_write_vec_op_directly(d, &[src]) {
+                            d
+                        } else {
+                            self.new_temp(d.ty)
+                        };
+                        self.emit(MirStmt::VecUnary {
+                            dst: target,
+                            op: *op,
+                            src,
+                            elem_ty: vdef.elem,
+                            len: vdef.len,
+                        });
+                        if target != d {
+                            self.emit(MirStmt::Copy {
+                                dst: d,
+                                src: target,
+                            });
+                        }
+                    }
+                } else {
+                    self.emit(MirStmt::Unary {
+                        dst: d,
+                        op: *op,
+                        src,
+                    });
+                }
                 d
             }
             TypedExprKind::Binary { op, lhs, rhs } => {
@@ -1229,7 +1763,9 @@ impl<'a> LowerCtx<'a> {
                     && lhs.ty == d.ty
                     && !matches!(
                         lhs.kind,
-                        TypedExprKind::Var { .. } | TypedExprKind::FieldAccess { .. }
+                        TypedExprKind::Var { .. }
+                            | TypedExprKind::FieldAccess { .. }
+                            | TypedExprKind::Index { .. }
                     ) {
                     Some(d)
                 } else {
@@ -1249,19 +1785,46 @@ impl<'a> LowerCtx<'a> {
                     && !self.places_may_alias(l, d)
                     && !matches!(
                         rhs.kind,
-                        TypedExprKind::Var { .. } | TypedExprKind::FieldAccess { .. }
+                        TypedExprKind::Var { .. }
+                            | TypedExprKind::FieldAccess { .. }
+                            | TypedExprKind::Index { .. }
                     ) {
                     Some(d)
                 } else {
                     None
                 };
                 let r = self.lower_expr(rhs, r_dst);
-                self.emit(MirStmt::Binary {
-                    dst: d,
-                    op: *op,
-                    lhs: l,
-                    rhs: r,
-                });
+                if let Type::Vec(vid) = expr.ty {
+                    let vdef = self.types.vec_def(vid);
+                    if vdef.len > 0 {
+                        let target = if self.can_write_vec_op_directly(d, &[l, r]) {
+                            d
+                        } else {
+                            self.new_temp(d.ty)
+                        };
+                        self.emit(MirStmt::VecBinary {
+                            dst: target,
+                            op: *op,
+                            lhs: l,
+                            rhs: r,
+                            elem_ty: vdef.elem,
+                            len: vdef.len,
+                        });
+                        if target != d {
+                            self.emit(MirStmt::Copy {
+                                dst: d,
+                                src: target,
+                            });
+                        }
+                    }
+                } else {
+                    self.emit(MirStmt::Binary {
+                        dst: d,
+                        op: *op,
+                        lhs: l,
+                        rhs: r,
+                    });
+                }
                 d
             }
             TypedExprKind::Cast {
@@ -1313,8 +1876,7 @@ impl<'a> LowerCtx<'a> {
                 for (i, (arg, (pty, is_var))) in args.iter().zip(callee_params).enumerate() {
                     let is_indirect = *is_var || pty.is_composite();
                     let mut p = if *is_var {
-                        self.try_expr_place(arg)
-                            .expect("checked var argument has addressable place")
+                        self.lower_expr_addr_place(arg)
                     } else {
                         self.lower_expr(arg, None)
                     };
@@ -1351,7 +1913,9 @@ impl<'a> LowerCtx<'a> {
                         self.is_temp_place(cand)
                             || (!matches!(
                                 cand.root,
-                                PlaceRoot::Global(_) | PlaceRoot::IndirectParam(_)
+                                PlaceRoot::Global(_)
+                                    | PlaceRoot::IndirectParam(_)
+                                    | PlaceRoot::IndirectLocal(_)
                             ) && !args.iter().any(|a| {
                                 self.expr_may_read_place(a, cand)
                                     || self.expr_may_mutate_place(a, cand)
@@ -1434,7 +1998,51 @@ impl<'a> LowerCtx<'a> {
 fn block_may_read_place(ctx: &LowerCtx<'_>, block: &TypedBlock, place: Place) -> bool {
     for stmt in &block.stmts {
         match stmt {
-            TypedStmt::Assign { value, .. } | TypedStmt::Expr(value) => {
+            TypedStmt::Assign { target, value } => {
+                if target.steps.iter().any(|s| match s {
+                    TypedPlaceStep::DynamicIndex { index, .. } => {
+                        ctx.expr_may_read_place(index, place)
+                    }
+                    TypedPlaceStep::StaticOffset(_) => false,
+                }) || ctx.expr_may_read_place(value, place)
+                {
+                    return true;
+                }
+            }
+            TypedStmt::CompoundAssign { target, value, .. } => {
+                let tp = Place::global(target.root.0, target.ty);
+                let _ = tp;
+                let base_ty = target.ty;
+                let root_place = if target.is_global {
+                    Place::global(target.root.0, base_ty)
+                } else if let Some(&(pidx, is_ind)) = ctx.param_info.get(&target.root) {
+                    if is_ind {
+                        Place::indirect_param(pidx, base_ty)
+                    } else {
+                        Place::param(pidx, base_ty)
+                    }
+                } else {
+                    Place::local(
+                        match ctx.local_places[&target.root].root {
+                            PlaceRoot::Local(lid) => lid,
+                            _ => unreachable!(),
+                        },
+                        base_ty,
+                    )
+                };
+                if root_place.root == place.root
+                    || target.steps.iter().any(|s| match s {
+                        TypedPlaceStep::DynamicIndex { index, .. } => {
+                            ctx.expr_may_read_place(index, place)
+                        }
+                        TypedPlaceStep::StaticOffset(_) => false,
+                    })
+                    || ctx.expr_may_read_place(value, place)
+                {
+                    return true;
+                }
+            }
+            TypedStmt::Expr(value) => {
                 if ctx.expr_may_read_place(value, place) {
                     return true;
                 }
@@ -1484,11 +2092,48 @@ fn block_may_read_place(ctx: &LowerCtx<'_>, block: &TypedBlock, place: Place) ->
     false
 }
 
+fn typed_place_may_alias(ctx: &LowerCtx<'_>, target: &TypedPlace, place: Place) -> bool {
+    let base_ty = target.ty;
+    let base = ctx.var_place(target.root, target.is_global, base_ty);
+    let has_dyn = target
+        .steps
+        .iter()
+        .any(|s| matches!(s, TypedPlaceStep::DynamicIndex { .. }));
+    if !has_dyn {
+        let mut off = 0i64;
+        for s in &target.steps {
+            if let TypedPlaceStep::StaticOffset(d) = s {
+                off += i64::from(*d);
+            }
+        }
+        return ctx.places_may_alias(base.project(off, target.ty), place);
+    }
+    base.root == place.root
+        || matches!(
+            (base.root, place.root),
+            (
+                PlaceRoot::Global(_),
+                PlaceRoot::IndirectParam(_) | PlaceRoot::SretPtr
+            ) | (
+                PlaceRoot::IndirectParam(_) | PlaceRoot::SretPtr,
+                PlaceRoot::Global(_)
+            ) | (PlaceRoot::IndirectLocal(_), _)
+                | (_, PlaceRoot::IndirectLocal(_))
+        )
+}
+
 fn block_may_mutate_place(ctx: &LowerCtx<'_>, block: &TypedBlock, place: Place) -> bool {
     for stmt in &block.stmts {
         match stmt {
-            TypedStmt::Assign { target, value } => {
-                if ctx.places_may_alias(ctx.lower_typed_place(target), place)
+            TypedStmt::Assign { target, value }
+            | TypedStmt::CompoundAssign { target, value, .. } => {
+                if typed_place_may_alias(ctx, target, place)
+                    || target.steps.iter().any(|s| match s {
+                        TypedPlaceStep::DynamicIndex { index, .. } => {
+                            ctx.expr_may_mutate_place(index, place)
+                        }
+                        TypedPlaceStep::StaticOffset(_) => false,
+                    })
                     || ctx.expr_may_mutate_place(value, place)
                 {
                     return true;
@@ -1550,6 +2195,7 @@ fn block_has_control_or_side_effects(ctx: &LowerCtx<'_>, block: &TypedBlock) -> 
     for stmt in &block.stmts {
         match stmt {
             TypedStmt::Assign { .. }
+            | TypedStmt::CompoundAssign { .. }
             | TypedStmt::Return { .. }
             | TypedStmt::Break
             | TypedStmt::Continue => return true,
@@ -1597,4 +2243,301 @@ fn block_has_control_or_side_effects(ctx: &LowerCtx<'_>, block: &TypedBlock) -> 
         }
     }
     false
+}
+
+/// Computes backward liveness & interference across CFG blocks for dead compiler temp slots,
+/// packing non-interfering temp slots into overlapping stack offsets.
+fn pack_temp_slots(
+    func: &mut MirFunc,
+    types: &TypeRegistry,
+    temp_locals: &HashSet<LocalId>,
+    addr_taken_temps: &HashSet<LocalId>,
+) {
+    let n_locals = func.locals.len();
+    let mut reusable = vec![false; n_locals];
+    let mut fixed_locals_trits = 0i64;
+    let mut packable_ids = Vec::new();
+
+    for local in &mut func.locals {
+        let w = i64::from(types.width_trits(local.ty));
+        let is_reusable =
+            w > 0 && temp_locals.contains(&local.id) && !addr_taken_temps.contains(&local.id);
+        if is_reusable {
+            reusable[local.id.0] = true;
+            packable_ids.push((w, local.id));
+        } else {
+            fixed_locals_trits += w;
+            local.fp_neg_offset = fixed_locals_trits;
+        }
+    }
+
+    if packable_ids.is_empty() {
+        func.locals_trits = fixed_locals_trits;
+        return;
+    }
+
+    let add_read = |p: Place, uses: &mut Vec<usize>| match p.root {
+        PlaceRoot::Local(lid) | PlaceRoot::IndirectLocal(lid) if reusable[lid.0] => {
+            uses.push(lid.0);
+        }
+        _ => {}
+    };
+    let add_write =
+        |dst: Place, force_partial: bool, uses: &mut Vec<usize>, defs: &mut Vec<usize>| {
+            if let PlaceRoot::IndirectLocal(lid) = dst.root {
+                if reusable[lid.0] {
+                    uses.push(lid.0);
+                }
+                return;
+            }
+            if let PlaceRoot::Local(lid) = dst.root {
+                if reusable[lid.0] {
+                    let full_w = types.width_trits(func.locals[lid.0].ty);
+                    let dst_w = types.width_trits(dst.ty);
+                    let is_full =
+                        !force_partial && dst.offset_trits == 0 && dst_w == full_w && dst_w > 0;
+                    defs.push(lid.0);
+                    if !is_full {
+                        uses.push(lid.0);
+                    }
+                }
+            }
+        };
+
+    let collect_stmt_io = |stmt: &MirStmt| -> (Vec<usize>, Vec<usize>) {
+        let mut uses = Vec::new();
+        let mut defs = Vec::new();
+
+        match stmt {
+            MirStmt::LifetimeStart(lid) => {
+                if reusable[lid.0] {
+                    defs.push(lid.0);
+                }
+            }
+            MirStmt::BoundsCheck { index, .. } => add_read(*index, &mut uses),
+            MirStmt::IndexAddr {
+                dst_ptr,
+                base,
+                index,
+                ..
+            } => {
+                add_read(*base, &mut uses);
+                add_read(*index, &mut uses);
+                add_write(*dst_ptr, false, &mut uses, &mut defs);
+            }
+            MirStmt::ConstInt { dst, .. }
+            | MirStmt::ConstTrit { dst, .. }
+            | MirStmt::ConstBool { dst, .. }
+            | MirStmt::ConstFloat { dst, .. }
+            | MirStmt::VecFillConstInt { dst, .. }
+            | MirStmt::VecFillConstTrit { dst, .. }
+            | MirStmt::VecFillConstBool { dst, .. } => add_write(*dst, false, &mut uses, &mut defs),
+            MirStmt::ZeroRange { dst, .. } => add_write(*dst, true, &mut uses, &mut defs),
+            MirStmt::Copy { dst, src }
+            | MirStmt::WidenInt { dst, src }
+            | MirStmt::NarrowInt { dst, src }
+            | MirStmt::IntToFloat { dst, src }
+            | MirStmt::FloatToInt { dst, src }
+            | MirStmt::FloatCvt { dst, src }
+            | MirStmt::BoolToTrit { dst, src }
+            | MirStmt::Unary { dst, src, .. }
+            | MirStmt::VecRepeatCopy { dst, elem: src, .. }
+            | MirStmt::VecUnary { dst, src, .. }
+            | MirStmt::VecSum { dst, src, .. } => {
+                add_read(*src, &mut uses);
+                add_write(*dst, false, &mut uses, &mut defs);
+            }
+            MirStmt::Cmp3 { dst, lhs, rhs }
+            | MirStmt::Binary { dst, lhs, rhs, .. }
+            | MirStmt::VecBinary { dst, lhs, rhs, .. }
+            | MirStmt::VecDot { dst, lhs, rhs, .. } => {
+                add_read(*lhs, &mut uses);
+                add_read(*rhs, &mut uses);
+                add_write(*dst, false, &mut uses, &mut defs);
+            }
+            MirStmt::VecTDot {
+                dst,
+                int_vec,
+                trit_vec,
+                ..
+            } => {
+                add_read(*int_vec, &mut uses);
+                add_read(*trit_vec, &mut uses);
+                add_write(*dst, false, &mut uses, &mut defs);
+            }
+            MirStmt::VecSelect3 {
+                dst,
+                mask,
+                neg,
+                zero,
+                pos,
+                ..
+            } => {
+                add_read(*mask, &mut uses);
+                add_read(*neg, &mut uses);
+                add_read(*zero, &mut uses);
+                add_read(*pos, &mut uses);
+                add_write(*dst, false, &mut uses, &mut defs);
+            }
+            MirStmt::Call { dst, args, .. } => {
+                for a in args {
+                    match a {
+                        CallArg::ByValue(p) | CallArg::ByAddr(p) => add_read(*p, &mut uses),
+                    }
+                }
+                if let Some(d) = dst {
+                    add_write(*d, false, &mut uses, &mut defs);
+                }
+            }
+        }
+        (uses, defs)
+    };
+
+    let collect_term_uses = |term: &MirTerm| -> Vec<usize> {
+        let mut uses = Vec::new();
+        let mut add = |p: Place| match p.root {
+            PlaceRoot::Local(lid) | PlaceRoot::IndirectLocal(lid) if reusable[lid.0] => {
+                uses.push(lid.0);
+            }
+            _ => {}
+        };
+        match term {
+            MirTerm::BranchBool { cond, .. } => add(*cond),
+            MirTerm::BranchTrit { scrutinee, .. } => add(*scrutinee),
+            MirTerm::Goto(_) | MirTerm::Return => {}
+        }
+        uses
+    };
+
+    let n_blocks = func.blocks.len();
+    let mut live_in: Vec<HashSet<usize>> = vec![HashSet::new(); n_blocks];
+    let mut live_out: Vec<HashSet<usize>> = vec![HashSet::new(); n_blocks];
+
+    loop {
+        let mut changed = false;
+        for b in (0..n_blocks).rev() {
+            let mut out_set = HashSet::new();
+            match &func.blocks[b].term {
+                MirTerm::Goto(s) => out_set.extend(&live_in[s.0]),
+                MirTerm::BranchBool {
+                    true_bb, false_bb, ..
+                } => {
+                    out_set.extend(&live_in[true_bb.0]);
+                    out_set.extend(&live_in[false_bb.0]);
+                }
+                MirTerm::BranchTrit {
+                    neg_bb,
+                    zero_bb,
+                    pos_bb,
+                    ..
+                } => {
+                    out_set.extend(&live_in[neg_bb.0]);
+                    out_set.extend(&live_in[zero_bb.0]);
+                    out_set.extend(&live_in[pos_bb.0]);
+                }
+                MirTerm::Return => {}
+            }
+
+            let mut cur = out_set.clone();
+            for u in collect_term_uses(&func.blocks[b].term) {
+                cur.insert(u);
+            }
+            for stmt in func.blocks[b].stmts.iter().rev() {
+                let (uses, defs) = collect_stmt_io(stmt);
+                for d in defs {
+                    cur.remove(&d);
+                }
+                for u in uses {
+                    cur.insert(u);
+                }
+            }
+
+            if cur != live_in[b] || out_set != live_out[b] {
+                live_in[b] = cur;
+                live_out[b] = out_set;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut interfere: Vec<HashSet<usize>> = vec![HashSet::new(); n_locals];
+    let add_pair = |interfere: &mut [HashSet<usize>], a: usize, b: usize| {
+        if a != b {
+            interfere[a].insert(b);
+            interfere[b].insert(a);
+        }
+    };
+    let add_clique = |interfere: &mut [HashSet<usize>], set: &HashSet<usize>| {
+        let items: Vec<usize> = set.iter().copied().collect();
+        for i in 0..items.len() {
+            for j in (i + 1)..items.len() {
+                add_pair(interfere, items[i], items[j]);
+            }
+        }
+    };
+
+    for b in 0..n_blocks {
+        let mut live = live_out[b].clone();
+        add_clique(&mut interfere, &live);
+        for u in collect_term_uses(&func.blocks[b].term) {
+            live.insert(u);
+        }
+        add_clique(&mut interfere, &live);
+
+        for stmt in func.blocks[b].stmts.iter().rev() {
+            let (uses, defs) = collect_stmt_io(stmt);
+            for i in 0..defs.len() {
+                let d = defs[i];
+                for &x in &live {
+                    add_pair(&mut interfere, d, x);
+                }
+                for &u in &uses {
+                    add_pair(&mut interfere, d, u);
+                }
+                for &d2 in &defs[(i + 1)..] {
+                    add_pair(&mut interfere, d, d2);
+                }
+            }
+            for d in defs {
+                live.remove(&d);
+            }
+            for u in uses {
+                live.insert(u);
+            }
+            add_clique(&mut interfere, &live);
+        }
+    }
+
+    // Place wider temp slots first, breaking ties by LocalId for determinism.
+    packable_ids.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1 .0.cmp(&b.1 .0)));
+    let mut placed: Vec<(usize, i64, i64)> = Vec::with_capacity(packable_ids.len());
+    let mut max_temp_end = 0i64;
+
+    for (w, lid) in packable_ids {
+        let mut forbidden: Vec<(i64, i64)> = placed
+            .iter()
+            .filter(|(other_id, _, _)| interfere[lid.0].contains(other_id))
+            .map(|&(_, s, e)| (s, e))
+            .collect();
+        forbidden.sort_unstable();
+
+        let mut start = 0i64;
+        for (fs, fe) in forbidden {
+            if start + w <= fs {
+                break;
+            }
+            if start < fe {
+                start = fe;
+            }
+        }
+        let end = start + w;
+        placed.push((lid.0, start, end));
+        func.locals[lid.0].fp_neg_offset = fixed_locals_trits + end;
+        max_temp_end = max_temp_end.max(end);
+    }
+
+    func.locals_trits = fixed_locals_trits + max_temp_end;
 }

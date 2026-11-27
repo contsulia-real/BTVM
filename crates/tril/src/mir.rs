@@ -17,6 +17,7 @@ pub struct LocalId(pub usize);
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum PlaceRoot {
     Local(LocalId),
+    IndirectLocal(LocalId),
     Param(usize),
     IndirectParam(usize),
     SretPtr,
@@ -36,6 +37,14 @@ impl Place {
     pub const fn local(id: LocalId, ty: Type) -> Self {
         Self {
             root: PlaceRoot::Local(id),
+            offset_trits: 0,
+            ty,
+        }
+    }
+
+    pub const fn indirect_local(id: LocalId, ty: Type) -> Self {
+        Self {
+            root: PlaceRoot::IndirectLocal(id),
             offset_trits: 0,
             ty,
         }
@@ -148,6 +157,17 @@ pub enum CallArg {
 
 #[derive(Clone, Debug)]
 pub enum MirStmt {
+    LifetimeStart(LocalId),
+    BoundsCheck {
+        index: Place,
+        len: u32,
+    },
+    IndexAddr {
+        dst_ptr: Place,
+        base: Place,
+        index: Place,
+        stride_trits: u32,
+    },
     ConstInt {
         dst: Place,
         value: i64,
@@ -213,6 +233,72 @@ pub enum MirStmt {
         lhs: Place,
         rhs: Place,
     },
+    VecFillConstInt {
+        dst: Place,
+        value: i64,
+        elem_ty: Type,
+        len: u32,
+    },
+    VecFillConstTrit {
+        dst: Place,
+        value: i8,
+        len: u32,
+    },
+    VecFillConstBool {
+        dst: Place,
+        value: bool,
+        len: u32,
+    },
+    VecRepeatCopy {
+        dst: Place,
+        elem: Place,
+        elem_width_trits: u32,
+        len: u32,
+    },
+    VecUnary {
+        dst: Place,
+        op: UnaryOp,
+        src: Place,
+        elem_ty: Type,
+        len: u32,
+    },
+    VecBinary {
+        dst: Place,
+        op: BinaryOp,
+        lhs: Place,
+        rhs: Place,
+        elem_ty: Type,
+        len: u32,
+    },
+    VecSum {
+        dst: Place,
+        src: Place,
+        elem_ty: Type,
+        len: u32,
+    },
+    VecDot {
+        dst: Place,
+        lhs: Place,
+        rhs: Place,
+        elem_ty: Type,
+        len: u32,
+    },
+    VecTDot {
+        dst: Place,
+        int_vec: Place,
+        trit_vec: Place,
+        elem_ty: Type,
+        len: u32,
+    },
+    VecSelect3 {
+        dst: Place,
+        mask: Place,
+        neg: Place,
+        zero: Place,
+        pos: Place,
+        elem_ty: Type,
+        len: u32,
+    },
     Call {
         dst: Option<Place>,
         func: FuncId,
@@ -241,6 +327,7 @@ impl fmt::Display for Place {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.root {
             PlaceRoot::Local(id) => write!(f, "_l{}", id.0)?,
+            PlaceRoot::IndirectLocal(id) => write!(f, "*_l{}", id.0)?,
             PlaceRoot::Param(i) => write!(f, "_p{i}")?,
             PlaceRoot::IndirectParam(i) => write!(f, "*_p{i}")?,
             PlaceRoot::SretPtr => write!(f, "*_sret")?,

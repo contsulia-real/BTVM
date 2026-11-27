@@ -12,14 +12,14 @@ use crate::mir::*;
 use crate::types::Type;
 
 const GUARD_TRITS: i64 = 4_096;
-const MAIN_STACK_TRITS: i64 = 65_536;
+const MAIN_STACK_TRITS: i64 = 262_144;
 const TOTAL_STACK_TRITS: i64 = GUARD_TRITS + MAIN_STACK_TRITS;
 const RO_BASE: i64 = -1_000_000;
 const DATA_BASE: i64 = -2_000_000;
 
 /// Reserved per-function codegen scratch slots placed directly below `func.locals_trits`:
-/// `t_rel(1T)`, `t_ord(1T)`, `t_w27(27T)`, `t_const(27T)`, `t_addr0(27T)`, `t_addr1(27T)`, `t_addr2(27T)`.
-const CODEGEN_SCRATCH_TRITS: i64 = 137;
+/// `t_rel(1T)`, `t_ord(1T)`, `t_w27(27T)`, `t_const(27T)`, `t_addr0..4(5 * 27T)`, `t_loop(27T)`.
+const CODEGEN_SCRATCH_TRITS: i64 = 218;
 
 pub fn emit_tasm(mir: &MirProgram) -> String {
     let mut emitter = Emitter {
@@ -191,9 +191,13 @@ impl<'a> Emitter<'a> {
     }
 
     fn scratch_addr(&self, func: &MirFunc, slot: usize) -> String {
-        debug_assert!(slot < 3);
+        debug_assert!(slot < 5);
         let neg = func.locals_trits + 83 + (slot as i64) * 27;
         fp_offset(-neg)
+    }
+
+    fn scratch_loop(&self, func: &MirFunc) -> String {
+        fp_offset(-(func.locals_trits + 218))
     }
 
     fn resolve_place_addr(
@@ -208,6 +212,10 @@ impl<'a> Emitter<'a> {
             PlaceRoot::Local(id) => {
                 let neg = func.locals[id.0].fp_neg_offset - total_off;
                 fp_offset(-neg)
+            }
+            PlaceRoot::IndirectLocal(lid) => {
+                let ptr_slot = fp_offset(-func.locals[lid.0].fp_neg_offset);
+                self.indirect_ptr_with_offset(func, &ptr_slot, total_off, slot)
             }
             PlaceRoot::Param(idx) => {
                 let pos = func.params[idx].fp_offset + total_off;
@@ -273,6 +281,15 @@ impl<'a> Emitter<'a> {
                 writeln!(self.code, "    GETFP {dst_27t}").unwrap();
                 writeln!(self.code, "    FILL.27 {t_const}, {signed_off}, 1").unwrap();
                 writeln!(self.code, "    ADD.27 {dst_27t}, {dst_27t}, {t_const}, 1").unwrap();
+            }
+            PlaceRoot::IndirectLocal(lid) => {
+                let ptr_slot = fp_offset(-func.locals[lid.0].fp_neg_offset);
+                if total_off == 0 {
+                    writeln!(self.code, "    COPY {dst_27t}, {ptr_slot}, 27").unwrap();
+                } else {
+                    writeln!(self.code, "    FILL.27 {t_const}, {total_off}, 1").unwrap();
+                    writeln!(self.code, "    ADD.27 {dst_27t}, {ptr_slot}, {t_const}, 1").unwrap();
+                }
             }
             PlaceRoot::IndirectParam(idx) => {
                 let ptr_slot = fp_offset(func.params[idx].fp_offset);
@@ -344,6 +361,50 @@ impl<'a> Emitter<'a> {
 
     fn emit_stmt(&mut self, func: &MirFunc, frame_locals: i64, probed_to: i64, stmt: &MirStmt) {
         match stmt {
+            MirStmt::LifetimeStart(_) => {}
+            MirStmt::BoundsCheck { index, len } => {
+                if *len == 0 {
+                    writeln!(self.code, "    TRAP 1").unwrap();
+                    return;
+                }
+                let idx = self.resolve_place_addr(func, *index, 0, 0);
+                let t_const = self.scratch_const(func);
+                let nonneg_lbl = self.next_label("bnd_nonneg");
+                let ok_lbl = self.next_label("bnd_ok");
+                let oob_lbl = self.next_label("bnd_oob");
+                writeln!(
+                    self.code,
+                    "    BRS.27 {idx}, {oob_lbl}, {nonneg_lbl}, {nonneg_lbl}"
+                )
+                .unwrap();
+                writeln!(self.code, "{nonneg_lbl}:").unwrap();
+                writeln!(self.code, "    FILL.27 {t_const}, {len}, 1").unwrap();
+                writeln!(
+                    self.code,
+                    "    BRCMP.27 {idx}, {t_const}, {ok_lbl}, {oob_lbl}, {oob_lbl}"
+                )
+                .unwrap();
+                writeln!(self.code, "{oob_lbl}:").unwrap();
+                writeln!(self.code, "    TRAP 1").unwrap();
+                writeln!(self.code, "{ok_lbl}:").unwrap();
+            }
+            MirStmt::IndexAddr {
+                dst_ptr,
+                base,
+                index,
+                stride_trits,
+            } => {
+                let d_ptr = self.resolve_place_addr(func, *dst_ptr, 0, 0);
+                self.emit_addr_of(func, &d_ptr, *base);
+                if *stride_trits > 0 {
+                    let idx = self.resolve_place_addr(func, *index, 0, 1);
+                    let t_const = self.scratch_const(func);
+                    let t_w27 = self.scratch_w27(func);
+                    writeln!(self.code, "    FILL.27 {t_const}, {stride_trits}, 1").unwrap();
+                    writeln!(self.code, "    MUL.27 {t_w27}, {idx}, {t_const}, 1").unwrap();
+                    writeln!(self.code, "    ADD.27 {d_ptr}, {d_ptr}, {t_w27}, 1").unwrap();
+                }
+            }
             MirStmt::ConstInt { dst, value } => {
                 let w = self.mir.types.width_trits(dst.ty);
                 let addr = self.resolve_place_addr(func, *dst, 0, 0);
@@ -471,6 +532,265 @@ impl<'a> Emitter<'a> {
             }
             MirStmt::Binary { dst, op, lhs, rhs } => {
                 self.emit_binary(func, *dst, *op, *lhs, *rhs);
+            }
+            MirStmt::VecFillConstInt {
+                dst,
+                value,
+                elem_ty,
+                len,
+            } => {
+                if *len > 0 {
+                    let w = self.mir.types.width_trits(*elem_ty);
+                    let d = self.resolve_place_addr(func, *dst, 0, 0);
+                    writeln!(self.code, "    FILL.{w} {d}, {value}, {len}").unwrap();
+                }
+            }
+            MirStmt::VecFillConstTrit { dst, value, len } => {
+                if *len > 0 {
+                    let d = self.resolve_place_addr(func, *dst, 0, 0);
+                    writeln!(self.code, "    FILL.1 {d}, {value}, {len}").unwrap();
+                }
+            }
+            MirStmt::VecFillConstBool { dst, value, len } => {
+                if *len > 0 {
+                    let v = if *value { 1 } else { -1 };
+                    let d = self.resolve_place_addr(func, *dst, 0, 0);
+                    writeln!(self.code, "    FILL.1 {d}, {v}, {len}").unwrap();
+                }
+            }
+            MirStmt::VecRepeatCopy {
+                dst,
+                elem,
+                elem_width_trits,
+                len,
+            } => {
+                if *len == 0 || *elem_width_trits == 0 {
+                    return;
+                }
+                if *len <= 8 {
+                    for i in 0..*len {
+                        let off = i64::from(i * *elem_width_trits);
+                        let d = self.resolve_place_addr(func, *dst, off, 0);
+                        let s = self.resolve_place_addr(func, *elem, 0, 1);
+                        writeln!(self.code, "    COPY {d}, {s}, {elem_width_trits}").unwrap();
+                    }
+                } else {
+                    let ptr_d = self.scratch_addr(func, 3);
+                    let ptr_s = self.scratch_addr(func, 4);
+                    let t_loop = self.scratch_loop(func);
+                    let t_const = self.scratch_const(func);
+                    self.emit_addr_of(func, &ptr_d, *dst);
+                    self.emit_addr_of(func, &ptr_s, *elem);
+                    writeln!(self.code, "    FILL.27 {t_loop}, {len}, 1").unwrap();
+                    let loop_lbl = self.next_label("vrepl_loop");
+                    let done_lbl = self.next_label("vrepl_done");
+                    writeln!(self.code, "{loop_lbl}:").unwrap();
+                    writeln!(
+                        self.code,
+                        "    COPY [{ptr_d}], [{ptr_s}], {elem_width_trits}"
+                    )
+                    .unwrap();
+                    writeln!(self.code, "    FILL.27 {t_const}, 1, 1").unwrap();
+                    writeln!(self.code, "    SUB.27 {t_loop}, {t_loop}, {t_const}, 1").unwrap();
+                    writeln!(self.code, "    FILL.27 {t_const}, {elem_width_trits}, 1").unwrap();
+                    writeln!(self.code, "    ADD.27 {ptr_d}, {ptr_d}, {t_const}, 1").unwrap();
+                    writeln!(
+                        self.code,
+                        "    BRS.27 {t_loop}, {done_lbl}, {done_lbl}, {loop_lbl}"
+                    )
+                    .unwrap();
+                    writeln!(self.code, "{done_lbl}:").unwrap();
+                }
+            }
+            MirStmt::VecUnary {
+                dst,
+                op,
+                src,
+                elem_ty,
+                len,
+            } => {
+                if *len == 0 {
+                    return;
+                }
+                let d = self.resolve_place_addr(func, *dst, 0, 0);
+                let s = self.resolve_place_addr(func, *src, 0, 1);
+                let w = self.mir.types.width_trits(*elem_ty);
+                match op {
+                    UnaryOp::Neg => {
+                        let m = if elem_ty.is_float() { "FNEG" } else { "NEG" };
+                        writeln!(self.code, "    {m}.{w} {d}, {s}, {len}").unwrap();
+                    }
+                    UnaryOp::NotTrit => {
+                        writeln!(self.code, "    NOT {d}, {s}, {len}").unwrap();
+                    }
+                    UnaryOp::NotBool => unreachable!("bool vectors do not have `!`"),
+                }
+            }
+            MirStmt::VecBinary {
+                dst,
+                op,
+                lhs,
+                rhs,
+                elem_ty,
+                len,
+            } => {
+                if *len == 0 {
+                    return;
+                }
+                let d = self.resolve_place_addr(func, *dst, 0, 0);
+                let l = self.resolve_place_addr(func, *lhs, 0, 1);
+                let r = self.resolve_place_addr(func, *rhs, 0, 2);
+                let w = self.mir.types.width_trits(*elem_ty);
+                let is_f = elem_ty.is_float();
+                match op {
+                    BinaryOp::Add => {
+                        let m = if is_f { "FADD" } else { "ADD" };
+                        writeln!(self.code, "    {m}.{w} {d}, {l}, {r}, {len}").unwrap();
+                    }
+                    BinaryOp::Sub => {
+                        let m = if is_f { "FSUB" } else { "SUB" };
+                        writeln!(self.code, "    {m}.{w} {d}, {l}, {r}, {len}").unwrap();
+                    }
+                    BinaryOp::Mul => {
+                        let m = if is_f { "FMUL" } else { "MUL" };
+                        writeln!(self.code, "    {m}.{w} {d}, {l}, {r}, {len}").unwrap();
+                    }
+                    BinaryOp::Div => {
+                        let m = if is_f { "FDIV" } else { "DIV" };
+                        writeln!(self.code, "    {m}.{w} {d}, {l}, {r}, {len}").unwrap();
+                    }
+                    BinaryOp::Mod => {
+                        writeln!(self.code, "    REM.{w} {d}, {l}, {r}, {len}").unwrap();
+                    }
+                    BinaryOp::TritAnd => {
+                        writeln!(self.code, "    AND {d}, {l}, {r}, {len}").unwrap()
+                    }
+                    BinaryOp::TritXor => {
+                        writeln!(self.code, "    XOR {d}, {l}, {r}, {len}").unwrap()
+                    }
+                    BinaryOp::TritOr => writeln!(self.code, "    OR {d}, {l}, {r}, {len}").unwrap(),
+                    _ => unreachable!("unsupported vector binary op"),
+                }
+            }
+            MirStmt::VecSum {
+                dst,
+                src,
+                elem_ty,
+                len,
+            } => {
+                let w = self.mir.types.width_trits(*elem_ty);
+                let d = self.resolve_place_addr(func, *dst, 0, 0);
+                if *len == 0 {
+                    writeln!(self.code, "    FILL.{w} {d}, 0, 1").unwrap();
+                } else {
+                    let s = self.resolve_place_addr(func, *src, 0, 1);
+                    writeln!(self.code, "    SUM.{w} {d}, {s}, {len}").unwrap();
+                }
+            }
+            MirStmt::VecDot {
+                dst,
+                lhs,
+                rhs,
+                elem_ty,
+                len,
+            } => {
+                let w = self.mir.types.width_trits(*elem_ty);
+                let d = self.resolve_place_addr(func, *dst, 0, 0);
+                if *len == 0 {
+                    writeln!(self.code, "    FILL.{w} {d}, 0, 1").unwrap();
+                } else {
+                    let l = self.resolve_place_addr(func, *lhs, 0, 1);
+                    let r = self.resolve_place_addr(func, *rhs, 0, 2);
+                    writeln!(self.code, "    DOT.{w} {d}, {l}, {r}, {len}").unwrap();
+                }
+            }
+            MirStmt::VecTDot {
+                dst,
+                int_vec,
+                trit_vec,
+                elem_ty,
+                len,
+            } => {
+                let w = self.mir.types.width_trits(*elem_ty);
+                let d = self.resolve_place_addr(func, *dst, 0, 0);
+                if *len == 0 {
+                    writeln!(self.code, "    FILL.{w} {d}, 0, 1").unwrap();
+                } else {
+                    let a = self.resolve_place_addr(func, *int_vec, 0, 1);
+                    let b = self.resolve_place_addr(func, *trit_vec, 0, 2);
+                    writeln!(self.code, "    TDOT.{w} {d}, {a}, {b}, {len}").unwrap();
+                }
+            }
+            MirStmt::VecSelect3 {
+                dst,
+                mask,
+                neg,
+                zero,
+                pos,
+                elem_ty,
+                len,
+            } => {
+                let ew = self.mir.types.width_trits(*elem_ty);
+                if *len == 0 || ew == 0 {
+                    return;
+                }
+                if matches!(ew, 1 | 3 | 9 | 27) {
+                    let d = self.resolve_place_addr(func, *dst, 0, 0);
+                    let c = self.resolve_place_addr(func, *mask, 0, 1);
+                    let n = self.resolve_place_addr(func, *neg, 0, 2);
+                    let z = self.resolve_place_addr(func, *zero, 0, 3);
+                    let p = self.resolve_place_addr(func, *pos, 0, 4);
+                    writeln!(self.code, "    SEL3.{ew} {d}, {c}, {n}, {z}, {p}, {len}").unwrap();
+                } else {
+                    let pd = self.scratch_addr(func, 0);
+                    let pm = self.scratch_addr(func, 1);
+                    let pn = self.scratch_addr(func, 2);
+                    let pz = self.scratch_addr(func, 3);
+                    let pp = self.scratch_addr(func, 4);
+                    let t_loop = self.scratch_loop(func);
+                    let t_const = self.scratch_const(func);
+                    self.emit_addr_of(func, &pd, *dst);
+                    self.emit_addr_of(func, &pm, *mask);
+                    self.emit_addr_of(func, &pn, *neg);
+                    self.emit_addr_of(func, &pz, *zero);
+                    self.emit_addr_of(func, &pp, *pos);
+                    writeln!(self.code, "    FILL.27 {t_loop}, {len}, 1").unwrap();
+                    let loop_lbl = self.next_label("sel_loop");
+                    let neg_lbl = self.next_label("sel_neg");
+                    let zero_lbl = self.next_label("sel_zero");
+                    let pos_lbl = self.next_label("sel_pos");
+                    let step_lbl = self.next_label("sel_step");
+                    let done_lbl = self.next_label("sel_done");
+                    writeln!(self.code, "{loop_lbl}:").unwrap();
+                    writeln!(
+                        self.code,
+                        "    BR3 [{pm}], {neg_lbl}, {zero_lbl}, {pos_lbl}"
+                    )
+                    .unwrap();
+                    writeln!(self.code, "{neg_lbl}:").unwrap();
+                    writeln!(self.code, "    COPY [{pd}], [{pn}], {ew}").unwrap();
+                    writeln!(self.code, "    JMP {step_lbl}").unwrap();
+                    writeln!(self.code, "{zero_lbl}:").unwrap();
+                    writeln!(self.code, "    COPY [{pd}], [{pz}], {ew}").unwrap();
+                    writeln!(self.code, "    JMP {step_lbl}").unwrap();
+                    writeln!(self.code, "{pos_lbl}:").unwrap();
+                    writeln!(self.code, "    COPY [{pd}], [{pp}], {ew}").unwrap();
+                    writeln!(self.code, "{step_lbl}:").unwrap();
+                    writeln!(self.code, "    FILL.27 {t_const}, 1, 1").unwrap();
+                    writeln!(self.code, "    ADD.27 {pm}, {pm}, {t_const}, 1").unwrap();
+                    writeln!(self.code, "    SUB.27 {t_loop}, {t_loop}, {t_const}, 1").unwrap();
+                    writeln!(self.code, "    FILL.27 {t_const}, {ew}, 1").unwrap();
+                    writeln!(self.code, "    ADD.27 {pd}, {pd}, {t_const}, 1").unwrap();
+                    writeln!(self.code, "    ADD.27 {pn}, {pn}, {t_const}, 1").unwrap();
+                    writeln!(self.code, "    ADD.27 {pz}, {pz}, {t_const}, 1").unwrap();
+                    writeln!(self.code, "    ADD.27 {pp}, {pp}, {t_const}, 1").unwrap();
+                    writeln!(
+                        self.code,
+                        "    BRS.27 {t_loop}, {done_lbl}, {done_lbl}, {loop_lbl}"
+                    )
+                    .unwrap();
+                    writeln!(self.code, "{done_lbl}:").unwrap();
+                }
             }
             MirStmt::Call {
                 dst,

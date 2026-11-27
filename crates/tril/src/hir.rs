@@ -1,10 +1,10 @@
-//! Typed High-level IR (HIR) for Tril v0.1 (P3-A2: scalars, composites, methods, patterns).
+//! Typed High-level IR (HIR) for Tril v0.1 (P3-A3: vectors, indexing, TCIM reductions).
 
 use btvm::btf::DecodedFloat;
 
 use crate::ast::{BinaryOp, CastKind, UnaryOp};
 use crate::span::Span;
-use crate::types::{EnumId, StructId, Type, TypeRegistry};
+use crate::types::{EnumId, StructId, Type, TypeRegistry, VecId};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct FuncId(pub usize);
@@ -55,12 +55,23 @@ pub struct TypedBlock {
     pub stmts: Vec<TypedStmt>,
 }
 
+/// Storage projection step from a root variable or global.
+#[derive(Clone, Debug)]
+pub enum TypedPlaceStep {
+    StaticOffset(u32),
+    DynamicIndex {
+        index: Box<TypedExpr>,
+        len: u32,
+        elem_width_trits: u32,
+    },
+}
+
 /// Addressed storage target for assignments and `var` borrows.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct TypedPlace {
     pub root: VarId,
     pub is_global: bool,
-    pub offset_trits: u32,
+    pub steps: Vec<TypedPlaceStep>,
     pub ty: Type,
 }
 
@@ -68,6 +79,11 @@ pub struct TypedPlace {
 pub enum TypedStmt {
     Assign {
         target: TypedPlace,
+        value: TypedExpr,
+    },
+    CompoundAssign {
+        target: TypedPlace,
+        op: BinaryOp,
         value: TypedExpr,
     },
     If {
@@ -153,6 +169,44 @@ pub enum TypedExprKind {
         enum_id: EnumId,
         variant_idx: usize,
         args: Vec<(u32, TypedExpr)>,
+    },
+    VecLit {
+        vec_id: VecId,
+        elems: Vec<TypedExpr>,
+    },
+    VecRepeat {
+        vec_id: VecId,
+        value: Box<TypedExpr>,
+        len: u32,
+    },
+    Index {
+        target: Box<TypedExpr>,
+        index: Box<TypedExpr>,
+        len: u32,
+        elem_width_trits: u32,
+        const_index: Option<u32>,
+    },
+    VecSum {
+        vec: Box<TypedExpr>,
+        vec_id: VecId,
+    },
+    VecDot {
+        lhs: Box<TypedExpr>,
+        rhs: Box<TypedExpr>,
+        vec_id: VecId,
+    },
+    VecTDot {
+        lhs: Box<TypedExpr>,
+        rhs: Box<TypedExpr>,
+        int_vec_id: VecId,
+        int_is_lhs: bool,
+    },
+    VecSelect3 {
+        mask: Box<TypedExpr>,
+        neg: Box<TypedExpr>,
+        zero: Box<TypedExpr>,
+        pos: Box<TypedExpr>,
+        vec_id: VecId,
     },
     Cmp3 {
         lhs: Box<TypedExpr>,

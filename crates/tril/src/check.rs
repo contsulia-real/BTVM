@@ -10,7 +10,7 @@ use crate::diag::CompileError;
 use crate::hir::*;
 use crate::span::Span;
 use crate::types::{
-    EnumDef, EnumId, EnumVariantDef, FieldDef, StructDef, StructId, Type, TypeRegistry,
+    EnumDef, EnumId, EnumVariantDef, FieldDef, StructDef, StructId, Type, TypeRegistry, VecId,
 };
 
 #[derive(Clone)]
@@ -30,18 +30,41 @@ struct FuncSig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+enum PathStep {
+    Field(usize),
+    ConstIndex(u32),
+    DynIndex,
+}
+
+#[derive(Clone, Debug)]
 struct PlacePath {
     root: (VarId, bool),
-    field_indices: Vec<usize>,
+    steps: Vec<PathStep>,
     place: TypedPlace,
 }
 
 fn paths_overlap(a: &PlacePath, b: &PlacePath) -> bool {
-    a.root == b.root
-        && a.field_indices
-            .iter()
-            .zip(&b.field_indices)
-            .all(|(x, y)| x == y)
+    if a.root != b.root {
+        return false;
+    }
+    for (sa, sb) in a.steps.iter().zip(&b.steps) {
+        match (sa, sb) {
+            (PathStep::Field(f1), PathStep::Field(f2)) => {
+                if f1 != f2 {
+                    return false;
+                }
+            }
+            (PathStep::ConstIndex(i1), PathStep::ConstIndex(i2)) => {
+                if i1 != i2 {
+                    return false;
+                }
+            }
+            (PathStep::DynIndex, PathStep::ConstIndex(_) | PathStep::DynIndex)
+            | (PathStep::ConstIndex(_), PathStep::DynIndex) => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -203,7 +226,7 @@ pub fn check_program(program: &Program) -> Result<TypedProgram, CompileError> {
                     format!("duplicate field '{}' in struct '{}'", f.name, decl.name),
                 ));
             }
-            let fty = resolve_type(&f.ty, &checker.type_names)?;
+            let fty = resolve_type(&f.ty, &checker.type_names, &mut checker.types, false)?;
             if fty == Type::Unit {
                 return Err(CompileError::new(
                     f.span,
@@ -235,7 +258,7 @@ pub fn check_program(program: &Program) -> Result<TypedProgram, CompileError> {
                         ),
                     ));
                 }
-                let fty = resolve_type(&f.ty, &checker.type_names)?;
+                let fty = resolve_type(&f.ty, &checker.type_names, &mut checker.types, false)?;
                 if fty == Type::Unit {
                     return Err(CompileError::new(
                         f.span,
@@ -359,10 +382,16 @@ pub fn check_program(program: &Program) -> Result<TypedProgram, CompileError> {
                     }
                     let mut params = Vec::with_capacity(decl.params.len());
                     for p in &decl.params {
-                        let ty = resolve_type(&p.ty, &checker.type_names)?;
+                        let ty =
+                            resolve_type(&p.ty, &checker.type_names, &mut checker.types, true)?;
                         params.push((p.is_var, p.name.clone(), ty));
                     }
-                    let ret_ty = resolve_type(&decl.return_type, &checker.type_names)?;
+                    let ret_ty = resolve_type(
+                        &decl.return_type,
+                        &checker.type_names,
+                        &mut checker.types,
+                        true,
+                    )?;
                     let id = FuncId(checker.funcs.len());
                     let sig = FuncSig {
                         id,
@@ -386,7 +415,7 @@ pub fn check_program(program: &Program) -> Result<TypedProgram, CompileError> {
                     ));
                 }
                 let ty = match &bind.ty {
-                    Some(tr) => resolve_type(tr, &checker.type_names)?,
+                    Some(tr) => resolve_type(tr, &checker.type_names, &mut checker.types, true)?,
                     None => {
                         return Err(CompileError::new(
                             bind.span,
@@ -484,11 +513,56 @@ fn resolve_receiver_type(
     ))
 }
 
-fn resolve_type(tr: &TypeRef, type_names: &HashMap<String, Type>) -> Result<Type, CompileError> {
-    if !tr.generics.is_empty() || tr.nullable {
+fn resolve_type(
+    tr: &TypeRef,
+    type_names: &HashMap<String, Type>,
+    types: &mut TypeRegistry,
+    finalize_widths: bool,
+) -> Result<Type, CompileError> {
+    if tr.nullable {
         return Err(CompileError::new(
             tr.span,
-            "generic and nullable types are deferred to P3-A3/A4/B",
+            "nullable pointer types are deferred to P3-A4",
+        ));
+    }
+    if tr.name == "vec" {
+        if tr.generics.len() != 2 {
+            return Err(CompileError::new(
+                tr.span,
+                "`vec<T, N>` expects exactly 2 arguments: element type `T` and constant length `N`",
+            ));
+        }
+        let elem_ty = match &tr.generics[0] {
+            TypeArg::Type(inner) => resolve_type(inner, type_names, types, finalize_widths)?,
+            TypeArg::ConstInt(_, sp) => {
+                return Err(CompileError::new(
+                    *sp,
+                    "first argument of `vec<T, N>` must be a type",
+                ));
+            }
+        };
+        let len = match &tr.generics[1] {
+            TypeArg::ConstInt(n, _) => *n,
+            TypeArg::Type(t) => {
+                return Err(CompileError::new(
+                    t.span,
+                    "second argument of `vec<T, N>` must be a non-negative integer length",
+                ));
+            }
+        };
+        let vid = if finalize_widths {
+            types
+                .intern_vec_checked(elem_ty, len)
+                .map_err(|m| CompileError::new(tr.span, m))?
+        } else {
+            types.intern_vec(elem_ty, len)
+        };
+        return Ok(Type::Vec(vid));
+    }
+    if !tr.generics.is_empty() {
+        return Err(CompileError::new(
+            tr.span,
+            "user generic and container types other than `vec<T, N>` are deferred to P3-A4/B",
         ));
     }
     if let Some(t) = Type::from_name(&tr.name) {
@@ -515,6 +589,50 @@ fn compute_composite_layouts(
     enum_decls: &[(EnumId, &EnumDecl)],
 ) -> Result<(), CompileError> {
     let mut state: HashMap<(bool, usize), VisitState> = HashMap::new();
+
+    fn visit_type(
+        ty: Type,
+        span: Span,
+        types: &mut TypeRegistry,
+        struct_decls: &[(StructId, &StructDecl)],
+        enum_decls: &[(EnumId, &EnumDecl)],
+        state: &mut HashMap<(bool, usize), VisitState>,
+    ) -> Result<u32, CompileError> {
+        match ty {
+            Type::Struct(cs) => visit((false, cs.0), span, types, struct_decls, enum_decls, state),
+            Type::Enum(ce) => visit((true, ce.0), span, types, struct_decls, enum_decls, state),
+            Type::Vec(vid) => {
+                let elem = types.vecs[vid.0].elem;
+                let len = types.vecs[vid.0].len;
+                if i64::from(len) > btvm::core::H {
+                    return Err(CompileError::new(
+                        span,
+                        format!(
+                            "vector length {len} exceeds BTVM H bound ({})",
+                            btvm::core::H
+                        ),
+                    ));
+                }
+                let elem_w = visit_type(elem, span, types, struct_decls, enum_decls, state)?;
+                if len > 0 && elem_w == 0 {
+                    return Err(CompileError::new(
+                        span,
+                        format!(
+                            "non-empty `vec<{}, {len}>` cannot have zero-width element type",
+                            types.type_name(elem)
+                        ),
+                    ));
+                }
+                let total = elem_w.checked_mul(len).ok_or_else(|| {
+                    CompileError::new(span, "vector layout width exceeds u32 capacity")
+                })?;
+                types.vecs[vid.0].elem_width_trits = elem_w;
+                types.vecs[vid.0].width_trits = total;
+                Ok(total)
+            }
+            scalar => Ok(scalar.width_trits()),
+        }
+    }
 
     fn visit(
         key: (bool, usize), // (is_enum, idx)
@@ -550,15 +668,7 @@ fn compute_composite_layouts(
             for fidx in 0..num_fields {
                 let fty = types.structs[sid].fields[fidx].ty;
                 let fspan = struct_decls[sid].1.fields[fidx].span;
-                let fw = match fty {
-                    Type::Struct(cs) => {
-                        visit((false, cs.0), fspan, types, struct_decls, enum_decls, state)?
-                    }
-                    Type::Enum(ce) => {
-                        visit((true, ce.0), fspan, types, struct_decls, enum_decls, state)?
-                    }
-                    scalar => scalar.width_trits(),
-                };
+                let fw = visit_type(fty, fspan, types, struct_decls, enum_decls, state)?;
                 let fdef = &mut types.structs[sid].fields[fidx];
                 fdef.offset_trits = offset;
                 fdef.width_trits = fw;
@@ -580,15 +690,7 @@ fn compute_composite_layouts(
                 for fidx in 0..num_fields {
                     let fty = types.enums[eid].variants[vidx].fields[fidx].ty;
                     let fspan = enum_decls[eid].1.variants[vidx].fields[fidx].span;
-                    let fw = match fty {
-                        Type::Struct(cs) => {
-                            visit((false, cs.0), fspan, types, struct_decls, enum_decls, state)?
-                        }
-                        Type::Enum(ce) => {
-                            visit((true, ce.0), fspan, types, struct_decls, enum_decls, state)?
-                        }
-                        scalar => scalar.width_trits(),
-                    };
+                    let fw = visit_type(fty, fspan, types, struct_decls, enum_decls, state)?;
                     let fdef = &mut types.enums[eid].variants[vidx].fields[fidx];
                     fdef.offset_trits = payload_base + v_off;
                     fdef.width_trits = fw;
@@ -657,10 +759,10 @@ impl Checker {
                     "method parameter cannot be named 'self'",
                 ));
             }
-            let ty = resolve_type(&p.ty, &self.type_names)?;
+            let ty = resolve_type(&p.ty, &self.type_names, &mut self.types, true)?;
             params.push((p.is_var, p.name.clone(), ty));
         }
-        let ret_ty = resolve_type(&decl.return_type, &self.type_names)?;
+        let ret_ty = resolve_type(&decl.return_type, &self.type_names, &mut self.types, true)?;
         let id = FuncId(self.funcs.len());
         let symbol = format!("{prefix}_{recv_name}__{}__{}", decl.name, id.0);
         let sig = FuncSig {
@@ -673,10 +775,10 @@ impl Checker {
         Ok(sig)
     }
 
-    fn check_global_init(&self, expr: &Expr, target: Type) -> Result<TypedExpr, CompileError> {
+    fn check_global_init(&mut self, expr: &Expr, target: Type) -> Result<TypedExpr, CompileError> {
         let mut funcs_scratch = Vec::new();
         let mut fn_ctx = FnChecker {
-            types: &self.types,
+            types: &mut self.types,
             type_names: &self.type_names,
             globals: &self.global_names,
             all_funcs: &mut funcs_scratch,
@@ -709,7 +811,7 @@ impl Checker {
         let mut func_scopes = outer_funcs.to_vec();
         func_scopes.push(HashMap::new());
         let mut fn_ctx = FnChecker {
-            types: &self.types,
+            types: &mut self.types,
             type_names: &self.type_names,
             globals: &self.global_names,
             all_funcs: &mut self.funcs,
@@ -792,7 +894,7 @@ impl Checker {
 }
 
 struct FnChecker<'a> {
-    types: &'a TypeRegistry,
+    types: &'a mut TypeRegistry,
     type_names: &'a HashMap<String, Type>,
     globals: &'a HashMap<String, VarEntry>,
     all_funcs: &'a mut Vec<Option<TypedFunc>>,
@@ -898,10 +1000,10 @@ impl<'a> FnChecker<'a> {
                     params.push((
                         p.is_var,
                         p.name.clone(),
-                        resolve_type(&p.ty, self.type_names)?,
+                        resolve_type(&p.ty, self.type_names, self.types, true)?,
                     ));
                 }
-                let ret_ty = resolve_type(&decl.return_type, self.type_names)?;
+                let ret_ty = resolve_type(&decl.return_type, self.type_names, self.types, true)?;
                 let fid = FuncId(self.all_funcs.len());
                 self.all_funcs.push(None);
                 let symbol = format!("{}__{}__{}", self.symbol_prefix, decl.name, fid.0);
@@ -1016,78 +1118,106 @@ impl<'a> FnChecker<'a> {
     }
 
     fn resolve_assign_place(
-        &self,
+        &mut self,
         target: &AssignTarget,
     ) -> Result<(PlacePath, bool), CompileError> {
-        let mut field_indices = Vec::new();
-        let (
-            root_id,
-            root_is_global,
-            root_is_var,
-            mut cur_ty,
-            mut offset_trits,
-            mut all_fields_var,
-        ) = if let Some(entry) = self.lookup_local_only(&target.base) {
-            (entry.id, false, entry.is_var, entry.ty, 0u32, true)
-        } else if let Some((self_id, fidx, fdef, self_is_var)) =
-            self.lookup_self_field(&target.base)
-        {
-            field_indices.push(fidx);
-            (
-                self_id,
-                false,
-                self_is_var,
-                fdef.ty,
-                fdef.offset_trits,
-                fdef.is_var,
-            )
-        } else if let Some(entry) = self.globals.get(&target.base) {
-            (entry.id, true, entry.is_var, entry.ty, 0u32, true)
-        } else {
-            return Err(CompileError::new(
-                target.span,
-                format!("unknown variable '{}'", target.base),
-            ));
-        };
+        let mut path_steps = Vec::new();
+        let mut place_steps = Vec::new();
+        let (root_id, root_is_global, root_is_var, mut cur_ty, mut all_fields_var) =
+            if let Some(entry) = self.lookup_local_only(&target.base) {
+                (entry.id, false, entry.is_var, entry.ty, true)
+            } else if let Some((self_id, fidx, fdef, self_is_var)) =
+                self.lookup_self_field(&target.base)
+            {
+                path_steps.push(PathStep::Field(fidx));
+                place_steps.push(TypedPlaceStep::StaticOffset(fdef.offset_trits));
+                (self_id, false, self_is_var, fdef.ty, fdef.is_var)
+            } else if let Some(entry) = self.globals.get(&target.base) {
+                (entry.id, true, entry.is_var, entry.ty, true)
+            } else {
+                return Err(CompileError::new(
+                    target.span,
+                    format!("unknown variable '{}'", target.base),
+                ));
+            };
 
-        for fname in &target.fields {
-            let Type::Struct(sid) = cur_ty else {
-                return Err(CompileError::new(
-                    target.span,
-                    format!(
-                        "cannot access field '{fname}' on non-struct type `{}`",
-                        self.types.type_name(cur_ty)
-                    ),
-                ));
-            };
-            let Some((fidx, fdef)) = self.types.structs[sid.0]
-                .fields
-                .iter()
-                .enumerate()
-                .find(|(_, f)| &f.name == fname)
-            else {
-                return Err(CompileError::new(
-                    target.span,
-                    format!(
-                        "struct `{}` has no field '{fname}'",
-                        self.types.structs[sid.0].name
-                    ),
-                ));
-            };
-            field_indices.push(fidx);
-            offset_trits += fdef.offset_trits;
-            cur_ty = fdef.ty;
-            all_fields_var &= fdef.is_var;
+        for step in &target.steps {
+            match step {
+                AssignStep::Field(fname, fspan) => {
+                    let Type::Struct(sid) = cur_ty else {
+                        return Err(CompileError::new(
+                            *fspan,
+                            format!(
+                                "cannot access field '{fname}' on non-struct type `{}`",
+                                self.types.type_name(cur_ty)
+                            ),
+                        ));
+                    };
+                    let Some((fidx, fdef)) = self.types.structs[sid.0]
+                        .fields
+                        .iter()
+                        .enumerate()
+                        .find(|(_, f)| &f.name == fname)
+                    else {
+                        return Err(CompileError::new(
+                            *fspan,
+                            format!(
+                                "struct `{}` has no field '{fname}'",
+                                self.types.structs[sid.0].name
+                            ),
+                        ));
+                    };
+                    path_steps.push(PathStep::Field(fidx));
+                    place_steps.push(TypedPlaceStep::StaticOffset(fdef.offset_trits));
+                    cur_ty = fdef.ty;
+                    all_fields_var &= fdef.is_var;
+                }
+                AssignStep::Index(idx_expr, ispan) => {
+                    let Type::Vec(vid) = cur_ty else {
+                        return Err(CompileError::new(
+                            *ispan,
+                            format!(
+                                "cannot index into non-vector type `{}`",
+                                self.types.type_name(cur_ty)
+                            ),
+                        ));
+                    };
+                    let vdef = self.types.vecs[vid.0].clone();
+                    let idx_checked = self.check_expr(idx_expr, Some(Type::I27))?;
+                    if !idx_checked.ty.is_int() {
+                        return Err(CompileError::new(
+                            idx_expr.span,
+                            format!(
+                                "vector index must be a balanced integer, found `{}`",
+                                self.types.type_name(idx_checked.ty)
+                            ),
+                        ));
+                    }
+                    let idx_i27 = self.coerce_to(idx_checked, Type::I27, idx_expr.span)?;
+                    if let Some(k) = extract_const_vec_index(&idx_i27, vdef.len) {
+                        path_steps.push(PathStep::ConstIndex(k));
+                        place_steps.push(TypedPlaceStep::StaticOffset(k * vdef.elem_width_trits));
+                    } else {
+                        path_steps.push(PathStep::DynIndex);
+                        place_steps.push(TypedPlaceStep::DynamicIndex {
+                            index: Box::new(idx_i27),
+                            len: vdef.len,
+                            elem_width_trits: vdef.elem_width_trits,
+                        });
+                    }
+                    cur_ty = vdef.elem;
+                }
+            }
         }
 
         Ok((
             PlacePath {
                 root: (root_id, root_is_global),
-                field_indices,
+                steps: path_steps,
                 place: TypedPlace {
                     root: root_id,
                     is_global: root_is_global,
-                    offset_trits,
+                    steps: place_steps,
                     ty: cur_ty,
                 },
             },
@@ -1112,7 +1242,7 @@ impl<'a> FnChecker<'a> {
                     ));
                 }
                 let explicit_ty = match &bind.ty {
-                    Some(tr) => Some(resolve_type(tr, self.type_names)?),
+                    Some(tr) => Some(resolve_type(tr, self.type_names, self.types, true)?),
                     None => None,
                 };
                 if explicit_ty == Some(Type::Unit) {
@@ -1134,7 +1264,7 @@ impl<'a> FnChecker<'a> {
                             target: TypedPlace {
                                 root: id,
                                 is_global: false,
-                                offset_trits: 0,
+                                steps: Vec::new(),
                                 ty: t,
                             },
                             value: coerced,
@@ -1157,7 +1287,7 @@ impl<'a> FnChecker<'a> {
                             target: TypedPlace {
                                 root: id,
                                 is_global: false,
-                                offset_trits: 0,
+                                steps: Vec::new(),
                                 ty: t,
                             },
                             value: e,
@@ -1182,16 +1312,16 @@ impl<'a> FnChecker<'a> {
                 span,
             } => {
                 let (path, is_fully_var) = self.resolve_assign_place(target)?;
-                let has_field_proj = !path.field_indices.is_empty();
+                let has_projection = !path.steps.is_empty();
                 let place = path.place;
 
                 if *op == AssignOp::Assign {
-                    if has_field_proj {
+                    if has_projection {
                         if !place.is_global && !self.init.must.contains(&place.root) {
                             return Err(CompileError::new(
                                 *span,
                                 format!(
-                                    "variable '{}' may be uninitialized before field write",
+                                    "variable '{}' may be uninitialized before projected write",
                                     target.base
                                 ),
                             ));
@@ -1265,7 +1395,13 @@ impl<'a> FnChecker<'a> {
                         AssignOp::ModAssign => BinaryOp::Mod,
                         AssignOp::Assign => unreachable!(),
                     };
-                    if !place.ty.is_numeric() || (bin_op == BinaryOp::Mod && place.ty.is_float()) {
+                    let valid_compound = if let Type::Vec(vid) = place.ty {
+                        let elem = self.types.vecs[vid.0].elem;
+                        elem.is_numeric() && !(bin_op == BinaryOp::Mod && elem.is_float())
+                    } else {
+                        place.ty.is_numeric() && !(bin_op == BinaryOp::Mod && place.ty.is_float())
+                    };
+                    if !valid_compound {
                         return Err(CompileError::new(
                             *span,
                             format!(
@@ -1276,49 +1412,10 @@ impl<'a> FnChecker<'a> {
                     }
                     let rhs = self.check_expr(value, Some(place.ty))?;
                     let rhs_coerced = self.coerce_to(rhs, place.ty, *span)?;
-                    let base_ty = if place.is_global {
-                        self.globals[&target.base].ty
-                    } else {
-                        self.locals[place.root.0].ty
-                    };
-                    let lhs_expr = if place.offset_trits == 0 && base_ty == place.ty {
-                        TypedExpr {
-                            kind: TypedExprKind::Var {
-                                id: place.root,
-                                is_global: place.is_global,
-                            },
-                            ty: place.ty,
-                            span: *span,
-                        }
-                    } else {
-                        TypedExpr {
-                            kind: TypedExprKind::FieldAccess {
-                                base: Box::new(TypedExpr {
-                                    kind: TypedExprKind::Var {
-                                        id: place.root,
-                                        is_global: place.is_global,
-                                    },
-                                    ty: base_ty,
-                                    span: *span,
-                                }),
-                                offset_trits: place.offset_trits,
-                            },
-                            ty: place.ty,
-                            span: *span,
-                        }
-                    };
-                    let combined = TypedExpr {
-                        kind: TypedExprKind::Binary {
-                            op: bin_op,
-                            lhs: Box::new(lhs_expr),
-                            rhs: Box::new(rhs_coerced),
-                        },
-                        ty: place.ty,
-                        span: *span,
-                    };
-                    Ok(vec![TypedStmt::Assign {
+                    Ok(vec![TypedStmt::CompoundAssign {
                         target: place,
-                        value: combined,
+                        op: bin_op,
+                        value: rhs_coerced,
                     }])
                 }
             }
@@ -1878,12 +1975,13 @@ impl<'a> FnChecker<'a> {
                                 ),
                             ));
                     }
-                    let Some((vidx, vdef)) = self.types.enums[eid.0]
+                    let vdef = self.types.enums[eid.0]
                         .variants
                         .iter()
                         .enumerate()
                         .find(|(_, v)| &v.name == variant)
-                    else {
+                        .map(|(idx, v)| (idx, v.clone()));
+                    let Some((vidx, vdef)) = vdef else {
                         return Err(CompileError::new(
                             *span,
                             format!("enum '{enum_name}' has no variant '{variant}'"),
@@ -2050,87 +2148,207 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    fn extract_lvalue_path_for_call(
-        &self,
+    fn needs_type_hint(expr: &Expr) -> bool {
+        Self::is_untyped_literal(expr)
+            || matches!(&expr.kind, ExprKind::VecLit(_) | ExprKind::VecRepeat { .. })
+    }
+
+    fn check_mutable_lvalue_arg(
+        &mut self,
         expr: &Expr,
-        require_mutable: bool,
-    ) -> Result<Option<(PlacePath, TypedExpr)>, CompileError> {
-        // Walk Ident(.field)* chain.
-        let mut fields: Vec<&str> = Vec::new();
+    ) -> Result<(PlacePath, TypedExpr), CompileError> {
+        // Walk Ident(.field | [index])* chain via AssignTarget.
+        let mut ast_steps: Vec<AssignStep> = Vec::new();
         let mut cur = expr;
-        loop {
+        let base_name = loop {
+            let cur_span = cur.span;
             match &cur.kind {
-                ExprKind::Ident(base) => {
-                    fields.reverse();
-                    let target = AssignTarget {
-                        base: base.clone(),
-                        fields: fields.into_iter().map(str::to_string).collect(),
-                        span: expr.span,
-                    };
-                    let Ok((path, is_fully_var)) = self.resolve_assign_place(&target) else {
-                        if require_mutable {
-                            return Err(CompileError::new(
-                                expr.span,
-                                "`var` argument must be a mutable initialized variable or `var` field",
-                            ));
-                        }
-                        return Ok(None);
-                    };
-                    if !path.place.is_global && !self.init.must.contains(&path.place.root) {
-                        if require_mutable {
-                            return Err(CompileError::new(
-                                expr.span,
-                                format!("variable '{}' used before definite initialization", base),
-                            ));
-                        }
-                        return Ok(None);
-                    }
-                    if require_mutable && !is_fully_var {
-                        return Err(CompileError::new(
-                            expr.span,
-                            "cannot pass immutable `val` variable or field to `var` parameter",
-                        ));
-                    }
-                    let base_ty = if path.place.is_global {
-                        self.globals[base].ty
-                    } else {
-                        self.locals[path.place.root.0].ty
-                    };
-                    let root_expr = TypedExpr {
-                        kind: TypedExprKind::Var {
-                            id: path.place.root,
-                            is_global: path.place.is_global,
-                        },
-                        ty: base_ty,
-                        span: expr.span,
-                    };
-                    let typed = if path.place.offset_trits == 0 && base_ty == path.place.ty {
-                        root_expr
-                    } else {
-                        TypedExpr {
-                            kind: TypedExprKind::FieldAccess {
-                                base: Box::new(root_expr),
-                                offset_trits: path.place.offset_trits,
-                            },
-                            ty: path.place.ty,
-                            span: expr.span,
-                        }
-                    };
-                    return Ok(Some((path, typed)));
-                }
+                ExprKind::Ident(base) => break base.clone(),
                 ExprKind::MemberAccess { target, member } => {
-                    fields.push(member);
+                    ast_steps.push(AssignStep::Field(member.clone(), cur_span));
+                    cur = target;
+                }
+                ExprKind::Index { target, index } => {
+                    ast_steps.push(AssignStep::Index((**index).clone(), cur_span));
                     cur = target;
                 }
                 _ => {
-                    if require_mutable {
-                        return Err(CompileError::new(
-                            expr.span,
-                            "`var` argument must be an addressable mutable variable or field",
-                        ));
-                    }
-                    return Ok(None);
+                    return Err(CompileError::new(
+                        expr.span,
+                        "`var` argument must be an addressable mutable variable, field, or vector element",
+                    ));
                 }
+            }
+        };
+        ast_steps.reverse();
+        let target = AssignTarget {
+            base: base_name.clone(),
+            steps: ast_steps,
+            span: expr.span,
+        };
+        let Ok((path, is_fully_var)) = self.resolve_assign_place(&target) else {
+            return Err(CompileError::new(
+                expr.span,
+                "`var` argument must be a mutable initialized variable, field, or vector element",
+            ));
+        };
+        if !path.place.is_global && !self.init.must.contains(&path.place.root) {
+            return Err(CompileError::new(
+                expr.span,
+                format!(
+                    "variable '{}' used before definite initialization",
+                    base_name
+                ),
+            ));
+        }
+        if !is_fully_var {
+            return Err(CompileError::new(
+                expr.span,
+                "cannot pass immutable `val` variable or field to `var` parameter",
+            ));
+        }
+        let base_ty = if path.place.is_global {
+            self.globals[&base_name].ty
+        } else {
+            self.locals[path.place.root.0].ty
+        };
+        let mut typed = TypedExpr {
+            kind: TypedExprKind::Var {
+                id: path.place.root,
+                is_global: path.place.is_global,
+            },
+            ty: base_ty,
+            span: expr.span,
+        };
+        for (step, pstep) in path.place.steps.iter().zip(&path.steps) {
+            match (step, pstep) {
+                (TypedPlaceStep::StaticOffset(off), PathStep::Field(fidx)) => {
+                    let Type::Struct(sid) = typed.ty else {
+                        unreachable!("checked struct field step")
+                    };
+                    let fdef = &self.types.structs[sid.0].fields[*fidx];
+                    typed = TypedExpr {
+                        kind: TypedExprKind::FieldAccess {
+                            base: Box::new(typed),
+                            offset_trits: *off,
+                        },
+                        ty: fdef.ty,
+                        span: expr.span,
+                    };
+                }
+                (TypedPlaceStep::StaticOffset(off), PathStep::ConstIndex(k)) => {
+                    let Type::Vec(vid) = typed.ty else {
+                        unreachable!("checked vec const index step")
+                    };
+                    let vdef = self.types.vecs[vid.0].clone();
+                    let _ = off;
+                    typed = TypedExpr {
+                        kind: TypedExprKind::Index {
+                            target: Box::new(typed),
+                            index: Box::new(TypedExpr {
+                                kind: TypedExprKind::IntConst(i64::from(*k)),
+                                ty: Type::I27,
+                                span: expr.span,
+                            }),
+                            len: vdef.len,
+                            elem_width_trits: vdef.elem_width_trits,
+                            const_index: Some(*k),
+                        },
+                        ty: vdef.elem,
+                        span: expr.span,
+                    };
+                }
+                (
+                    TypedPlaceStep::DynamicIndex {
+                        index,
+                        len,
+                        elem_width_trits,
+                    },
+                    PathStep::DynIndex,
+                ) => {
+                    let Type::Vec(vid) = typed.ty else {
+                        unreachable!("checked vec dyn index step")
+                    };
+                    let elem_ty = self.types.vecs[vid.0].elem;
+                    typed = TypedExpr {
+                        kind: TypedExprKind::Index {
+                            target: Box::new(typed),
+                            index: index.clone(),
+                            len: *len,
+                            elem_width_trits: *elem_width_trits,
+                            const_index: None,
+                        },
+                        ty: elem_ty,
+                        span: expr.span,
+                    };
+                }
+                _ => unreachable!("mismatched path step"),
+            }
+        }
+        Ok((path, typed))
+    }
+
+    fn extract_path_from_typed_expr(&self, expr: &TypedExpr) -> Option<PlacePath> {
+        let mut steps = Vec::new();
+        let mut place_steps = Vec::new();
+        let mut cur = expr;
+        loop {
+            match &cur.kind {
+                TypedExprKind::Var { id, is_global } => {
+                    steps.reverse();
+                    place_steps.reverse();
+                    return Some(PlacePath {
+                        root: (*id, *is_global),
+                        steps,
+                        place: TypedPlace {
+                            root: *id,
+                            is_global: *is_global,
+                            steps: place_steps,
+                            ty: expr.ty,
+                        },
+                    });
+                }
+                TypedExprKind::FieldAccess { base, offset_trits } => {
+                    let Type::Struct(sid) = base.ty else {
+                        return None;
+                    };
+                    let (fidx, _) = self.types.structs[sid.0]
+                        .fields
+                        .iter()
+                        .enumerate()
+                        .find(|(_, f)| f.offset_trits == *offset_trits && f.ty == cur.ty)
+                        .or_else(|| {
+                            self.types.structs[sid.0]
+                                .fields
+                                .iter()
+                                .enumerate()
+                                .find(|(_, f)| f.offset_trits == *offset_trits)
+                        })?;
+                    steps.push(PathStep::Field(fidx));
+                    place_steps.push(TypedPlaceStep::StaticOffset(*offset_trits));
+                    cur = base;
+                }
+                TypedExprKind::Index {
+                    target,
+                    index,
+                    len,
+                    elem_width_trits,
+                    const_index,
+                } => {
+                    if let Some(k) = const_index {
+                        steps.push(PathStep::ConstIndex(*k));
+                        place_steps.push(TypedPlaceStep::StaticOffset(k * elem_width_trits));
+                    } else {
+                        steps.push(PathStep::DynIndex);
+                        place_steps.push(TypedPlaceStep::DynamicIndex {
+                            index: index.clone(),
+                            len: *len,
+                            elem_width_trits: *elem_width_trits,
+                        });
+                    }
+                    cur = target;
+                }
+                _ => return None,
             }
         }
     }
@@ -2166,9 +2384,7 @@ impl<'a> FnChecker<'a> {
 
         for (idx, (arg, (is_var_param, _, pty))) in arg_exprs.iter().zip(&sig.params).enumerate() {
             if *is_var_param {
-                let Some((path, typed)) = self.extract_lvalue_path_for_call(arg, true)? else {
-                    unreachable!("require_mutable returns Err on None");
-                };
+                let (path, typed) = self.check_mutable_lvalue_arg(arg)?;
                 if path.place.ty != *pty {
                     return Err(CompileError::new(
                         arg.span,
@@ -2182,9 +2398,6 @@ impl<'a> FnChecker<'a> {
                 arg_paths.push((idx, true, *pty, path));
                 typed_args.push(typed);
             } else {
-                if let Some((path, _)) = self.extract_lvalue_path_for_call(arg, false)? {
-                    arg_paths.push((idx, false, *pty, path));
-                }
                 let checked = if idx == 0 {
                     if let Some(pf) = pre_first.take() {
                         pf
@@ -2194,6 +2407,9 @@ impl<'a> FnChecker<'a> {
                 } else {
                     self.check_expr(arg, Some(*pty))?
                 };
+                if let Some(path) = self.extract_path_from_typed_expr(&checked) {
+                    arg_paths.push((idx, false, *pty, path));
+                }
                 typed_args.push(self.coerce_to(checked, *pty, arg.span)?);
             }
         }
@@ -2291,6 +2507,18 @@ impl<'a> FnChecker<'a> {
         {
             return self.check_cmp3(recv_expr, &explicit_args[0], span);
         }
+        if let Type::Vec(vid) = recv_typed.ty {
+            if let Some(builtin) = self.check_vec_builtin_method(
+                recv_typed.clone(),
+                vid,
+                method,
+                explicit_args,
+                span,
+                is_infix,
+            )? {
+                return Ok(builtin);
+            }
+        }
         let sig = self
             .methods
             .get(&(recv_typed.ty, method.to_string()))
@@ -2324,6 +2552,209 @@ impl<'a> FnChecker<'a> {
             all_args.push(a);
         }
         self.check_call_with_args(&sig, method, &all_args, pre_recv, span)
+    }
+
+    fn check_vec_builtin_method(
+        &mut self,
+        recv_typed: TypedExpr,
+        vid: VecId,
+        method: &str,
+        explicit_args: &[Expr],
+        span: Span,
+        is_infix: bool,
+    ) -> Result<Option<TypedExpr>, CompileError> {
+        let vdef = self.types.vecs[vid.0].clone();
+        match method {
+            "len" => {
+                if is_infix || !explicit_args.is_empty() {
+                    return Err(CompileError::new(
+                        span,
+                        format!(
+                            "`vec.len()` takes 0 arguments (found {})",
+                            explicit_args.len()
+                        ),
+                    ));
+                }
+                Ok(Some(TypedExpr {
+                    kind: TypedExprKind::IntConst(i64::from(vdef.len)),
+                    ty: Type::I27,
+                    span,
+                }))
+            }
+            "sum" => {
+                if self.in_global_init {
+                    return Err(CompileError::new(
+                        span,
+                        "`vec.sum()` cannot be used inside global initializers",
+                    ));
+                }
+                if is_infix || !explicit_args.is_empty() {
+                    return Err(CompileError::new(
+                        span,
+                        format!(
+                            "`vec.sum()` takes 0 arguments (found {})",
+                            explicit_args.len()
+                        ),
+                    ));
+                }
+                if !vdef.elem.is_int() {
+                    return Err(CompileError::new(
+                        span,
+                        format!(
+                            "`sum()` requires balanced integer vector elements, found `{}`",
+                            self.types.type_name(recv_typed.ty)
+                        ),
+                    ));
+                }
+                Ok(Some(TypedExpr {
+                    kind: TypedExprKind::VecSum {
+                        vec: Box::new(recv_typed),
+                        vec_id: vid,
+                    },
+                    ty: vdef.elem,
+                    span,
+                }))
+            }
+            "dot" => {
+                if self.in_global_init {
+                    return Err(CompileError::new(
+                        span,
+                        "`dot` cannot be used inside global initializers",
+                    ));
+                }
+                if explicit_args.len() != 1 {
+                    return Err(CompileError::new(
+                        span,
+                        format!(
+                            "`dot` expects 1 vector argument (found {})",
+                            explicit_args.len()
+                        ),
+                    ));
+                }
+                if !vdef.elem.is_int() {
+                    return Err(CompileError::new(
+                        span,
+                        format!(
+                            "`dot` requires balanced integer vectors, found `{}`",
+                            self.types.type_name(recv_typed.ty)
+                        ),
+                    ));
+                }
+                let rhs = self.check_expr(&explicit_args[0], Some(Type::Vec(vid)))?;
+                if rhs.ty != Type::Vec(vid) {
+                    return Err(CompileError::new(
+                        span,
+                        format!(
+                            "`dot` operand type mismatch: expected `{}`, found `{}`",
+                            self.types.type_name(Type::Vec(vid)),
+                            self.types.type_name(rhs.ty)
+                        ),
+                    ));
+                }
+                Ok(Some(TypedExpr {
+                    kind: TypedExprKind::VecDot {
+                        lhs: Box::new(recv_typed),
+                        rhs: Box::new(rhs),
+                        vec_id: vid,
+                    },
+                    ty: vdef.elem,
+                    span,
+                }))
+            }
+            "tdot" => {
+                if self.in_global_init {
+                    return Err(CompileError::new(
+                        span,
+                        "`tdot` cannot be used inside global initializers",
+                    ));
+                }
+                if explicit_args.len() != 1 {
+                    return Err(CompileError::new(
+                        span,
+                        format!(
+                            "`tdot` expects 1 vector argument (found {})",
+                            explicit_args.len()
+                        ),
+                    ));
+                }
+                if vdef.elem == Type::Trit {
+                    let rhs = self.check_expr(&explicit_args[0], None)?;
+                    let Type::Vec(rvid) = rhs.ty else {
+                        return Err(CompileError::new(
+                            span,
+                            format!(
+                                "`tdot` requires an integer vector matching length {}, found `{}`",
+                                vdef.len,
+                                self.types.type_name(rhs.ty)
+                            ),
+                        ));
+                    };
+                    let rv = self.types.vecs[rvid.0].clone();
+                    if rv.len != vdef.len || !rv.elem.is_int() {
+                        return Err(CompileError::new(
+                            span,
+                            format!(
+                                "`tdot` incompatible operands `{}` and `{}`",
+                                self.types.type_name(Type::Vec(vid)),
+                                self.types.type_name(rhs.ty)
+                            ),
+                        ));
+                    }
+                    let (int_vec_id, int_is_lhs, out_ty) = if rv.elem == Type::Trit {
+                        (vid, true, Type::Trit)
+                    } else {
+                        (rvid, false, rv.elem)
+                    };
+                    Ok(Some(TypedExpr {
+                        kind: TypedExprKind::VecTDot {
+                            lhs: Box::new(recv_typed),
+                            rhs: Box::new(rhs),
+                            int_vec_id,
+                            int_is_lhs,
+                        },
+                        ty: out_ty,
+                        span,
+                    }))
+                } else if vdef.elem.is_int() {
+                    let trit_vid = self
+                        .types
+                        .intern_vec_checked(Type::Trit, vdef.len)
+                        .map_err(|m| CompileError::new(span, m))?;
+                    let expected_trit_ty = Type::Vec(trit_vid);
+                    let rhs = self.check_expr(&explicit_args[0], Some(expected_trit_ty))?;
+                    if rhs.ty != expected_trit_ty {
+                        return Err(CompileError::new(
+                            span,
+                            format!(
+                                "`tdot` with `{}` expects `{}`, found `{}`",
+                                self.types.type_name(Type::Vec(vid)),
+                                self.types.type_name(expected_trit_ty),
+                                self.types.type_name(rhs.ty)
+                            ),
+                        ));
+                    }
+                    Ok(Some(TypedExpr {
+                        kind: TypedExprKind::VecTDot {
+                            lhs: Box::new(recv_typed),
+                            rhs: Box::new(rhs),
+                            int_vec_id: vid,
+                            int_is_lhs: true,
+                        },
+                        ty: vdef.elem,
+                        span,
+                    }))
+                } else {
+                    Err(CompileError::new(
+                        span,
+                        format!(
+                            "`tdot` requires integer and `trit` vectors, found `{}`",
+                            self.types.type_name(Type::Vec(vid))
+                        ),
+                    ))
+                }
+            }
+            _ => Ok(None),
+        }
     }
 
     fn check_expr(&mut self, expr: &Expr, hint: Option<Type>) -> Result<TypedExpr, CompileError> {
@@ -2450,7 +2881,7 @@ impl<'a> FnChecker<'a> {
                         format!("unknown struct type '{type_name}'"),
                     ));
                 };
-                let sdef = &self.types.structs[sid.0];
+                let sdef = self.types.structs[sid.0].clone();
                 let mut provided = HashMap::with_capacity(fields.len());
                 let mut typed_fields = Vec::with_capacity(fields.len());
                 for (fname, fexpr, fspan) in fields {
@@ -2492,13 +2923,13 @@ impl<'a> FnChecker<'a> {
                 if let ExprKind::Ident(ename) = &target.kind {
                     if !self.has_value(ename) {
                         if let Some(&Type::Enum(eid)) = self.type_names.get(ename) {
-                            let edef = &self.types.enums[eid.0];
-                            let Some((vidx, vdef)) = edef
+                            let vdef = self.types.enums[eid.0]
                                 .variants
                                 .iter()
                                 .enumerate()
                                 .find(|(_, v)| &v.name == member)
-                            else {
+                                .map(|(idx, v)| (idx, v.clone()));
+                            let Some((vidx, vdef)) = vdef else {
                                 return Err(CompileError::new(
                                     expr.span,
                                     format!("enum '{ename}' has no variant '{member}'"),
@@ -2572,13 +3003,13 @@ impl<'a> FnChecker<'a> {
                 if let ExprKind::Ident(ename) = &target.kind {
                     if !self.has_value(ename) {
                         if let Some(&Type::Enum(eid)) = self.type_names.get(ename) {
-                            let edef = &self.types.enums[eid.0];
-                            let Some((vidx, vdef)) = edef
+                            let vdef = self.types.enums[eid.0]
                                 .variants
                                 .iter()
                                 .enumerate()
                                 .find(|(_, v)| &v.name == member)
-                            else {
+                                .map(|(idx, v)| (idx, v.clone()));
+                            let Some((vidx, vdef)) = vdef else {
                                 return Err(CompileError::new(
                                     expr.span,
                                     format!("enum '{ename}' has no variant '{member}'"),
@@ -2625,7 +3056,9 @@ impl<'a> FnChecker<'a> {
                 let inner_typed = self.check_expr(inner, hint)?;
                 match op {
                     UnaryOp::Neg => {
-                        if !inner_typed.ty.is_numeric() {
+                        let ok = inner_typed.ty.is_numeric()
+                            || matches!(inner_typed.ty, Type::Vec(vid) if self.types.vecs[vid.0].elem.is_numeric());
+                        if !ok {
                             return Err(CompileError::new(
                                 expr.span,
                                 format!("cannot negate `{}`", self.types.type_name(inner_typed.ty)),
@@ -2661,21 +3094,24 @@ impl<'a> FnChecker<'a> {
                         })
                     }
                     UnaryOp::NotTrit => {
-                        if inner_typed.ty != Type::Trit {
+                        let ok = inner_typed.ty == Type::Trit
+                            || matches!(inner_typed.ty, Type::Vec(vid) if self.types.vecs[vid.0].elem == Type::Trit);
+                        if !ok {
                             return Err(CompileError::new(
                                 expr.span,
                                 format!(
-                                    "`~` requires `trit`, found `{}`",
+                                    "`~` requires `trit` or `vec<trit, N>`, found `{}`",
                                     self.types.type_name(inner_typed.ty)
                                 ),
                             ));
                         }
+                        let ty = inner_typed.ty;
                         Ok(TypedExpr {
                             kind: TypedExprKind::Unary {
                                 op: UnaryOp::NotTrit,
                                 expr: Box::new(inner_typed),
                             },
-                            ty: Type::Trit,
+                            ty,
                             span: expr.span,
                         })
                     }
@@ -2687,7 +3123,7 @@ impl<'a> FnChecker<'a> {
                 expr: inner,
                 target,
             } => {
-                let tgt = resolve_type(target, self.type_names)?;
+                let tgt = resolve_type(target, self.type_names, self.types, true)?;
                 let inner_typed = self.check_expr(inner, None)?;
                 let from_ty = inner_typed.ty;
                 match kind {
@@ -2757,17 +3193,166 @@ impl<'a> FnChecker<'a> {
                         "indirect function values are not supported in P3-A2",
                     ));
                 };
-                self.check_call(name, args, expr.span)
+                self.check_call(name, args, hint, expr.span)
             }
             ExprKind::PrefixCall { callee, arg } => {
-                self.check_call(callee, std::slice::from_ref(arg.as_ref()), expr.span)
+                self.check_call(callee, std::slice::from_ref(arg.as_ref()), hint, expr.span)
             }
-            ExprKind::Index { .. } | ExprKind::StringLit(_) | ExprKind::NullLit => {
-                Err(CompileError::new(
-                    expr.span,
-                    "strings, pointers, and indexing are deferred to P3-A3/A4",
-                ))
+            ExprKind::VecLit(elems) => {
+                if elems.is_empty() {
+                    let Some(Type::Vec(hvid)) = hint else {
+                        return Err(CompileError::new(
+                            expr.span,
+                            "cannot infer element type for empty vector literal `[]`",
+                        ));
+                    };
+                    let hlen = self.types.vecs[hvid.0].len;
+                    if hlen != 0 {
+                        return Err(CompileError::new(
+                            expr.span,
+                            format!(
+                                "expected `{}`, found empty vector literal `[]`",
+                                self.types.type_name(Type::Vec(hvid))
+                            ),
+                        ));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::VecLit {
+                            vec_id: hvid,
+                            elems: Vec::new(),
+                        },
+                        ty: Type::Vec(hvid),
+                        span: expr.span,
+                    });
+                }
+                let elem_hint = match hint {
+                    Some(Type::Vec(hvid)) => Some(self.types.vecs[hvid.0].elem),
+                    _ => None,
+                };
+                let mut checked = Vec::with_capacity(elems.len());
+                for e in elems {
+                    let ce = self.check_expr(e, elem_hint)?;
+                    if ce.ty == Type::Unit {
+                        return Err(CompileError::new(
+                            e.span,
+                            "vector literal elements cannot have type `unit`",
+                        ));
+                    }
+                    checked.push(ce);
+                }
+                let target_elem = if let Some(eh) = elem_hint {
+                    eh
+                } else {
+                    let mut common = checked[0].ty;
+                    for ce in &checked[1..] {
+                        common = common.unify_branch(ce.ty).ok_or_else(|| {
+                            CompileError::new(
+                                ce.span,
+                                format!(
+                                    "vector element type `{}` incompatible with `{}`",
+                                    self.types.type_name(ce.ty),
+                                    self.types.type_name(common)
+                                ),
+                            )
+                        })?;
+                    }
+                    common
+                };
+                let mut coerced = Vec::with_capacity(checked.len());
+                for (ce, ast_e) in checked.into_iter().zip(elems) {
+                    coerced.push(self.coerce_to(ce, target_elem, ast_e.span)?);
+                }
+                let len = u32::try_from(coerced.len()).map_err(|_| {
+                    CompileError::new(expr.span, "vector literal length exceeds u32")
+                })?;
+                let vid = self
+                    .types
+                    .intern_vec_checked(target_elem, len)
+                    .map_err(|m| CompileError::new(expr.span, m))?;
+                Ok(TypedExpr {
+                    kind: TypedExprKind::VecLit {
+                        vec_id: vid,
+                        elems: coerced,
+                    },
+                    ty: Type::Vec(vid),
+                    span: expr.span,
+                })
             }
+            ExprKind::VecRepeat {
+                value,
+                len,
+                len_span,
+            } => {
+                let elem_hint = match hint {
+                    Some(Type::Vec(hvid)) => Some(self.types.vecs[hvid.0].elem),
+                    _ => None,
+                };
+                let val_checked = self.check_expr(value, elem_hint)?;
+                if val_checked.ty == Type::Unit {
+                    return Err(CompileError::new(
+                        value.span,
+                        "vector element cannot have type `unit`",
+                    ));
+                }
+                let val_final = if let Some(eh) = elem_hint {
+                    self.coerce_to(val_checked, eh, value.span)?
+                } else {
+                    val_checked
+                };
+                let vid = self
+                    .types
+                    .intern_vec_checked(val_final.ty, *len)
+                    .map_err(|m| CompileError::new(*len_span, m))?;
+                Ok(TypedExpr {
+                    kind: TypedExprKind::VecRepeat {
+                        vec_id: vid,
+                        value: Box::new(val_final),
+                        len: *len,
+                    },
+                    ty: Type::Vec(vid),
+                    span: expr.span,
+                })
+            }
+            ExprKind::Index { target, index } => {
+                let tgt = self.check_expr(target, None)?;
+                let Type::Vec(vid) = tgt.ty else {
+                    return Err(CompileError::new(
+                        expr.span,
+                        format!(
+                            "cannot index into non-vector type `{}`",
+                            self.types.type_name(tgt.ty)
+                        ),
+                    ));
+                };
+                let vdef = self.types.vecs[vid.0].clone();
+                let idx = self.check_expr(index, Some(Type::I27))?;
+                if !idx.ty.is_int() {
+                    return Err(CompileError::new(
+                        index.span,
+                        format!(
+                            "vector index must be a balanced integer, found `{}`",
+                            self.types.type_name(idx.ty)
+                        ),
+                    ));
+                }
+                let idx_i27 = self.coerce_to(idx, Type::I27, index.span)?;
+                let const_index = extract_const_vec_index(&idx_i27, vdef.len);
+                Ok(TypedExpr {
+                    kind: TypedExprKind::Index {
+                        target: Box::new(tgt),
+                        index: Box::new(idx_i27),
+                        len: vdef.len,
+                        elem_width_trits: vdef.elem_width_trits,
+                        const_index,
+                    },
+                    ty: vdef.elem,
+                    span: expr.span,
+                })
+            }
+            ExprKind::StringLit(_) | ExprKind::NullLit => Err(CompileError::new(
+                expr.span,
+                "strings and pointers are deferred to P3-A4",
+            )),
             ExprKind::IfExpr {
                 cond,
                 then_block,
@@ -2901,6 +3486,7 @@ impl<'a> FnChecker<'a> {
         &mut self,
         name: &str,
         args: &[Expr],
+        hint: Option<Type>,
         span: Span,
     ) -> Result<TypedExpr, CompileError> {
         if self.in_global_init {
@@ -2922,10 +3508,110 @@ impl<'a> FnChecker<'a> {
                 return self.check_method_call(&self_expr, name, args, span, false);
             }
         }
+        if name == "select3" {
+            return self.check_select3_builtin(args, hint, span);
+        }
         Err(CompileError::new(
             span,
             format!("unknown function '{name}'"),
         ))
+    }
+
+    fn check_select3_builtin(
+        &mut self,
+        args: &[Expr],
+        hint: Option<Type>,
+        span: Span,
+    ) -> Result<TypedExpr, CompileError> {
+        if args.len() != 4 {
+            return Err(CompileError::new(
+                span,
+                format!(
+                    "`select3` expects 4 arguments (mask, neg, zero, pos), found {}",
+                    args.len()
+                ),
+            ));
+        }
+        let mask = self.check_expr(&args[0], None)?;
+        let Type::Vec(mvid) = mask.ty else {
+            return Err(CompileError::new(
+                args[0].span,
+                format!(
+                    "`select3` mask must be `vec<trit, N>`, found `{}`",
+                    self.types.type_name(mask.ty)
+                ),
+            ));
+        };
+        let mdef = self.types.vecs[mvid.0].clone();
+        if mdef.elem != Type::Trit {
+            return Err(CompileError::new(
+                args[0].span,
+                format!(
+                    "`select3` mask must have element type `trit`, found `{}`",
+                    self.types.type_name(mask.ty)
+                ),
+            ));
+        }
+        let cand_hint = match hint {
+            Some(Type::Vec(hvid)) if self.types.vecs[hvid.0].len == mdef.len => {
+                Some(Type::Vec(hvid))
+            }
+            _ => None,
+        };
+        let neg = self.check_expr(&args[1], cand_hint)?;
+        let Type::Vec(vid) = neg.ty else {
+            return Err(CompileError::new(
+                args[1].span,
+                format!(
+                    "`select3` candidates must be vectors matching length {}, found `{}`",
+                    mdef.len,
+                    self.types.type_name(neg.ty)
+                ),
+            ));
+        };
+        if self.types.vecs[vid.0].len != mdef.len {
+            return Err(CompileError::new(
+                args[1].span,
+                format!(
+                    "`select3` length mismatch: mask has length {}, found `{}`",
+                    mdef.len,
+                    self.types.type_name(neg.ty)
+                ),
+            ));
+        }
+        let zero = self.check_expr(&args[2], Some(neg.ty))?;
+        let pos = self.check_expr(&args[3], Some(neg.ty))?;
+        if zero.ty != neg.ty {
+            return Err(CompileError::new(
+                args[2].span,
+                format!(
+                    "`select3` third candidate type mismatch: expected `{}`, found `{}`",
+                    self.types.type_name(neg.ty),
+                    self.types.type_name(zero.ty)
+                ),
+            ));
+        }
+        if pos.ty != neg.ty {
+            return Err(CompileError::new(
+                args[3].span,
+                format!(
+                    "`select3` fourth candidate type mismatch: expected `{}`, found `{}`",
+                    self.types.type_name(neg.ty),
+                    self.types.type_name(pos.ty)
+                ),
+            ));
+        }
+        Ok(TypedExpr {
+            kind: TypedExprKind::VecSelect3 {
+                mask: Box::new(mask),
+                neg: Box::new(neg),
+                zero: Box::new(zero),
+                pos: Box::new(pos),
+                vec_id: vid,
+            },
+            ty: Type::Vec(vid),
+            span,
+        })
     }
 
     fn check_binary(
@@ -2967,12 +3653,12 @@ impl<'a> FnChecker<'a> {
             });
         }
 
-        // §4.2: Untyped literal checks peer operand's concrete type first!
-        let (lt, rt) = if Self::is_untyped_literal(lhs) && !Self::is_untyped_literal(rhs) {
+        // §4.2: Untyped literal / vector literal checks peer operand's concrete type first!
+        let (lt, rt) = if Self::needs_type_hint(lhs) && !Self::needs_type_hint(rhs) {
             let r = self.check_expr(rhs, None)?;
             let l = self.check_expr(lhs, Some(r.ty))?;
             (l, r)
-        } else if !Self::is_untyped_literal(lhs) && Self::is_untyped_literal(rhs) {
+        } else if !Self::needs_type_hint(lhs) && Self::needs_type_hint(rhs) {
             let l = self.check_expr(lhs, None)?;
             let r = self.check_expr(rhs, Some(l.ty))?;
             (l, r)
@@ -2984,6 +3670,43 @@ impl<'a> FnChecker<'a> {
 
         match op {
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
+                if let (Type::Vec(lv), Type::Vec(rv)) = (lt.ty, rt.ty) {
+                    if lv != rv {
+                        return Err(CompileError::new(
+                            span,
+                            format!(
+                                "incompatible vector operand types `{}` and `{}`",
+                                self.types.type_name(lt.ty),
+                                self.types.type_name(rt.ty)
+                            ),
+                        ));
+                    }
+                    let elem = self.types.vecs[lv.0].elem;
+                    if !elem.is_numeric() {
+                        return Err(CompileError::new(
+                            span,
+                            format!(
+                                "arithmetic operator requires numeric vector elements, found `{}`",
+                                self.types.type_name(lt.ty)
+                            ),
+                        ));
+                    }
+                    if op == BinaryOp::Mod && elem.is_float() {
+                        return Err(CompileError::new(
+                            span,
+                            "floating-point `%` / `mod` is not supported in Tril v0.1",
+                        ));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::Binary {
+                            op,
+                            lhs: Box::new(lt),
+                            rhs: Box::new(rt),
+                        },
+                        ty: Type::Vec(lv),
+                        span,
+                    });
+                }
                 let common = lt.ty.unify_numeric(rt.ty).ok_or_else(|| {
                     CompileError::new(
                         span,
@@ -3104,11 +3827,24 @@ impl<'a> FnChecker<'a> {
                 })
             }
             BinaryOp::TritAnd | BinaryOp::TritXor | BinaryOp::TritOr => {
+                if let (Type::Vec(lv), Type::Vec(rv)) = (lt.ty, rt.ty) {
+                    if lv == rv && self.types.vecs[lv.0].elem == Type::Trit {
+                        return Ok(TypedExpr {
+                            kind: TypedExprKind::Binary {
+                                op,
+                                lhs: Box::new(lt),
+                                rhs: Box::new(rt),
+                            },
+                            ty: Type::Vec(lv),
+                            span,
+                        });
+                    }
+                }
                 if lt.ty != Type::Trit || rt.ty != Type::Trit {
                     return Err(CompileError::new(
                         span,
                         format!(
-                            "`&` / `|` / `xor` / `^` require `trit` operands, found `{}` and `{}`",
+                            "`&` / `|` / `xor` / `^` require `trit` or matching `vec<trit, N>` operands, found `{}` and `{}`",
                             self.types.type_name(lt.ty),
                             self.types.type_name(rt.ty)
                         ),
@@ -3241,6 +3977,19 @@ impl<'a> FnChecker<'a> {
     }
 }
 
+fn extract_const_vec_index(expr: &TypedExpr, len: u32) -> Option<u32> {
+    let val = match expr.kind {
+        TypedExprKind::IntConst(v) => v,
+        TypedExprKind::TritConst(v) => i64::from(v),
+        _ => return None,
+    };
+    if val >= 0 && val < i64::from(len) {
+        Some(val as u32)
+    } else {
+        None
+    }
+}
+
 fn tb_span(_block: &mut TypedBlock, fallback: Span) -> Span {
     fallback
 }
@@ -3293,7 +4042,9 @@ fn extract_global_root(expr: &TypedExpr) -> Option<VarId> {
             id,
             is_global: true,
         } => Some(*id),
-        TypedExprKind::FieldAccess { base, .. } => extract_global_root(base),
+        TypedExprKind::FieldAccess { base, .. } | TypedExprKind::Index { target: base, .. } => {
+            extract_global_root(base)
+        }
         _ => None,
     }
 }
@@ -3311,8 +4062,19 @@ fn collect_expr_globals(expr: &TypedExpr, funcs: &[TypedFunc], out: &mut FuncGlo
         }
         TypedExprKind::FieldAccess { base, .. }
         | TypedExprKind::Unary { expr: base, .. }
-        | TypedExprKind::Cast { expr: base, .. } => {
+        | TypedExprKind::Cast { expr: base, .. }
+        | TypedExprKind::VecRepeat { value: base, .. }
+        | TypedExprKind::VecSum { vec: base, .. } => {
             collect_expr_globals(base, funcs, out);
+        }
+        TypedExprKind::VecLit { elems, .. } => {
+            for e in elems {
+                collect_expr_globals(e, funcs, out);
+            }
+        }
+        TypedExprKind::Index { target, index, .. } => {
+            collect_expr_globals(target, funcs, out);
+            collect_expr_globals(index, funcs, out);
         }
         TypedExprKind::StructLit { fields, .. } => {
             for (_, fexpr) in fields {
@@ -3324,9 +4086,24 @@ fn collect_expr_globals(expr: &TypedExpr, funcs: &[TypedFunc], out: &mut FuncGlo
                 collect_expr_globals(aexpr, funcs, out);
             }
         }
-        TypedExprKind::Cmp3 { lhs, rhs } | TypedExprKind::Binary { lhs, rhs, .. } => {
+        TypedExprKind::Cmp3 { lhs, rhs }
+        | TypedExprKind::Binary { lhs, rhs, .. }
+        | TypedExprKind::VecDot { lhs, rhs, .. }
+        | TypedExprKind::VecTDot { lhs, rhs, .. } => {
             collect_expr_globals(lhs, funcs, out);
             collect_expr_globals(rhs, funcs, out);
+        }
+        TypedExprKind::VecSelect3 {
+            mask,
+            neg,
+            zero,
+            pos,
+            ..
+        } => {
+            collect_expr_globals(mask, funcs, out);
+            collect_expr_globals(neg, funcs, out);
+            collect_expr_globals(zero, funcs, out);
+            collect_expr_globals(pos, funcs, out);
         }
         TypedExprKind::Call {
             func: callee_id,
@@ -3411,6 +4188,23 @@ fn collect_block_globals(block: &TypedBlock, funcs: &[TypedFunc], out: &mut Func
             TypedStmt::Assign { target, value } => {
                 if target.is_global {
                     out.direct_writes.insert(target.root);
+                }
+                for step in &target.steps {
+                    if let TypedPlaceStep::DynamicIndex { index, .. } = step {
+                        collect_expr_globals(index, funcs, out);
+                    }
+                }
+                collect_expr_globals(value, funcs, out);
+            }
+            TypedStmt::CompoundAssign { target, value, .. } => {
+                if target.is_global {
+                    out.direct_reads.insert(target.root);
+                    out.direct_writes.insert(target.root);
+                }
+                for step in &target.steps {
+                    if let TypedPlaceStep::DynamicIndex { index, .. } = step {
+                        collect_expr_globals(index, funcs, out);
+                    }
                 }
                 collect_expr_globals(value, funcs, out);
             }

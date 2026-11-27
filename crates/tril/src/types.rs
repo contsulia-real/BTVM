@@ -1,13 +1,18 @@
 //! Types, composite layout registry, and lossless conversions for Tril v0.1 (§3.1, §4.2).
 
+use std::collections::HashMap;
+
 use btvm::btf::FloatFormat;
-use btvm::core::{h_bound, Width};
+use btvm::core::{h_bound, Width, H};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct StructId(pub usize);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct EnumId(pub usize);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct VecId(pub usize);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Type {
@@ -21,6 +26,16 @@ pub enum Type {
     Unit,
     Struct(StructId),
     Enum(EnumId),
+    Vec(VecId),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VecDef {
+    pub id: VecId,
+    pub elem: Type,
+    pub len: u32,
+    pub elem_width_trits: u32,
+    pub width_trits: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -63,6 +78,8 @@ pub struct EnumDef {
 pub struct TypeRegistry {
     pub structs: Vec<StructDef>,
     pub enums: Vec<EnumDef>,
+    pub vecs: Vec<VecDef>,
+    vec_intern: HashMap<(Type, u32), VecId>,
 }
 
 impl TypeRegistry {
@@ -70,10 +87,56 @@ impl TypeRegistry {
         Self::default()
     }
 
+    pub fn vec_def(&self, id: VecId) -> &VecDef {
+        &self.vecs[id.0]
+    }
+
+    /// Interns `(elem, len)` before composite field widths are finalized (Pass 0b).
+    pub fn intern_vec(&mut self, elem: Type, len: u32) -> VecId {
+        if let Some(&id) = self.vec_intern.get(&(elem, len)) {
+            return id;
+        }
+        let id = VecId(self.vecs.len());
+        self.vecs.push(VecDef {
+            id,
+            elem,
+            len,
+            elem_width_trits: 0,
+            width_trits: 0,
+        });
+        self.vec_intern.insert((elem, len), id);
+        id
+    }
+
+    /// Interns `(elem, len)` with full §3.1 zero-width and BTVM count validation.
+    pub fn intern_vec_checked(&mut self, elem: Type, len: u32) -> Result<VecId, String> {
+        if i64::from(len) > H {
+            return Err(format!("vector length {len} exceeds BTVM H bound ({H})"));
+        }
+        let elem_w = self.width_trits(elem);
+        if len > 0 && elem_w == 0 {
+            return Err(format!(
+                "non-empty `vec<{}, {len}>` cannot have zero-width element type",
+                self.type_name(elem)
+            ));
+        }
+        let total = elem_w.checked_mul(len).ok_or_else(|| {
+            format!(
+                "vector `vec<{}, {len}>` width exceeds u32 capacity",
+                self.type_name(elem)
+            )
+        })?;
+        let id = self.intern_vec(elem, len);
+        self.vecs[id.0].elem_width_trits = elem_w;
+        self.vecs[id.0].width_trits = total;
+        Ok(id)
+    }
+
     pub fn width_trits(&self, ty: Type) -> u32 {
         match ty {
             Type::Struct(id) => self.structs[id.0].width_trits,
             Type::Enum(id) => self.enums[id.0].width_trits,
+            Type::Vec(id) => self.vecs[id.0].width_trits,
             _ => ty.width_trits(),
         }
     }
@@ -82,6 +145,10 @@ impl TypeRegistry {
         match ty {
             Type::Struct(id) => self.structs[id.0].name.clone(),
             Type::Enum(id) => self.enums[id.0].name.clone(),
+            Type::Vec(id) => {
+                let v = &self.vecs[id.0];
+                format!("vec<{}, {}>", self.type_name(v.elem), v.len)
+            }
             _ => ty.name().to_string(),
         }
     }
@@ -137,11 +204,12 @@ impl Type {
             Self::Unit => "unit",
             Self::Struct(_) => "<struct>",
             Self::Enum(_) => "<enum>",
+            Self::Vec(_) => "<vec>",
         }
     }
 
     pub const fn is_composite(self) -> bool {
-        matches!(self, Self::Struct(_) | Self::Enum(_))
+        matches!(self, Self::Struct(_) | Self::Enum(_) | Self::Vec(_))
     }
 
     /// Fixed scalar width in Trits (`0` for `Unit`; composites require `TypeRegistry::width_trits`).
@@ -153,7 +221,7 @@ impl Type {
             Self::I27 | Self::F27 => 27,
             Self::F54 => 54,
             Self::Unit => 0,
-            Self::Struct(_) | Self::Enum(_) => 0,
+            Self::Struct(_) | Self::Enum(_) | Self::Vec(_) => 0,
         }
     }
 
