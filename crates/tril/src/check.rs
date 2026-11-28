@@ -182,7 +182,7 @@ enum GenericTypeTemplate {
 #[derive(Clone, Debug, Default)]
 struct SubstEnv {
     types: HashMap<String, Type>,
-    consts: HashMap<String, u32>,
+    consts: HashMap<String, (u32, Type)>,
 }
 
 impl SubstEnv {
@@ -1996,6 +1996,68 @@ fn classify_ext_target<'ast>(
     Ok(ExtTargetKey::Concrete(concrete))
 }
 
+fn resolve_const_param_type<'ast>(
+    param: &GenericParam,
+    def_mod: ModuleId,
+    all_scopes: &[ModScope],
+    checker: &mut Checker<'ast>,
+) -> Result<Type, CompileError> {
+    let GenericParam::Const { name, ty, .. } = param else {
+        unreachable!("expected const generic parameter");
+    };
+    match ty {
+        Some(tr) => {
+            let cty = resolve_type(
+                tr,
+                def_mod,
+                all_scopes,
+                checker,
+                &SubstEnv::empty(),
+                true,
+                0,
+            )?;
+            if !cty.is_int() || cty == Type::Trit {
+                return Err(CompileError::new(
+                    tr.span,
+                    format!(
+                        "const generic parameter '{name}' requires balanced integer type (`i3`, `i9`, or `i27`), found `{}`",
+                        checker.types.type_name(cty)
+                    ),
+                ));
+            }
+            Ok(cty)
+        }
+        None => Ok(Type::I27),
+    }
+}
+
+fn validate_const_param_value(
+    name: &str,
+    val: u32,
+    declared_ty: Type,
+    span: Span,
+) -> Result<(), CompileError> {
+    if i64::from(val) > btvm::core::H {
+        return Err(CompileError::new(
+            span,
+            format!("const generic length {val} exceeds BTVM H bound"),
+        ));
+    }
+    let (_, hi) = declared_ty
+        .int_bounds()
+        .expect("const generic parameter must have integer type");
+    if i128::from(val) > hi {
+        return Err(CompileError::new(
+            span,
+            format!(
+                "const generic value {val} exceeds maximum ({hi}) for declared type `{}` of parameter `{name}`",
+                declared_ty.name()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn resolve_const_arg(
     arg: &TypeArg,
     subst: &SubstEnv,
@@ -2006,15 +2068,19 @@ fn resolve_const_arg(
         TypeArg::Type(tr)
             if tr.generics.is_empty() && !tr.is_var_ptr && !tr.nullable && tr.path.len() == 1 =>
         {
-            subst.consts.get(&tr.path[0]).copied().ok_or_else(|| {
-                CompileError::new(
-                    tr.span,
-                    format!(
-                        "const generic argument '{}' must be a non-negative integer constant or bound const parameter",
-                        tr.path[0]
-                    ),
-                )
-            })
+            subst
+                .consts
+                .get(&tr.path[0])
+                .map(|&(n, _)| n)
+                .ok_or_else(|| {
+                    CompileError::new(
+                        tr.span,
+                        format!(
+                            "const generic argument '{}' must be a non-negative integer constant or bound const parameter",
+                            tr.path[0]
+                        ),
+                    )
+                })
         }
         TypeArg::Type(tr) => Err(CompileError::new(
             tr.span.merge(param_span),
@@ -2026,6 +2092,7 @@ fn resolve_const_arg(
 #[allow(clippy::too_many_arguments)]
 fn resolve_mono_args<'ast>(
     template_params: &[GenericParam],
+    template_def_mod: ModuleId,
     type_args: &[TypeArg],
     cur_mod: ModuleId,
     all_scopes: &[ModScope],
@@ -2066,14 +2133,13 @@ fn resolve_mono_args<'ast>(
                 )?;
                 out.push(MonoArg::Type(resolved));
             }
-            GenericParam::Const { span: pspan, .. } => {
+            GenericParam::Const {
+                name, span: pspan, ..
+            } => {
                 let val = resolve_const_arg(arg, subst, *pspan)?;
-                if i64::from(val) > btvm::core::H {
-                    return Err(CompileError::new(
-                        span,
-                        format!("const generic length {val} exceeds BTVM H bound"),
-                    ));
-                }
+                let decl_ty =
+                    resolve_const_param_type(param, template_def_mod, all_scopes, checker)?;
+                validate_const_param_value(name, val, decl_ty, span)?;
                 out.push(MonoArg::Const(val));
             }
         }
@@ -2248,7 +2314,8 @@ fn resolve_type<'ast>(
     let tpl = resolve_generic_type_path(&tr.path, cur_mod, all_scopes, tr.span)?;
     match tpl {
         GenericTypeTemplate::Struct(gsid) => {
-            let gen_params = checker.generic_structs[gsid.0].1.generics.clone();
+            let (def_mod, st_decl) = checker.generic_structs[gsid.0];
+            let gen_params = &st_decl.generics;
             if tr.generics.is_empty() {
                 return Err(CompileError::new(
                     tr.span,
@@ -2260,7 +2327,8 @@ fn resolve_type<'ast>(
                 ));
             }
             let args = resolve_mono_args(
-                &gen_params,
+                gen_params,
+                def_mod,
                 &tr.generics,
                 cur_mod,
                 all_scopes,
@@ -2281,7 +2349,8 @@ fn resolve_type<'ast>(
             Ok(Type::Struct(sid))
         }
         GenericTypeTemplate::Enum(geid) => {
-            let gen_params = checker.generic_enums[geid.0].1.generics.clone();
+            let (def_mod, edecl) = checker.generic_enums[geid.0];
+            let gen_params = &edecl.generics;
             if tr.generics.is_empty() {
                 return Err(CompileError::new(
                     tr.span,
@@ -2293,7 +2362,8 @@ fn resolve_type<'ast>(
                 ));
             }
             let args = resolve_mono_args(
-                &gen_params,
+                gen_params,
+                def_mod,
                 &tr.generics,
                 cur_mod,
                 all_scopes,
@@ -2331,7 +2401,13 @@ fn try_resolve_type_partial<'ast>(
     resolve_type(tr, cur_mod, all_scopes, checker, subst, true, 0).ok()
 }
 
-fn build_subst_from_mono(params: &[GenericParam], args: &[MonoArg]) -> SubstEnv {
+fn build_subst_from_mono<'ast>(
+    params: &[GenericParam],
+    args: &[MonoArg],
+    def_mod: ModuleId,
+    all_scopes: &[ModScope],
+    checker: &mut Checker<'ast>,
+) -> Result<SubstEnv, CompileError> {
     let mut env = SubstEnv::empty();
     for (p, a) in params.iter().zip(args) {
         match (p, a) {
@@ -2339,18 +2415,23 @@ fn build_subst_from_mono(params: &[GenericParam], args: &[MonoArg]) -> SubstEnv 
                 env.types.insert(name.clone(), *t);
             }
             (GenericParam::Const { name, .. }, MonoArg::Const(n)) => {
-                env.consts.insert(name.clone(), *n);
+                let decl_ty = resolve_const_param_type(p, def_mod, all_scopes, checker)?;
+                env.consts.insert(name.clone(), (*n, decl_ty));
             }
             _ => unreachable!("matched mono arg kinds"),
         }
     }
-    env
+    Ok(env)
 }
 
-fn unify_const_arg(
+#[allow(clippy::too_many_arguments)]
+fn unify_const_arg<'ast>(
     arg: &TypeArg,
     actual: u32,
     template_params: &[GenericParam],
+    def_mod: ModuleId,
+    all_scopes: &[ModScope],
+    checker: &mut Checker<'ast>,
     subst: &mut SubstEnv,
     span: Span,
 ) -> Result<(), CompileError> {
@@ -2368,16 +2449,18 @@ fn unify_const_arg(
             if tr.generics.is_empty() && !tr.is_var_ptr && !tr.nullable && tr.path.len() == 1 =>
         {
             let name = &tr.path[0];
-            if !template_params
+            let Some(param) = template_params
                 .iter()
-                .any(|p| matches!(p, GenericParam::Const { name: cn, .. } if cn == name))
-            {
+                .find(|p| matches!(p, GenericParam::Const { name: cn, .. } if cn == name))
+            else {
                 return Err(CompileError::new(
                     tr.span,
                     format!("expected const generic parameter, found `{name}`"),
                 ));
-            }
-            if let Some(&prev) = subst.consts.get(name) {
+            };
+            let decl_ty = resolve_const_param_type(param, def_mod, all_scopes, checker)?;
+            validate_const_param_value(name, actual, decl_ty, span)?;
+            if let Some(&(prev, _)) = subst.consts.get(name) {
                 if prev != actual {
                     return Err(CompileError::new(
                         span,
@@ -2387,7 +2470,7 @@ fn unify_const_arg(
                     ));
                 }
             } else {
-                subst.consts.insert(name.clone(), actual);
+                subst.consts.insert(name.clone(), (actual, decl_ty));
             }
             Ok(())
         }
@@ -2543,6 +2626,9 @@ fn unify_type_ref<'ast>(
             &expected.generics[1],
             vdef.len,
             template_params,
+            def_mod,
+            all_scopes,
+            checker,
             subst,
             span,
         );
@@ -2665,7 +2751,16 @@ fn unify_type_ref<'ast>(
                                 )?;
                             }
                             (arg, MonoArg::Const(mc)) => {
-                                unify_const_arg(arg, mc, template_params, subst, span)?;
+                                unify_const_arg(
+                                    arg,
+                                    mc,
+                                    template_params,
+                                    def_mod,
+                                    all_scopes,
+                                    checker,
+                                    subst,
+                                    span,
+                                )?;
                             }
                             _ => {
                                 return Err(CompileError::new(
@@ -2716,7 +2811,16 @@ fn unify_type_ref<'ast>(
                                 )?;
                             }
                             (arg, MonoArg::Const(mc)) => {
-                                unify_const_arg(arg, mc, template_params, subst, span)?;
+                                unify_const_arg(
+                                    arg,
+                                    mc,
+                                    template_params,
+                                    def_mod,
+                                    all_scopes,
+                                    checker,
+                                    subst,
+                                    span,
+                                )?;
                             }
                             _ => {
                                 return Err(CompileError::new(
@@ -3011,7 +3115,7 @@ impl<'ast> Checker<'ast> {
             ));
         }
         let (def_mod, decl) = self.generic_structs[gsid.0];
-        let child_subst = build_subst_from_mono(&decl.generics, &args);
+        let child_subst = build_subst_from_mono(&decl.generics, &args, def_mod, all_scopes, self)?;
         let mono_name = format_mono_name(&decl.name, &args, &self.types);
         let sid = StructId(self.types.structs.len());
         self.types.structs.push(StructDef {
@@ -3119,7 +3223,7 @@ impl<'ast> Checker<'ast> {
             ));
         }
         let (def_mod, decl) = self.generic_enums[geid.0];
-        let child_subst = build_subst_from_mono(&decl.generics, &args);
+        let child_subst = build_subst_from_mono(&decl.generics, &args, def_mod, all_scopes, self)?;
         let mono_name = format_mono_name(&decl.name, &args, &self.types);
         let (tag_ty, tag_base) =
             TypeRegistry::enum_tag_spec(decl.variants.len()).expect("validated generic enum");
@@ -3210,7 +3314,7 @@ impl<'ast> Checker<'ast> {
             ));
         }
         let (def_mod, decl) = self.generic_funcs[gfid.0];
-        let subst = build_subst_from_mono(&decl.generics, &args);
+        let subst = build_subst_from_mono(&decl.generics, &args, def_mod, all_scopes, self)?;
         let mut params = Vec::with_capacity(decl.params.len());
         for p in &decl.params {
             let ty = resolve_type(&p.ty, def_mod, all_scopes, self, &subst, true, depth + 1)?;
@@ -3281,7 +3385,7 @@ impl<'ast> Checker<'ast> {
         let mdecl = &st_decl.methods[method_idx];
         let mut all_params = st_decl.generics.clone();
         all_params.extend(mdecl.generics.clone());
-        let subst = build_subst_from_mono(&all_params, &combined_args);
+        let subst = build_subst_from_mono(&all_params, &combined_args, def_mod, all_scopes, self)?;
         let recv_ty = Type::Struct(recv_sid);
         let recv_disp = sanitize_symbol(&self.types.structs[recv_sid.0].name.clone());
         let sig = self.register_method_sig(
@@ -3336,7 +3440,8 @@ impl<'ast> Checker<'ast> {
         }
         let (def_mod, st_decl) = self.concrete_struct_decls[&recv_sid];
         let mdecl = &st_decl.methods[method_idx];
-        let subst = build_subst_from_mono(&mdecl.generics, &method_args);
+        let subst =
+            build_subst_from_mono(&mdecl.generics, &method_args, def_mod, all_scopes, self)?;
         let recv_ty = Type::Struct(recv_sid);
         let recv_disp = sanitize_symbol(&self.types.structs[recv_sid.0].name.clone());
         let sig = self.register_method_sig(
@@ -3365,7 +3470,6 @@ impl<'ast> Checker<'ast> {
         &mut self,
         geid: GenericExtId,
         args: Vec<MonoArg>,
-        recv_ty: Type,
         all_scopes: &[ModScope],
         depth: usize,
         span: Span,
@@ -3381,7 +3485,16 @@ impl<'ast> Checker<'ast> {
             ));
         }
         let (def_mod, decl) = self.generic_exts[geid.0];
-        let subst = build_subst_from_mono(&decl.generics, &args);
+        let subst = build_subst_from_mono(&decl.generics, &args, def_mod, all_scopes, self)?;
+        let recv_ty = resolve_type(
+            decl.receiver.as_ref().expect("extension receiver"),
+            def_mod,
+            all_scopes,
+            self,
+            &subst,
+            true,
+            depth + 1,
+        )?;
         let recv_disp = sanitize_symbol(&self.types.type_name(recv_ty));
         let sig = self.register_method_sig(
             def_mod,
@@ -3847,6 +3960,32 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         })
     }
 
+    fn validate_move_self_receiver(
+        &self,
+        recv: &TypedExpr,
+        span: Span,
+    ) -> Result<(), CompileError> {
+        if self.checker.types.is_move(recv.ty)
+            && matches!(
+                recv.kind,
+                TypedExprKind::Var { .. }
+                    | TypedExprKind::FieldAccess { .. }
+                    | TypedExprKind::Index { .. }
+                    | TypedExprKind::ListIndex { .. }
+                    | TypedExprKind::Deref { .. }
+            )
+        {
+            return Err(CompileError::new(
+                span,
+                format!(
+                    "method consumes `move self` of non-Copy type `{}`; write `(move ...)`",
+                    self.checker.types.type_name(recv.ty)
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn check_generic_call_inferred<F>(
@@ -3891,6 +4030,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
             } else {
                 resolve_mono_args(
                     generic_params,
+                    def_mod,
                     explicit_type_args,
                     ModuleId(self.scope.mod_id),
                     self.all_scopes,
@@ -3975,23 +4115,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         }
                     }
                     SelfParam::Move => {
-                        if self.checker.types.is_move(recv_typed.ty)
-                            && matches!(
-                                recv_typed.kind,
-                                TypedExprKind::Var { .. }
-                                    | TypedExprKind::FieldAccess { .. }
-                                    | TypedExprKind::Index { .. }
-                                    | TypedExprKind::Deref { .. }
-                            )
-                        {
-                            return Err(CompileError::new(
-                                recv_ast.span,
-                                format!(
-                                    "method consumes `move self` of non-Copy type `{}`; write `(move ...)`",
-                                    self.checker.types.type_name(recv_typed.ty)
-                                ),
-                            ));
-                        }
+                        self.validate_move_self_receiver(&recv_typed, recv_ast.span)?;
                         if let TypedExprKind::Move { id } = recv_typed.kind {
                             arg_paths.push((
                                 0,
@@ -4169,7 +4293,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     mono_args.push(MonoArg::Type(ty));
                 }
                 GenericParam::Const { name, .. } => {
-                    let Some(&val) = infer_subst.consts.get(name) else {
+                    let Some(&(val, _)) = infer_subst.consts.get(name) else {
                         return Err(CompileError::new(
                             span,
                             format!(
@@ -6671,23 +6795,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     ParamMode::Move => {
                         let checked = if idx == 0 {
                             if let Some(pf) = pre_first.take() {
-                                if self.checker.types.is_move(pf.ty)
-                                    && matches!(
-                                        pf.kind,
-                                        TypedExprKind::Var { .. }
-                                            | TypedExprKind::FieldAccess { .. }
-                                            | TypedExprKind::Index { .. }
-                                            | TypedExprKind::Deref { .. }
-                                    )
-                                {
-                                    return Err(CompileError::new(
-                                        arg.span,
-                                        format!(
-                                            "method consumes `move self` of non-Copy type `{}`; write `(move ...)`",
-                                            self.checker.types.type_name(pf.ty)
-                                        ),
-                                    ));
-                                }
+                                self.validate_move_self_receiver(&pf, arg.span)?;
                                 pf
                             } else {
                                 self.check_expr_consume(arg, Some(*pty))?
@@ -7129,7 +7237,13 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                             ),
                         ));
                     }
-                    let pre_subst = build_subst_from_mono(&st_decl.generics, &struct_args);
+                    let pre_subst = build_subst_from_mono(
+                        &st_decl.generics,
+                        &struct_args,
+                        def_mod,
+                        self.all_scopes,
+                        self.checker,
+                    )?;
                     let all_scopes = self.all_scopes;
                     let mono_depth = self.mono_depth;
                     let arg_refs: Vec<&Expr> = explicit_args.iter().collect();
@@ -7262,7 +7376,6 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 }
                 let all_scopes = self.all_scopes;
                 let mono_depth = self.mono_depth;
-                let recv_ty = recv_typed.ty;
                 let arg_refs: Vec<&Expr> = explicit_args.iter().collect();
                 return self.check_generic_call_inferred(
                     method,
@@ -7281,7 +7394,6 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         checker.instantiate_ext_method(
                             geid,
                             method_args,
-                            recv_ty,
                             all_scopes,
                             mono_depth,
                             sp,
@@ -8048,22 +8160,10 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         span: expr.span,
                     });
                 }
-                if let Some(&cval) = self.subst.consts.get(name) {
-                    let ty = match hint {
-                        Some(h) if h.is_int() => {
-                            let (lo, hi) = h.int_bounds().unwrap();
-                            let v = i128::from(cval);
-                            if v >= lo && v <= hi {
-                                h
-                            } else {
-                                Type::I27
-                            }
-                        }
-                        _ => Type::I27,
-                    };
+                if let Some(&(cval, cty)) = self.subst.consts.get(name) {
                     return Ok(TypedExpr {
                         kind: TypedExprKind::IntConst(i64::from(cval)),
-                        ty,
+                        ty: cty,
                         span: expr.span,
                     });
                 }
@@ -8764,12 +8864,17 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
             } => {
                 let resolved_len = match len {
                     ConstLenExpr::Literal(n) => *n,
-                    ConstLenExpr::Param(name) => *self.subst.consts.get(name).ok_or_else(|| {
-                        CompileError::new(
-                            *len_span,
-                            format!("unknown const generic length parameter '{name}'"),
-                        )
-                    })?,
+                    ConstLenExpr::Param(name) => self
+                        .subst
+                        .consts
+                        .get(name)
+                        .map(|&(v, _)| v)
+                        .ok_or_else(|| {
+                            CompileError::new(
+                                *len_span,
+                                format!("unknown const generic length parameter '{name}'"),
+                            )
+                        })?,
                 };
                 let elem_hint = match hint {
                     Some(Type::Vec(hvid)) => Some(self.checker.types.vecs[hvid.0].elem),
@@ -9175,7 +9280,14 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
             let trial_subst = match hint {
                 Some(Type::Struct(hsid)) => match self.checker.types.struct_origin(hsid) {
                     Some((orig_id, orig_args)) if orig_id == gsid.0 => {
-                        build_subst_from_mono(&st_decl.generics, orig_args)
+                        let cloned = orig_args.to_vec();
+                        build_subst_from_mono(
+                            &st_decl.generics,
+                            &cloned,
+                            def_mod,
+                            self.all_scopes,
+                            self.checker,
+                        )?
                     }
                     _ => SubstEnv::empty(),
                 },
@@ -9267,7 +9379,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         mono_args.push(MonoArg::Type(ty));
                     }
                     GenericParam::Const { name, .. } => {
-                        let Some(&val) = infer_subst.consts.get(name) else {
+                        let Some(&(val, _)) = infer_subst.consts.get(name) else {
                             return Err(CompileError::new(
                                 span,
                                 format!(
@@ -9521,8 +9633,13 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                                         ),
                                     ));
                                 }
-                                let pre_subst =
-                                    build_subst_from_mono(&st_decl.generics, &struct_args);
+                                let pre_subst = build_subst_from_mono(
+                                    &st_decl.generics,
+                                    &struct_args,
+                                    def_mod,
+                                    self.all_scopes,
+                                    self.checker,
+                                )?;
                                 let all_scopes = self.all_scopes;
                                 let mono_depth = self.mono_depth;
                                 let arg_refs: Vec<&Expr> = args.iter().collect();
@@ -9844,7 +9961,14 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                                 Some(Type::Enum(heid)) => {
                                     match self.checker.types.enum_origin(heid) {
                                         Some((orig_id, orig_args)) if orig_id == geid.0 => {
-                                            build_subst_from_mono(&edecl.generics, orig_args)
+                                            let cloned = orig_args.to_vec();
+                                            build_subst_from_mono(
+                                                &edecl.generics,
+                                                &cloned,
+                                                def_mod,
+                                                self.all_scopes,
+                                                self.checker,
+                                            )?
                                         }
                                         _ => SubstEnv::empty(),
                                     }
@@ -9907,7 +10031,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                                         mono_args.push(MonoArg::Type(ty));
                                     }
                                     GenericParam::Const { name, .. } => {
-                                        let Some(&val) = infer_subst.consts.get(name) else {
+                                        let Some(&(val, _)) = infer_subst.consts.get(name) else {
                                             return Err(CompileError::new(
                                                 span,
                                                 format!(

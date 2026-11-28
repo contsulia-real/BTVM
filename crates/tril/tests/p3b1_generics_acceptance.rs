@@ -601,3 +601,121 @@ fn parser_disambiguation_and_negative_generic_errors() {
             .contains("deferred to P3-B2")
     );
 }
+
+#[test]
+fn review_fix_generic_extension_explicit_receiver_mismatch_and_cache_isolation() {
+    execute(
+        "
+        func<T, const N: i27> vec<T, N>.declared_len(self) -> i27 {
+            return N
+        }
+        func main() -> i27 {
+            val v3: vec<i27, 3> = [1, 2, 3]
+            val v4: vec<i27, 4> = [1, 2, 3, 4]
+            return v3.declared_len<i27, 3>() + v4.declared_len<i27, 4>()
+        }
+        ",
+        7,
+    );
+
+    let err = check_err(
+        "
+        func<T, const N: i27> vec<T, N>.declared_len(self) -> i27 {
+            return N
+        }
+        func main() -> i27 {
+            val v: vec<i27, 3> = [1, 2, 3]
+            return v.declared_len<i27, 4>()
+        }
+        ",
+    );
+    assert!(
+        err.contains("expected type `vec<i27, 4>`, found `vec<i27, 3>`"),
+        "{err}"
+    );
+}
+
+#[test]
+fn review_fix_const_generic_declared_int_type_bounds_and_eval_width() {
+    execute(
+        "
+        func wrap_i3<const N: i3>() -> i27 {
+            return N + 1
+        }
+        func take_i9<T, const N: i9>(v: vec<T, N>) -> i27 {
+            return N
+        }
+        func main() -> i27 {
+            val big: vec<i27, 100> = [1; 100]
+            return wrap_i3<13>() + take_i9(big)
+        }
+        ",
+        -13 + 100,
+    );
+
+    let err_explicit_i3 = check_err(
+        "
+        func length<const N: i3>() -> i27 { return N }
+        func main() -> i27 { return length<14>() }
+        ",
+    );
+    assert!(
+        err_explicit_i3.contains("exceeds maximum (13)"),
+        "{err_explicit_i3}"
+    );
+
+    let err_inferred_i3 = check_err(
+        "
+        func vlen<T, const N: i3>(v: vec<T, N>) -> i27 { return N }
+        func main() -> i27 {
+            val v: vec<i27, 14> = [0; 14]
+            return vlen(v)
+        }
+        ",
+    );
+    assert!(
+        err_inferred_i3.contains("exceeds maximum (13)"),
+        "{err_inferred_i3}"
+    );
+
+    let err_i9 = check_err(
+        "
+        func cap_i9<const N: i9>() -> i27 { return N }
+        func main() -> i27 { return cap_i9<9842>() }
+        ",
+    );
+    assert!(err_i9.contains("exceeds maximum (9841)"), "{err_i9}");
+}
+
+#[test]
+fn review_fix_move_self_forbids_list_index_lvalue() {
+    for program in [
+        "
+        struct Res {
+            val id: i27,
+            func consume(move self) -> i27 { return self.id }
+            func drop(var self) -> unit {}
+        }
+        func main() -> i27 {
+            var xs = list<Res>.new()
+            xs.push(Res { id: 1 })
+            return xs[0].consume()
+        }
+        ",
+        "
+        struct Box<T> {
+            val id: T,
+            func consume(move self) -> T { return self.id }
+            func drop(var self) -> unit {}
+        }
+        func main() -> i27 {
+            var xs = list<Box<i27>>.new()
+            xs.push(Box<i27> { id: 1 })
+            return xs[0].consume()
+        }
+        ",
+    ] {
+        let err = check_err(program);
+        assert!(err.contains("consumes `move self`"), "{err}");
+    }
+}
