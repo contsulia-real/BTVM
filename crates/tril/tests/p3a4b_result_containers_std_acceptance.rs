@@ -710,3 +710,223 @@ fn p3a_full_vertical_slice_memory_host_and_cli_stdhost() {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn p3a4b_review_list_borrow_and_receiver_invalidation() {
+    let helpers = "
+        func grow(var xs: list<i27>) -> i27 {
+            xs.push(20)
+            return 30
+        }
+        func consume(move xs: list<i27>) -> i27 {
+            return xs.len()
+        }
+        func take_mut(var a: i27, b: i27) -> unit {
+            a = b
+        }
+        func read_list(xs: list<i27>, n: i27) -> i27 {
+            return xs.len() + n
+        }
+        func grow_matrix(var m: list<list<i27>>) -> i27 {
+            m.push(list<i27>.new())
+            return 7
+        }
+    ";
+
+    let bad_programs = [
+        // Exact review repro: list reallocation while assignment destination address is held.
+        "var xs = list<i27>.with_capacity(1)?; xs.push(10); xs[0] = grow(xs)",
+        "var xs = list<i27>.with_capacity(1)?; xs.push(10); xs[0] += grow(xs)",
+        "var xs = list<i27>.with_capacity(1)?; xs.push(10); xs[0] = if true { xs.push(20); 1 } else { 0 }",
+        "var xs = list<i27>.with_capacity(1)?; xs.push(10); xs[0] = consume(move xs)",
+        "var xs = list<i27>.with_capacity(1)?; xs.push(10); xs[grow(xs)] = 10",
+        "var xs = list<i27>.with_capacity(1)?; xs.push(10); xs[consume(move xs)] = 10",
+        "var xs = list<i27>.with_capacity(1)?; xs.push(consume(move xs))",
+        "var xs = list<i27>.with_capacity(1)?; xs.try_push(consume(move xs))?",
+        "var xs = list<i27>.with_capacity(1)?; xs.push(grow(xs))",
+        "var xs = list<i27>.with_capacity(1)?; xs.try_push(if true { xs.clear(); 1 } else { 0 })?",
+        "var xs = list<i27>.with_capacity(1)?; xs.push(10); take_mut(xs[0], grow(xs))",
+        "var xs = list<i27>.with_capacity(1)?; xs.push(10); val _r = read_list(xs, consume(move xs))",
+        "var matrix = list<list<i27>>.new(); matrix.push(list<i27>.new()); matrix[0].push(grow_matrix(matrix))",
+    ];
+    for body in bad_programs {
+        let src =
+            format!("{helpers}\nfunc main() -> Result<i27, Error> {{\n{body}\nreturn Ok(0)\n}}");
+        assert!(
+            tril::check(&src).is_err(),
+            "expected borrow/invalidation error for:\n{src}"
+        );
+    }
+
+    let valid = "
+        struct Box {
+            var xs: list<i27>
+            var other: i27
+        }
+        func bump(var n: i27) -> i27 {
+            n += 5
+            return n
+        }
+        func main() -> Result<i27, Error> {
+            var xs = list<i27>.with_capacity(2)?
+            xs.push(10)
+            xs.push(4)
+            xs[0] = xs[1] + 1
+            xs[0] = xs.len()
+            xs.push(xs.len())
+            xs.push(xs[0])
+
+            var s = Box { xs: list<i27>.with_capacity(1)?, other: 10 }
+            s.xs.push(1)
+            s.xs[0] = bump(s.other)
+
+            // xs = [2, 4, 2, 2], sum = 10; s.xs[0] = 15; s.other = 15 -> 40
+            return Ok(xs.sum() + s.xs[0] + s.other)
+        }
+    ";
+    execute(valid, 40);
+}
+
+#[test]
+fn p3a4b_review_mir_list_side_effects_and_no_shallow_pin() {
+    let exact_repro = "
+        func main() -> Result<i27, Error> {
+            var xs = list<i27>.with_capacity(1)?
+            xs.push(10)
+
+            val result = xs[0] + (if true {
+                xs.push(20);
+                1
+            } else {
+                0
+            })
+
+            return Ok(result)
+        }
+    ";
+    execute(exact_repro, 11);
+
+    let pop_and_clear = "
+        func test_pop() -> Result<i27, Error> {
+            var xs = list<i27>.with_capacity(1)?
+            xs.push(10)
+            return Ok(xs[0] + (if true {
+                val _p = xs.pop()?;
+                5
+            } else {
+                0
+            }))
+        }
+
+        func test_clear() -> Result<i27, Error> {
+            var xs = list<i27>.with_capacity(1)?
+            xs.push(10)
+            return Ok(xs[0] + (if true {
+                xs.clear();
+                7
+            } else {
+                0
+            }))
+        }
+
+        func main() -> Result<i27, Error> {
+            if test_pop()? != 15 { return Ok(-1) }
+            if test_clear()? != 17 { return Ok(-2) }
+            return Ok(32)
+        }
+    ";
+    execute(pop_and_clear, 32);
+
+    let list_string_concat_realloc = "
+        func main() -> Result<i27, Error> {
+            var ss = list<string>.with_capacity(1)?
+            ss.push(\"alpha\")
+            val joined = ss[0].concat(if true {
+                ss.push(\"beta\");
+                \"!\"
+            } else {
+                \"?\"
+            })
+            if joined != \"alpha!\" or ss.len() != 2 or ss[1] != \"beta\" {
+                return Ok(-1)
+            }
+            return Ok(66)
+        }
+    ";
+    execute(list_string_concat_realloc, 66);
+
+    let drop_side_effect_pin = "
+        var g: i27 = 10
+
+        struct Res {
+            val id: i27
+            func drop(var self) -> unit {
+                g += 100
+            }
+        }
+
+        func main() -> i27 {
+            val r = g + (if true {
+                val t = Res { id: 1 };
+                2
+            } else {
+                0
+            })
+            // r must be 10 + 2 = 12, then Res.drop leaves g == 110 -> 122
+            return r + g
+        }
+    ";
+    execute(drop_side_effect_pin, 122);
+}
+
+#[test]
+fn p3a4b_review_for_shared_vs_exclusive_locks() {
+    let bad_loops = [
+        // Exact review repro: exclusive outer `for var` cannot overlap with inner shared `for`.
+        "for var x in xs { for y in xs { x += y } }",
+        "for var x in xs { for var y in xs { x += y } }",
+        "for x in xs { for var y in xs { y += x } }",
+        "for var x in xs { val n = xs.len() }",
+        "for var x in xs { val v = xs[0] }",
+        "for var x in xs { unsafe { val p = ptr_of(xs) } }",
+    ];
+    for body in bad_loops {
+        let src = format!(
+            "func main() -> Result<i27, Error> {{\nvar xs = list<i27>.new()\nxs.push(1)\nxs.push(2)\n{body}\nreturn Ok(0)\n}}"
+        );
+        assert!(
+            tril::check(&src).is_err(),
+            "expected shared/exclusive lock rejection for:\n{src}"
+        );
+    }
+
+    let valid_loops = "
+        struct PairBox {
+            var xs: list<i27>
+            val other: i27
+        }
+
+        func main() -> Result<i27, Error> {
+            var xs = list<i27>.new()
+            xs.push(2)
+            xs.push(3)
+            var acc: i27 = 0
+            for x in xs {
+                for y in xs {
+                    acc += x * y
+                }
+            }
+            // (2+3)*(2+3) = 25
+
+            var s = PairBox { xs: list<i27>.new(), other: 10 }
+            s.xs.push(1)
+            s.xs.push(4)
+            for var x in s.xs {
+                x += s.other
+            }
+            // s.xs = [11, 14] -> sum = 25; total = 50
+            return Ok(acc + s.xs.sum())
+        }
+    ";
+    execute(valid_loops, 50);
+}

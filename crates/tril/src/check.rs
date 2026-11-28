@@ -33,6 +33,13 @@ struct FuncSig {
     return_type: Type,
 }
 
+#[derive(Clone, Debug)]
+struct ActiveBorrow {
+    path: PlacePath,
+    exclusive: bool,
+    reason: &'static str,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PathStep {
     Field(usize),
@@ -1642,7 +1649,7 @@ impl Checker {
             reachable: true,
             in_global_init: true,
             in_unsafe: false,
-            locked_places: HashSet::new(),
+            active_borrows: Vec::new(),
             symbol_prefix: "__global",
         };
         let checked = fn_ctx.check_expr_ctx(expr, Some(target), true)?;
@@ -1679,7 +1686,7 @@ impl Checker {
             reachable: true,
             in_global_init: false,
             in_unsafe: false,
-            locked_places: HashSet::new(),
+            active_borrows: Vec::new(),
             symbol_prefix: &sig.symbol,
         };
 
@@ -1767,13 +1774,83 @@ struct FnChecker<'a> {
     reachable: bool,
     in_global_init: bool,
     in_unsafe: bool,
-    locked_places: HashSet<(VarId, bool)>,
+    active_borrows: Vec<ActiveBorrow>,
     symbol_prefix: &'a str,
 }
 
 impl<'a> FnChecker<'a> {
+    fn check_shared_borrow(&self, path: &PlacePath, span: Span) -> Result<(), CompileError> {
+        for b in &self.active_borrows {
+            if b.exclusive && paths_overlap(&b.path, path) {
+                return Err(CompileError::new(
+                    span,
+                    format!(
+                        "cannot read place while it is exclusively borrowed by {}",
+                        b.reason
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_exclusive_borrow(
+        &self,
+        path: &PlacePath,
+        span: Span,
+        action: &str,
+    ) -> Result<(), CompileError> {
+        for b in &self.active_borrows {
+            if paths_overlap(&b.path, path) {
+                return Err(CompileError::new(
+                    span,
+                    format!("cannot {action} place while it is borrowed by {}", b.reason),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn with_borrow_guard<T>(
+        &mut self,
+        path: Option<PlacePath>,
+        exclusive: bool,
+        reason: &'static str,
+        span: Span,
+        f: impl FnOnce(&mut Self) -> Result<T, CompileError>,
+    ) -> Result<T, CompileError> {
+        let pushed = if let Some(p) = path {
+            if exclusive {
+                self.check_exclusive_borrow(&p, span, "mutably borrow")?;
+            } else {
+                self.check_shared_borrow(&p, span)?;
+            }
+            self.active_borrows.push(ActiveBorrow {
+                path: p,
+                exclusive,
+                reason,
+            });
+            true
+        } else {
+            false
+        };
+        let res = f(self);
+        if pushed {
+            self.active_borrows.pop();
+        }
+        res
+    }
+
     fn check_expr(&mut self, expr: &Expr, hint: Option<Type>) -> Result<TypedExpr, CompileError> {
-        self.check_expr_ctx(expr, hint, false)
+        self.check_expr_ctx_inner(expr, hint, false, true)
+    }
+
+    fn check_expr_base(
+        &mut self,
+        expr: &Expr,
+        hint: Option<Type>,
+    ) -> Result<TypedExpr, CompileError> {
+        self.check_expr_ctx_inner(expr, hint, false, false)
     }
 
     fn check_expr_consume(
@@ -1781,7 +1858,16 @@ impl<'a> FnChecker<'a> {
         expr: &Expr,
         hint: Option<Type>,
     ) -> Result<TypedExpr, CompileError> {
-        self.check_expr_ctx(expr, hint, true)
+        self.check_expr_ctx_inner(expr, hint, true, true)
+    }
+
+    fn check_expr_ctx(
+        &mut self,
+        expr: &Expr,
+        hint: Option<Type>,
+        consume: bool,
+    ) -> Result<TypedExpr, CompileError> {
+        self.check_expr_ctx_inner(expr, hint, consume, true)
     }
 
     fn lookup_local_only(&self, name: &str) -> Option<&VarEntry> {
@@ -1927,7 +2013,7 @@ impl<'a> FnChecker<'a> {
                     reachable: true,
                     in_global_init: false,
                     in_unsafe: false,
-                    locked_places: HashSet::new(),
+                    active_borrows: Vec::new(),
                     symbol_prefix: &sig.symbol.clone(),
                 };
                 let mut param_ids = Vec::new();
@@ -2137,7 +2223,22 @@ impl<'a> FnChecker<'a> {
                     all_fields_var &= fdef.is_var;
                 }
                 AssignStep::Index(idx_expr, ispan) => {
-                    let idx_checked = self.check_expr(idx_expr, Some(Type::I27))?;
+                    let guard_path =
+                        if matches!(cur_ty, Type::List(_)) || self.types.is_move(cur_ty) {
+                            var_root_pair.map(|root| PlacePath {
+                                root,
+                                steps: path_steps.clone(),
+                            })
+                        } else {
+                            None
+                        };
+                    let idx_checked = self.with_borrow_guard(
+                        guard_path,
+                        false,
+                        "index target",
+                        *ispan,
+                        |this| this.check_expr(idx_expr, Some(Type::I27)),
+                    )?;
                     if !idx_checked.ty.is_int() {
                         return Err(CompileError::new(
                             idx_expr.span,
@@ -2318,8 +2419,18 @@ impl<'a> FnChecker<'a> {
                 value,
                 span,
             } => {
-                let (place, _, is_fully_var, label_name) = self.resolve_assign_place(target)?;
+                let (place, path_opt, is_fully_var, label_name) =
+                    self.resolve_assign_place(target)?;
                 let has_projection = !place.steps.is_empty();
+                let list_guard_path = if place
+                    .steps
+                    .iter()
+                    .any(|s| matches!(s, TypedPlaceStep::ListDynamicIndex { .. }))
+                {
+                    path_opt.clone()
+                } else {
+                    None
+                };
 
                 if *op == AssignOp::Assign {
                     match &place.root {
@@ -2340,13 +2451,8 @@ impl<'a> FnChecker<'a> {
                         TypedPlaceRoot::Var { id, is_global } => {
                             let id = *id;
                             let is_global = *is_global;
-                            if self.locked_places.contains(&(id, is_global)) {
-                                return Err(CompileError::new(
-                                    *span,
-                                    format!(
-                                        "cannot mutate locked variable '{label_name}' while iterating over it"
-                                    ),
-                                ));
+                            if let Some(ref tp) = path_opt {
+                                self.check_exclusive_borrow(tp, *span, "mutate")?;
                             }
                             if has_projection {
                                 if !is_global && !self.init.must_live.contains(&id) {
@@ -2365,7 +2471,13 @@ impl<'a> FnChecker<'a> {
                                         ),
                                     ));
                                 }
-                                let e = self.check_expr_consume(value, Some(place.ty))?;
+                                let e = self.with_borrow_guard(
+                                    list_guard_path,
+                                    false,
+                                    "list element assignment target",
+                                    *span,
+                                    |this| this.check_expr_consume(value, Some(place.ty)),
+                                )?;
                                 let coerced = self.coerce_to(e, place.ty, *span)?;
                                 if self.reachable
                                     && !is_global
@@ -2414,13 +2526,8 @@ impl<'a> FnChecker<'a> {
                         ));
                     }
                     if let TypedPlaceRoot::Var { id, is_global } = &place.root {
-                        if self.locked_places.contains(&(*id, *is_global)) {
-                            return Err(CompileError::new(
-                                *span,
-                                format!(
-                                    "cannot mutate locked variable '{label_name}' while iterating over it"
-                                ),
-                            ));
+                        if let Some(ref tp) = path_opt {
+                            self.check_exclusive_borrow(tp, *span, "mutate")?;
                         }
                         if !*is_global && !self.init.must_live.contains(id) {
                             return Err(CompileError::new(
@@ -2452,7 +2559,13 @@ impl<'a> FnChecker<'a> {
                             ),
                         ));
                     }
-                    let rhs = self.check_expr(value, Some(place.ty))?;
+                    let rhs = self.with_borrow_guard(
+                        list_guard_path,
+                        false,
+                        "list element assignment target",
+                        *span,
+                        |this| this.check_expr(value, Some(place.ty)),
+                    )?;
                     if let TypedPlaceRoot::Var { id, is_global } = &place.root {
                         if self.reachable && !*is_global && !self.init.must_live.contains(id) {
                             return Err(CompileError::new(*span, format!("variable '{label_name}' was moved while evaluating compound assignment right-hand side")));
@@ -2556,15 +2669,12 @@ impl<'a> FnChecker<'a> {
                 if *is_var {
                     self.validate_mutable_lvalue_from_typed(&iter_typed)?;
                 }
-                let lock_pair = self
-                    .extract_path_from_typed_expr(&iter_typed)
-                    .map(|p| p.root);
-                if let Some(root_pair) = lock_pair {
-                    if self.locked_places.contains(&root_pair) && *is_var {
-                        return Err(CompileError::new(
-                            *span,
-                            "cannot mutably iterate over an already-locked collection",
-                        ));
+                let lock_path = self.extract_path_from_typed_expr(&iter_typed);
+                if let Some(ref p) = lock_path {
+                    if *is_var {
+                        self.check_exclusive_borrow(p, *span, "mutably iterate over")?;
+                    } else {
+                        self.check_shared_borrow(p, *span)?;
                     }
                 }
                 if self.name_in_current_scope(var_name) {
@@ -2593,63 +2703,59 @@ impl<'a> FnChecker<'a> {
                 let mut header_init = entry_init.clone();
                 header_init.mark_init(var_id);
 
-                let prev_locked = lock_pair.map(|p| (p, self.locked_places.insert(p)));
-                self.local_scopes.push(HashMap::new());
-                self.local_scopes.last_mut().unwrap().insert(
-                    var_name.clone(),
-                    VarEntry {
-                        id: var_id,
-                        ty: elem_ty,
-                        is_var: *is_var,
-                        is_global: false,
-                        is_move_param: false,
-                    },
-                );
-
                 let mut typed_body = None;
                 let mut final_breaks = Vec::new();
-                let res: Result<(), CompileError> = (|| loop {
-                    self.locals.truncate(saved_locals);
-                    self.all_funcs.truncate(saved_funcs);
-                    self.init = header_init.clone();
-                    self.reachable = entry_reach;
+                self.with_borrow_guard(lock_path, *is_var, "for loop", *span, |this| {
+                    this.local_scopes.push(HashMap::new());
+                    this.local_scopes.last_mut().unwrap().insert(
+                        var_name.clone(),
+                        VarEntry {
+                            id: var_id,
+                            ty: elem_ty,
+                            is_var: *is_var,
+                            is_global: false,
+                            is_move_param: false,
+                        },
+                    );
 
-                    self.loop_stack.push(LoopFlow::default());
-                    let tb = self.check_block(body)?;
-                    let mut flow = self.loop_stack.pop().unwrap();
+                    let res: Result<(), CompileError> = (|| loop {
+                        this.locals.truncate(saved_locals);
+                        this.all_funcs.truncate(saved_funcs);
+                        this.init = header_init.clone();
+                        this.reachable = entry_reach;
 
-                    let mut back_edges = std::mem::take(&mut flow.continue_inits);
-                    if self.reachable {
-                        back_edges.push(self.init.clone());
-                    }
-                    for st in &mut back_edges {
-                        st.retain_below(saved_locals);
-                    }
+                        this.loop_stack.push(LoopFlow::default());
+                        let tb = this.check_block(body)?;
+                        let mut flow = this.loop_stack.pop().unwrap();
 
-                    if !back_edges.is_empty() {
-                        let mut all = Vec::with_capacity(1 + back_edges.len());
-                        all.push(entry_init.clone());
-                        all.extend(back_edges);
-                        let mut next_header = InitState::join_all(&all);
-                        next_header.mark_init(var_id);
-                        if next_header != header_init {
-                            header_init = next_header;
-                            continue;
+                        let mut back_edges = std::mem::take(&mut flow.continue_inits);
+                        if this.reachable {
+                            back_edges.push(this.init.clone());
                         }
-                    }
+                        for st in &mut back_edges {
+                            st.retain_below(saved_locals);
+                        }
 
-                    typed_body = Some(tb);
-                    final_breaks = flow.break_inits;
-                    break Ok(());
-                })();
+                        if !back_edges.is_empty() {
+                            let mut all = Vec::with_capacity(1 + back_edges.len());
+                            all.push(entry_init.clone());
+                            all.extend(back_edges);
+                            let mut next_header = InitState::join_all(&all);
+                            next_header.mark_init(var_id);
+                            if next_header != header_init {
+                                header_init = next_header;
+                                continue;
+                            }
+                        }
 
-                self.local_scopes.pop();
-                if let Some((p, was_inserted)) = prev_locked {
-                    if was_inserted {
-                        self.locked_places.remove(&p);
-                    }
-                }
-                res?;
+                        typed_body = Some(tb);
+                        final_breaks = flow.break_inits;
+                        break Ok(());
+                    })();
+
+                    this.local_scopes.pop();
+                    res
+                })?;
 
                 let mut exit_states = Vec::new();
                 if entry_reach {
@@ -3801,16 +3907,11 @@ impl<'a> FnChecker<'a> {
             span: expr.span,
         };
         let (place, path_opt, is_fully_var, label_name) = self.resolve_assign_place(&target)?;
+        if let Some(ref p) = path_opt {
+            self.check_exclusive_borrow(p, expr.span, "mutably borrow")?;
+        }
         let mut typed = match &place.root {
             TypedPlaceRoot::Var { id, is_global } => {
-                if self.locked_places.contains(&(*id, *is_global)) {
-                    return Err(CompileError::new(
-                        expr.span,
-                        format!(
-                            "cannot mutably borrow locked variable '{label_name}' while iterating over it"
-                        ),
-                    ));
-                }
                 if !*is_global && !self.init.must_live.contains(id) {
                     return Err(CompileError::new(
                         expr.span,
@@ -3999,12 +4100,6 @@ impl<'a> FnChecker<'a> {
         loop {
             match &cur.kind {
                 TypedExprKind::Var { id, is_global } => {
-                    if self.locked_places.contains(&(*id, *is_global)) {
-                        return Err(CompileError::new(
-                            expr.span,
-                            "cannot mutably borrow locked variable while iterating over it",
-                        ));
-                    }
                     let root_is_var = if *is_global {
                         self.globals[id.0].is_var
                     } else {
@@ -4017,10 +4112,12 @@ impl<'a> FnChecker<'a> {
                         ));
                     }
                     steps.reverse();
-                    return Ok(Some(PlacePath {
+                    let path = PlacePath {
                         root: (*id, *is_global),
                         steps,
-                    }));
+                    };
+                    self.check_exclusive_borrow(&path, expr.span, "mutably borrow")?;
+                    return Ok(Some(path));
                 }
                 TypedExprKind::Deref { ptr } => {
                     let Type::Ptr(pid) = ptr.ty else {
@@ -4108,98 +4205,116 @@ impl<'a> FnChecker<'a> {
         let mut typed_args = Vec::with_capacity(arg_exprs.len());
         let mut arg_paths: Vec<(usize, bool, Type, PlacePath)> = Vec::new();
         let mut pre_first = prechecked_first;
+        let saved_borrows = self.active_borrows.len();
 
-        for (idx, (arg, (pmode, _, pty))) in arg_exprs.iter().zip(&sig.params).enumerate() {
-            match pmode {
-                ParamMode::Var => {
-                    let (path_opt, typed) = if idx == 0 {
-                        if let Some(pf) = pre_first.take() {
-                            let p_opt = self.validate_mutable_lvalue_from_typed(&pf)?;
-                            (p_opt, pf)
+        let args_res: Result<(), CompileError> = (|| {
+            for (idx, (arg, (pmode, _, pty))) in arg_exprs.iter().zip(&sig.params).enumerate() {
+                match pmode {
+                    ParamMode::Var => {
+                        let (path_opt, typed) = if idx == 0 {
+                            if let Some(pf) = pre_first.take() {
+                                let p_opt = self.validate_mutable_lvalue_from_typed(&pf)?;
+                                (p_opt, pf)
+                            } else {
+                                self.check_mutable_lvalue_arg(arg)?
+                            }
                         } else {
                             self.check_mutable_lvalue_arg(arg)?
+                        };
+                        if typed.ty != *pty {
+                            return Err(CompileError::new(
+                                arg.span,
+                                format!(
+                                    "`var` parameter prohibits implicit widening: expected `{}`, found `{}`",
+                                    self.types.type_name(*pty),
+                                    self.types.type_name(typed.ty)
+                                ),
+                            ));
                         }
-                    } else {
-                        self.check_mutable_lvalue_arg(arg)?
-                    };
-                    if typed.ty != *pty {
-                        return Err(CompileError::new(
-                            arg.span,
-                            format!(
-                                "`var` parameter prohibits implicit widening: expected `{}`, found `{}`",
-                                self.types.type_name(*pty),
-                                self.types.type_name(typed.ty)
-                            ),
-                        ));
+                        if let Some(path) = path_opt {
+                            arg_paths.push((idx, true, *pty, path.clone()));
+                            self.active_borrows.push(ActiveBorrow {
+                                path,
+                                exclusive: false,
+                                reason: "mutable call argument",
+                            });
+                        }
+                        typed_args.push(typed);
                     }
-                    if let Some(path) = path_opt {
-                        arg_paths.push((idx, true, *pty, path));
-                    }
-                    typed_args.push(typed);
-                }
-                ParamMode::Move => {
-                    let checked = if idx == 0 {
-                        if let Some(pf) = pre_first.take() {
-                            if self.types.is_move(pf.ty)
-                                && matches!(
-                                    pf.kind,
-                                    TypedExprKind::Var { .. }
-                                        | TypedExprKind::FieldAccess { .. }
-                                        | TypedExprKind::Index { .. }
-                                        | TypedExprKind::Deref { .. }
-                                )
-                            {
-                                return Err(CompileError::new(
-                                    arg.span,
-                                    format!(
-                                        "method consumes `move self` of non-Copy type `{}`; write `(move ...)`",
-                                        self.types.type_name(pf.ty)
-                                    ),
-                                ));
+                    ParamMode::Move => {
+                        let checked = if idx == 0 {
+                            if let Some(pf) = pre_first.take() {
+                                if self.types.is_move(pf.ty)
+                                    && matches!(
+                                        pf.kind,
+                                        TypedExprKind::Var { .. }
+                                            | TypedExprKind::FieldAccess { .. }
+                                            | TypedExprKind::Index { .. }
+                                            | TypedExprKind::Deref { .. }
+                                    )
+                                {
+                                    return Err(CompileError::new(
+                                        arg.span,
+                                        format!(
+                                            "method consumes `move self` of non-Copy type `{}`; write `(move ...)`",
+                                            self.types.type_name(pf.ty)
+                                        ),
+                                    ));
+                                }
+                                pf
+                            } else {
+                                self.check_expr_consume(arg, Some(*pty))?
                             }
-                            pf
                         } else {
                             self.check_expr_consume(arg, Some(*pty))?
+                        };
+                        if let TypedExprKind::Move { id } = checked.kind {
+                            arg_paths.push((
+                                idx,
+                                true,
+                                *pty,
+                                PlacePath {
+                                    root: (id, false),
+                                    steps: Vec::new(),
+                                },
+                            ));
                         }
-                    } else {
-                        self.check_expr_consume(arg, Some(*pty))?
-                    };
-                    if let TypedExprKind::Move { id } = checked.kind {
-                        arg_paths.push((
-                            idx,
-                            true,
-                            *pty,
-                            PlacePath {
-                                root: (id, false),
-                                steps: Vec::new(),
-                            },
-                        ));
+                        typed_args.push(self.coerce_to(checked, *pty, arg.span)?);
                     }
-                    typed_args.push(self.coerce_to(checked, *pty, arg.span)?);
-                }
-                ParamMode::Val => {
-                    let checked = if idx == 0 {
-                        if let Some(pf) = pre_first.take() {
-                            if matches!(unwrap_parens(arg).kind, ExprKind::Move(_)) {
-                                return Err(CompileError::new(
-                                    arg.span,
-                                    "cannot pass `move` to borrowed `self` parameter",
-                                ));
+                    ParamMode::Val => {
+                        let checked = if idx == 0 {
+                            if let Some(pf) = pre_first.take() {
+                                if matches!(unwrap_parens(arg).kind, ExprKind::Move(_)) {
+                                    return Err(CompileError::new(
+                                        arg.span,
+                                        "cannot pass `move` to borrowed `self` parameter",
+                                    ));
+                                }
+                                pf
+                            } else {
+                                self.check_expr(arg, Some(*pty))?
                             }
-                            pf
                         } else {
                             self.check_expr(arg, Some(*pty))?
+                        };
+                        if let Some(path) = self.extract_path_from_typed_expr(&checked) {
+                            if self.types.is_move(*pty) {
+                                self.active_borrows.push(ActiveBorrow {
+                                    path: path.clone(),
+                                    exclusive: false,
+                                    reason: "borrowed call argument",
+                                });
+                            }
+                            arg_paths.push((idx, false, *pty, path));
                         }
-                    } else {
-                        self.check_expr(arg, Some(*pty))?
-                    };
-                    if let Some(path) = self.extract_path_from_typed_expr(&checked) {
-                        arg_paths.push((idx, false, *pty, path));
+                        typed_args.push(self.coerce_to(checked, *pty, arg.span)?);
                     }
-                    typed_args.push(self.coerce_to(checked, *pty, arg.span)?);
                 }
             }
-        }
+            Ok(())
+        })();
+        self.active_borrows.truncate(saved_borrows);
+        args_res?;
 
         // Enforce §5.2 exclusive mutable borrow / move exclusivity invariant within this call.
         for a in 0..arg_paths.len() {
@@ -4554,15 +4669,14 @@ impl<'a> FnChecker<'a> {
         };
         let ldef = self.types.lists[lid.0].clone();
         let err_struct = Type::Struct(self.types.error_struct);
-        let require_var_recv = |this: &Self| -> Result<(), CompileError> {
+        let require_var_recv = |this: &Self| -> Result<Option<PlacePath>, CompileError> {
             if recv_is_move {
                 return Err(CompileError::new(
                     span,
                     format!("cannot pass `move` to mutable `var self` method `list.{method}`"),
                 ));
             }
-            this.validate_mutable_lvalue_from_typed(&recv_typed)?;
-            Ok(())
+            this.validate_mutable_lvalue_from_typed(&recv_typed)
         };
         match method {
             "len" | "cap" | "data_addr" => {
@@ -4634,7 +4748,7 @@ impl<'a> FnChecker<'a> {
                 }))
             }
             "push" | "try_push" => {
-                require_var_recv(self)?;
+                let recv_path = require_var_recv(self)?;
                 if explicit_args.len() != 1 {
                     return Err(CompileError::new(
                         span,
@@ -4644,7 +4758,26 @@ impl<'a> FnChecker<'a> {
                         ),
                     ));
                 }
-                let item = self.check_expr_consume(&explicit_args[0], Some(ldef.elem))?;
+                let item = self.with_borrow_guard(
+                    recv_path.clone(),
+                    false,
+                    "list push receiver",
+                    span,
+                    |this| this.check_expr_consume(&explicit_args[0], Some(ldef.elem)),
+                )?;
+                if self.reachable {
+                    if let Some(PlacePath {
+                        root: (id, false), ..
+                    }) = recv_path
+                    {
+                        if !self.init.must_live.contains(&id) {
+                            return Err(CompileError::new(
+                                span,
+                                "list receiver was moved while evaluating push argument",
+                            ));
+                        }
+                    }
+                }
                 let item = self.coerce_to(item, ldef.elem, explicit_args[0].span)?;
                 let (op, ret_ty) = if method == "push" {
                     (ListOp::Push, Type::Unit)
@@ -4986,11 +5119,12 @@ impl<'a> FnChecker<'a> {
         }))
     }
 
-    fn check_expr_ctx(
+    fn check_expr_ctx_inner(
         &mut self,
         expr: &Expr,
         hint: Option<Type>,
         consume: bool,
+        check_borrow: bool,
     ) -> Result<TypedExpr, CompileError> {
         if let Some(value) = self.result_constructor(expr, hint)? {
             return Ok(value);
@@ -5139,6 +5273,15 @@ impl<'a> FnChecker<'a> {
                             format!("use of moved variable '{name}'"),
                         ));
                     }
+                    if check_borrow {
+                        self.check_shared_borrow(
+                            &PlacePath {
+                                root: (entry.id, false),
+                                steps: Vec::new(),
+                            },
+                            expr.span,
+                        )?;
+                    }
                     if consume && self.types.is_move(entry.ty) {
                         return Err(CompileError::new(
                             expr.span,
@@ -5160,6 +5303,15 @@ impl<'a> FnChecker<'a> {
                 let entry = self.lookup_global(name, expr.span)?.ok_or_else(|| {
                     CompileError::new(expr.span, format!("unknown identifier '{name}'"))
                 })?;
+                if check_borrow {
+                    self.check_shared_borrow(
+                        &PlacePath {
+                            root: (entry.id, true),
+                            steps: Vec::new(),
+                        },
+                        expr.span,
+                    )?;
+                }
                 if consume && self.types.is_move(entry.ty) {
                     return Err(CompileError::new(
                         expr.span,
@@ -5209,12 +5361,14 @@ impl<'a> FnChecker<'a> {
                         format!("cannot `move` out of borrowed parameter '{name}'"),
                     ));
                 }
-                if self.locked_places.contains(&(entry.id, false)) {
-                    return Err(CompileError::new(
-                        inner.span,
-                        format!("cannot `move` locked variable '{name}' while iterating over it"),
-                    ));
-                }
+                self.check_exclusive_borrow(
+                    &PlacePath {
+                        root: (entry.id, false),
+                        steps: Vec::new(),
+                    },
+                    inner.span,
+                    "move",
+                )?;
                 if !self.init.must.contains(&entry.id) {
                     return Err(CompileError::new(
                         inner.span,
@@ -5425,6 +5579,15 @@ impl<'a> FnChecker<'a> {
                             let tscope = &self.all_scopes[mid.0];
                             if let Some(gb) = tscope.export_globals.get(member) {
                                 let entry = gb.resolve(expr.span)?;
+                                if check_borrow {
+                                    self.check_shared_borrow(
+                                        &PlacePath {
+                                            root: (entry.id, true),
+                                            steps: Vec::new(),
+                                        },
+                                        expr.span,
+                                    )?;
+                                }
                                 if consume && self.types.is_move(entry.ty) {
                                     return Err(CompileError::new(
                                         expr.span,
@@ -5458,7 +5621,7 @@ impl<'a> FnChecker<'a> {
                         }
                     }
                 }
-                let base = self.check_expr(target, None)?;
+                let base = self.check_expr_base(target, None)?;
                 let Type::Struct(sid) = base.ty else {
                     return Err(CompileError::new(
                         expr.span,
@@ -5495,7 +5658,7 @@ impl<'a> FnChecker<'a> {
                         ),
                     ));
                 }
-                Ok(TypedExpr {
+                let out = TypedExpr {
                     kind: TypedExprKind::FieldAccess {
                         field_idx: fidx,
                         offset_trits: fdef.offset_trits,
@@ -5503,7 +5666,13 @@ impl<'a> FnChecker<'a> {
                     },
                     ty: fdef.ty,
                     span: expr.span,
-                })
+                };
+                if check_borrow {
+                    if let Some(path) = self.extract_path_from_typed_expr(&out) {
+                        self.check_shared_borrow(&path, expr.span)?;
+                    }
+                }
+                Ok(out)
             }
             ExprKind::MemberCall {
                 target,
@@ -6070,8 +6239,19 @@ impl<'a> FnChecker<'a> {
                 })
             }
             ExprKind::Index { target, index } => {
-                let tgt = self.check_expr(target, None)?;
-                let idx = self.check_expr(index, Some(Type::I27))?;
+                let tgt = self.check_expr_base(target, None)?;
+                let guard_path = if matches!(tgt.ty, Type::List(_)) || self.types.is_move(tgt.ty) {
+                    self.extract_path_from_typed_expr(&tgt)
+                } else {
+                    None
+                };
+                let idx = self.with_borrow_guard(
+                    guard_path,
+                    false,
+                    "index target",
+                    index.span,
+                    |this| this.check_expr(index, Some(Type::I27)),
+                )?;
                 if !idx.ty.is_int() {
                     return Err(CompileError::new(
                         index.span,
@@ -6082,7 +6262,7 @@ impl<'a> FnChecker<'a> {
                     ));
                 }
                 let idx_i27 = self.coerce_to(idx, Type::I27, index.span)?;
-                match tgt.ty {
+                let out = match tgt.ty {
                     Type::Vec(vid) => {
                         let vdef = self.types.vecs[vid.0].clone();
                         if consume && self.types.is_move(vdef.elem) {
@@ -6095,7 +6275,7 @@ impl<'a> FnChecker<'a> {
                             ));
                         }
                         let const_index = extract_const_vec_index(&idx_i27, vdef.len);
-                        Ok(TypedExpr {
+                        TypedExpr {
                             kind: TypedExprKind::Index {
                                 target: Box::new(tgt),
                                 index: Box::new(idx_i27),
@@ -6105,7 +6285,7 @@ impl<'a> FnChecker<'a> {
                             },
                             ty: vdef.elem,
                             span: expr.span,
-                        })
+                        }
                     }
                     Type::List(lid) => {
                         let ldef = self.types.lists[lid.0].clone();
@@ -6118,7 +6298,7 @@ impl<'a> FnChecker<'a> {
                                 ),
                             ));
                         }
-                        Ok(TypedExpr {
+                        TypedExpr {
                             kind: TypedExprKind::ListIndex {
                                 target: Box::new(tgt),
                                 index: Box::new(idx_i27),
@@ -6126,16 +6306,24 @@ impl<'a> FnChecker<'a> {
                             },
                             ty: ldef.elem,
                             span: expr.span,
-                        })
+                        }
                     }
-                    _ => Err(CompileError::new(
-                        expr.span,
-                        format!(
-                            "cannot index into non-vector/non-list type `{}`",
-                            self.types.type_name(tgt.ty)
-                        ),
-                    )),
+                    _ => {
+                        return Err(CompileError::new(
+                            expr.span,
+                            format!(
+                                "cannot index into non-vector/non-list type `{}`",
+                                self.types.type_name(tgt.ty)
+                            ),
+                        ));
+                    }
+                };
+                if check_borrow {
+                    if let Some(path) = self.extract_path_from_typed_expr(&out) {
+                        self.check_shared_borrow(&path, expr.span)?;
+                    }
                 }
+                Ok(out)
             }
             ExprKind::StringLit(s) => Ok(TypedExpr {
                 kind: TypedExprKind::StringLit(s.as_bytes().to_vec()),
@@ -6387,14 +6575,15 @@ impl<'a> FnChecker<'a> {
             steps: ast_steps,
             span: arg.span,
         };
-        let (place, _, is_fully_var, label_name) = self.resolve_assign_place(&target)?;
-        if let TypedPlaceRoot::Var { id, is_global } = &place.root {
-            if is_var && self.locked_places.contains(&(*id, *is_global)) {
-                return Err(CompileError::new(
-                    arg.span,
-                    format!("cannot take `var_ptr_of` locked variable '{label_name}' while iterating over it"),
-                ));
+        let (place, path_opt, is_fully_var, label_name) = self.resolve_assign_place(&target)?;
+        if let Some(ref p) = path_opt {
+            if is_var {
+                self.check_exclusive_borrow(p, arg.span, "take `var_ptr_of`")?;
+            } else {
+                self.check_shared_borrow(p, arg.span)?;
             }
+        }
+        if let TypedPlaceRoot::Var { id, is_global } = &place.root {
             if !*is_global && !self.init.must_live.contains(id) {
                 return Err(CompileError::new(
                     arg.span,

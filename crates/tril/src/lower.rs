@@ -560,23 +560,13 @@ impl<'a> LowerCtx<'a> {
                 index,
                 elem_width_trits,
             } => {
-                let mut base_p = if let Some(tp) = self.try_expr_place(target) {
+                let base_p = if let Some(tp) = self.try_expr_place(target) {
                     tp
                 } else {
                     self.lower_expr(target, None)
                 };
                 if self.terminated {
                     return base_p;
-                }
-                if let Some(tp) = self.try_expr_place(target) {
-                    base_p = tp;
-                } else if self.expr_may_mutate_place(index, base_p) {
-                    let pinned = self.new_temp(base_p.ty);
-                    self.emit(MirStmt::Copy {
-                        dst: pinned,
-                        src: base_p,
-                    });
-                    base_p = pinned;
                 }
                 let idx_p = self.lower_expr(index, None);
                 if self.terminated {
@@ -1764,8 +1754,35 @@ impl<'a> LowerCtx<'a> {
         }
         match &expr.kind {
             TypedExprKind::StringLit(_) => false,
-            TypedExprKind::StringOp { args, .. } | TypedExprKind::ListOp { args, .. } => {
-                args.iter().any(|a| self.expr_may_read_place(a, place))
+            TypedExprKind::StringOp { op, args } => {
+                let reads_heap = matches!(
+                    op,
+                    StringOp::ByteAt
+                        | StringOp::Concat
+                        | StringOp::Clone
+                        | StringOp::Eq
+                        | StringOp::Ne
+                ) && matches!(
+                    place.root,
+                    PlaceRoot::Global(_)
+                        | PlaceRoot::IndirectParam(_)
+                        | PlaceRoot::IndirectLocal(_)
+                        | PlaceRoot::SretPtr
+                );
+                reads_heap || args.iter().any(|a| self.expr_may_read_place(a, place))
+            }
+            TypedExprKind::ListOp { op, args, .. } => {
+                let reads_heap = matches!(
+                    op,
+                    ListOp::Sum | ListOp::Push | ListOp::TryPush | ListOp::Pop | ListOp::Clear
+                ) && matches!(
+                    place.root,
+                    PlaceRoot::Global(_)
+                        | PlaceRoot::IndirectParam(_)
+                        | PlaceRoot::IndirectLocal(_)
+                        | PlaceRoot::SretPtr
+                );
+                reads_heap || args.iter().any(|a| self.expr_may_read_place(a, place))
             }
             TypedExprKind::IntConst(_)
             | TypedExprKind::TritConst(_)
@@ -1806,9 +1823,18 @@ impl<'a> LowerCtx<'a> {
             TypedExprKind::VecLit { elems, .. } => {
                 elems.iter().any(|e| self.expr_may_read_place(e, place))
             }
-            TypedExprKind::Index { target, index, .. }
-            | TypedExprKind::ListIndex { target, index, .. } => {
+            TypedExprKind::Index { target, index, .. } => {
                 self.expr_may_read_place(target, place) || self.expr_may_read_place(index, place)
+            }
+            TypedExprKind::ListIndex { target, index, .. } => {
+                matches!(
+                    place.root,
+                    PlaceRoot::Global(_)
+                        | PlaceRoot::IndirectParam(_)
+                        | PlaceRoot::IndirectLocal(_)
+                        | PlaceRoot::SretPtr
+                ) || self.expr_may_read_place(target, place)
+                    || self.expr_may_read_place(index, place)
             }
             TypedExprKind::StructLit { fields, .. } => fields
                 .iter()
@@ -1893,8 +1919,23 @@ impl<'a> LowerCtx<'a> {
         }
         match &expr.kind {
             TypedExprKind::StringLit(_) => false,
-            TypedExprKind::StringOp { args, .. } | TypedExprKind::ListOp { args, .. } => {
+            TypedExprKind::StringOp { args, .. } => {
                 args.iter().any(|a| self.expr_may_mutate_place(a, place))
+            }
+            TypedExprKind::ListOp { op, args, .. } => {
+                let mutates_heap_or_list = matches!(
+                    op,
+                    ListOp::Push | ListOp::TryPush | ListOp::Pop | ListOp::Clear
+                ) && (matches!(
+                    place.root,
+                    PlaceRoot::Global(_)
+                        | PlaceRoot::IndirectParam(_)
+                        | PlaceRoot::IndirectLocal(_)
+                        | PlaceRoot::SretPtr
+                ) || self
+                    .try_expr_place(&args[0])
+                    .is_none_or(|ap| self.places_may_alias(ap, place)));
+                mutates_heap_or_list || args.iter().any(|a| self.expr_may_mutate_place(a, place))
             }
             TypedExprKind::IntConst(_)
             | TypedExprKind::TritConst(_)
@@ -2234,23 +2275,13 @@ impl<'a> LowerCtx<'a> {
                 index,
                 elem_width_trits,
             } => {
-                let mut base_p = if let Some(tp) = self.try_expr_place(target) {
+                let base_p = if let Some(tp) = self.try_expr_place(target) {
                     tp
                 } else {
                     self.lower_expr(target, None)
                 };
                 if self.terminated {
                     return self.alloc_dst(dst, expr.ty);
-                }
-                if let Some(tp) = self.try_expr_place(target) {
-                    base_p = tp;
-                } else if self.expr_may_mutate_place(index, base_p) {
-                    let pinned = self.new_temp(base_p.ty);
-                    self.emit(MirStmt::Copy {
-                        dst: pinned,
-                        src: base_p,
-                    });
-                    base_p = pinned;
                 }
                 let idx_p = self.lower_expr(index, None);
                 if self.terminated {
@@ -2741,7 +2772,7 @@ impl<'a> LowerCtx<'a> {
                 let src = if let Some(k) = const_index {
                     base_p.project(i64::from(k * elem_width_trits), expr.ty)
                 } else {
-                    if self.expr_may_mutate_place(index, base_p) {
+                    if !self.types.is_move(base_p.ty) && self.expr_may_mutate_place(index, base_p) {
                         let pinned = self.new_temp(base_p.ty);
                         self.emit(MirStmt::Copy {
                             dst: pinned,
@@ -3268,6 +3299,7 @@ impl<'a> LowerCtx<'a> {
                     }
                     if !is_var
                         && !is_move
+                        && !self.types.is_move(p.ty)
                         && args[i + 1..]
                             .iter()
                             .any(|later| self.expr_may_mutate_place(later, p))
@@ -3556,6 +3588,21 @@ fn typed_place_may_alias(ctx: &LowerCtx<'_>, target: &TypedPlace, place: Place) 
 }
 
 fn block_may_mutate_place(ctx: &LowerCtx<'_>, block: &TypedBlock, place: Place) -> bool {
+    if (!block.owned_locals.is_empty()
+        || block
+            .stmts
+            .iter()
+            .any(|s| matches!(s, TypedStmt::Expr(e) if ctx.types.needs_drop(e.ty))))
+        && matches!(
+            place.root,
+            PlaceRoot::Global(_)
+                | PlaceRoot::IndirectParam(_)
+                | PlaceRoot::IndirectLocal(_)
+                | PlaceRoot::SretPtr
+        )
+    {
+        return true;
+    }
     for stmt in &block.stmts {
         match stmt {
             TypedStmt::Assign { target, value }
