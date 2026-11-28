@@ -25,6 +25,7 @@ pub fn emit_tasm(mir: &MirProgram) -> String {
         mir,
         code: String::new(),
         ro_floats: BTreeMap::new(),
+        ro_strings: BTreeMap::new(),
         ro_labels: Vec::new(),
         label_counter: 0,
     };
@@ -101,6 +102,7 @@ struct Emitter<'a> {
     mir: &'a MirProgram,
     code: String,
     ro_floats: BTreeMap<Vec<Trit>, String>,
+    ro_strings: BTreeMap<Vec<u8>, String>,
     ro_labels: Vec<(String, Vec<Trit>)>,
     label_counter: usize,
 }
@@ -121,6 +123,20 @@ impl<'a> Emitter<'a> {
         let label = format!("__ro_f_{}", self.ro_labels.len());
         self.ro_floats.insert(trits.clone(), label.clone());
         self.ro_labels.push((label.clone(), trits));
+        label
+    }
+
+    fn intern_string(&mut self, bytes: &[u8]) -> String {
+        if let Some(label) = self.ro_strings.get(bytes) {
+            return label.clone();
+        }
+        let label = format!("__ro_s_{}", self.ro_strings.len());
+        let mut trits = vec![0; bytes.len() * 9];
+        for (byte, tryte) in bytes.iter().zip(trits.as_chunks_mut::<9>().0) {
+            btvm::core::encode_balanced_into(i128::from(*byte), tryte).expect("byte fits in 9T");
+        }
+        self.ro_labels.push((label.clone(), trits));
+        self.ro_strings.insert(bytes.to_vec(), label.clone());
         label
     }
 
@@ -179,18 +195,59 @@ impl<'a> Emitter<'a> {
         }
 
         let main_fn = &self.mir.funcs[self.mir.main_id.0];
-        let main_io = main_fn.io_size;
+        // Keep the sret destination in the root's locals, above the child's entire frame.
+        let result_width = if main_fn.has_sret {
+            i64::from(self.mir.types.width_trits(main_fn.return_type))
+        } else {
+            0
+        };
+        let main_io = main_fn.io_size + result_width;
+        if main_fn.has_sret {
+            let sret = fp_offset(54 - main_io);
+            writeln!(self.code, "    FILL.27 {sret}, {result_width}, 1").unwrap();
+            writeln!(self.code, "    SUB.27 {sret}, [__root_fp], {sret}, 1").unwrap();
+        }
         writeln!(self.code, "    GETFP [FP-{}]", main_io - 27).unwrap();
         writeln!(self.code, "    SETFP [FP-{main_io}]").unwrap();
         writeln!(self.code, "    JAL [FP+0], __fn_{}", main_fn.symbol).unwrap();
         writeln!(self.code, "    SETFP [[FP+27]]").unwrap();
+        if main_fn.has_sret {
+            let message = self.intern_string(b"Error\n");
+            writeln!(
+                self.code,
+                "    BRS.1 [FP-{result_width}], __main_ok, __main_err, __main_err"
+            )
+            .unwrap();
+            writeln!(self.code, "__main_err:").unwrap();
+            for (off, value) in [
+                (0, "10"),
+                (27, "2"),
+                (54, message.as_str()),
+                (81, "6"),
+                (108, "0"),
+            ] {
+                writeln!(self.code, "    FILL.27 [__sys_blk+{off}], {value}, 1").unwrap();
+            }
+            writeln!(self.code, "    SYSCALL [__sys_blk], [__sys_blk]").unwrap();
+            writeln!(self.code, "    FILL.27 [__sys_blk+27], 1, 1").unwrap();
+            writeln!(self.code, "    JMP __main_exit").unwrap();
+            writeln!(self.code, "__main_ok:").unwrap();
+            writeln!(
+                self.code,
+                "    COPY [__sys_blk+27], [FP-{}], 27",
+                result_width - 1
+            )
+            .unwrap();
+            writeln!(self.code, "__main_exit:").unwrap();
+        } else {
+            writeln!(
+                self.code,
+                "    COPY [__sys_blk+27], [FP-{}], 27",
+                main_io - 54
+            )
+            .unwrap();
+        }
         writeln!(self.code, "    FILL.27 [__sys_blk], 0, 1").unwrap();
-        writeln!(
-            self.code,
-            "    COPY [__sys_blk+27], [FP-{}], 27",
-            main_io - 54
-        )
-        .unwrap();
         writeln!(self.code, "    SYSCALL [__sys_blk], [__sys_blk]").unwrap();
         writeln!(self.code, "    HALT").unwrap();
     }
@@ -384,14 +441,115 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    fn syscall_words(&self, func: &MirFunc, buf: Place) -> [String; 5] {
+        let PlaceRoot::Local(id) = buf.root else {
+            unreachable!("syscall buffer is a frame local")
+        };
+        let start = buf.offset_trits - func.locals[id.0].fp_neg_offset;
+        std::array::from_fn(|i| fp_offset(start + (i as i64) * 27))
+    }
+
     fn emit_stmt(&mut self, func: &MirFunc, frame_locals: i64, probed_to: i64, stmt: &MirStmt) {
         match stmt {
             MirStmt::LifetimeStart(_) => {}
+            MirStmt::ConstString { dst, bytes } => {
+                let data = if bytes.is_empty() {
+                    (-H).to_string()
+                } else {
+                    self.intern_string(bytes)
+                };
+                let cap = if bytes.is_empty() { 0 } else { -1 };
+                for (offset, value) in [
+                    (0, data),
+                    (27, bytes.len().to_string()),
+                    (54, cap.to_string()),
+                ] {
+                    let field = self.resolve_place_addr(func, *dst, offset, 0);
+                    writeln!(self.code, "    FILL.27 {field}, {value}, 1").unwrap();
+                }
+            }
+            MirStmt::SysMemMap {
+                sys_buf,
+                dst_addr,
+                dst_status,
+                len_trits,
+            } => {
+                let [sys, a0, a1, a2, a3] = self.syscall_words(func, *sys_buf);
+                let len = self.resolve_place_addr(func, *len_trits, 0, 0);
+                writeln!(self.code, "    FILL.27 {sys}, 18, 1").unwrap();
+                writeln!(self.code, "    FILL.27 {a0}, 0, 1").unwrap();
+                writeln!(self.code, "    COPY {a1}, {len}, 27").unwrap();
+                writeln!(self.code, "    FILL.27 {a2}, 4, 1").unwrap();
+                writeln!(self.code, "    FILL.27 {a3}, 0, 1").unwrap();
+                writeln!(self.code, "    SYSCALL {sys}, {sys}").unwrap();
+                let addr = self.resolve_place_addr(func, *dst_addr, 0, 0);
+                writeln!(self.code, "    COPY {addr}, {a0}, 27").unwrap();
+                let status = self.resolve_place_addr(func, *dst_status, 0, 0);
+                writeln!(self.code, "    COPY {status}, {sys}, 27").unwrap();
+            }
+            MirStmt::SysMemUnmap {
+                sys_buf,
+                addr,
+                len_trits,
+            } => {
+                let [sys, a0, a1, a2, _] = self.syscall_words(func, *sys_buf);
+                let data = self.resolve_place_addr(func, *addr, 0, 0);
+                let len = self.resolve_place_addr(func, *len_trits, 0, 1);
+                writeln!(self.code, "    FILL.27 {sys}, 19, 1").unwrap();
+                writeln!(self.code, "    COPY {a0}, {data}, 27").unwrap();
+                writeln!(self.code, "    COPY {a1}, {len}, 27").unwrap();
+                writeln!(self.code, "    FILL.27 {a2}, 0, 2").unwrap();
+                writeln!(self.code, "    SYSCALL {sys}, {sys}").unwrap();
+            }
+            MirStmt::CopyDynamic {
+                dst_addr,
+                src_addr,
+                len_trits,
+            } => {
+                let dst = self.resolve_place_addr(func, *dst_addr, 0, 0);
+                let src = self.resolve_place_addr(func, *src_addr, 0, 1);
+                let len = self.resolve_place_addr(func, *len_trits, 0, 2);
+                let copy = self.next_label("copy");
+                let done = self.next_label("copy_done");
+                writeln!(self.code, "    BRS.27 {len}, {copy}, {done}, {copy}").unwrap();
+                writeln!(self.code, "{copy}:").unwrap();
+                // Materialize pointer values so projected indirect headers do not
+                // require more levels of indirection than TASM supports.
+                let dst_ptr = self.scratch_w27(func);
+                let src_ptr = self.scratch_loop(func);
+                writeln!(self.code, "    COPY {dst_ptr}, {dst}, 27").unwrap();
+                writeln!(self.code, "    COPY {src_ptr}, {src}, 27").unwrap();
+                writeln!(self.code, "    COPY [{dst_ptr}], [{src_ptr}], {len}").unwrap();
+                writeln!(self.code, "{done}:").unwrap();
+            }
+            MirStmt::DynamicBoundsCheck { index, len } => {
+                let idx = self.resolve_place_addr(func, *index, 0, 0);
+                let len = self.resolve_place_addr(func, *len, 0, 1);
+                let check = self.next_label("bounds");
+                let fault = self.next_label("bounds_fault");
+                let ok = self.next_label("bounds_ok");
+                writeln!(self.code, "    BRS.27 {idx}, {fault}, {check}, {check}").unwrap();
+                writeln!(self.code, "{check}:").unwrap();
+                writeln!(
+                    self.code,
+                    "    BRCMP.27 {idx}, {len}, {ok}, {fault}, {fault}"
+                )
+                .unwrap();
+                writeln!(self.code, "{fault}:").unwrap();
+                writeln!(self.code, "    TRAP -1").unwrap();
+                writeln!(self.code, "{ok}:").unwrap();
+            }
             MirStmt::AddrOf { dst, src } => {
                 let d = self.resolve_place_addr(func, *dst, 0, 0);
                 self.emit_addr_of(func, &d, *src);
             }
-            MirStmt::PtrOffset {
+            MirStmt::DynamicIndexAddr {
+                dst_ptr: dst,
+                data_addr: ptr,
+                index: count,
+                stride_trits,
+            }
+            | MirStmt::PtrOffset {
                 dst,
                 ptr,
                 count,
@@ -762,6 +920,33 @@ impl<'a> Emitter<'a> {
                     let s = self.resolve_place_addr(func, *src, 0, 1);
                     writeln!(self.code, "    SUM.{w} {d}, {s}, {len}").unwrap();
                 }
+            }
+            MirStmt::ListSum {
+                dst,
+                data_addr,
+                len,
+                elem_ty,
+            } => {
+                let w = self.mir.types.width_trits(*elem_ty);
+                let d = self.resolve_place_addr(func, *dst, 0, 0);
+                let a = self.resolve_place_addr(func, *data_addr, 0, 1);
+                let n = self.resolve_place_addr(func, *len, 0, 2);
+                let empty_lbl = self.next_label("lsum_empty");
+                let non_empty_lbl = self.next_label("lsum_go");
+                let done_lbl = self.next_label("lsum_done");
+                writeln!(
+                    self.code,
+                    "    BRS.27 {n}, {empty_lbl}, {empty_lbl}, {non_empty_lbl}"
+                )
+                .unwrap();
+                writeln!(self.code, "{empty_lbl}:").unwrap();
+                writeln!(self.code, "    FILL.{w} {d}, 0, 1").unwrap();
+                writeln!(self.code, "    JMP {done_lbl}").unwrap();
+                writeln!(self.code, "{non_empty_lbl}:").unwrap();
+                let ptr_slot = self.scratch_w27(func);
+                writeln!(self.code, "    COPY {ptr_slot}, {a}, 27").unwrap();
+                writeln!(self.code, "    SUM.{w} {d}, [{ptr_slot}], {n}").unwrap();
+                writeln!(self.code, "{done_lbl}:").unwrap();
             }
             MirStmt::VecDot {
                 dst,

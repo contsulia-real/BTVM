@@ -1,0 +1,75 @@
+pub val SYS_EXIT: i27 = 0
+pub val SYS_CLOCK: i27 = 1
+pub val SYS_ARGC: i27 = 2
+pub val SYS_ARGV: i27 = 3
+pub val SYS_READ: i27 = 9
+pub val SYS_WRITE: i27 = 10
+pub val SYS_OPEN: i27 = 11
+pub val SYS_CLOSE: i27 = 12
+pub val SYS_SEEK: i27 = 13
+pub val SYS_STAT: i27 = 14
+pub val SYS_MEM_MAP: i27 = 18
+pub val SYS_MEM_UNMAP: i27 = 19
+
+pub val O_READ: i27 = 1
+pub val O_WRITE: i27 = 3
+pub val O_CREATE: i27 = 9
+pub val O_TRUNC: i27 = 27
+pub val O_APPEND: i27 = 81
+
+pub val SEEK_SET: i27 = 0
+pub val SEEK_CUR: i27 = 1
+pub val SEEK_END: i27 = -1
+
+pub val PERM_R: i27 = 1
+pub val PERM_RW: i27 = 4
+
+pub val FD_STDIN: i27 = 0
+pub val FD_STDOUT: i27 = 1
+pub val FD_STDERR: i27 = 2
+
+pub val ENOSYS: i27 = -1
+pub val EINVAL: i27 = -2
+pub val EFAULT: i27 = -3
+pub val EBADF: i27 = -4
+pub val ENOENT: i27 = -5
+pub val EACCES: i27 = -6
+pub val EEXIST: i27 = -7
+pub val ENOMEM: i27 = -8
+pub val EIO: i27 = -9
+pub val ESPIPE: i27 = -10
+pub val EOVERFLOW: i27 = -11
+
+pub val MAX_MAP_BYTES: i27 = 423644304721
+
+pub struct SysResp {
+    pub val status: i27
+    pub val r0: i27
+    pub val r1: i27
+}
+
+pub func syscall(nr: i27, a0: i27, a1: i27, a2: i27, a3: i27) -> SysResp {
+    var buf: vec<i27, 5> = [nr, a0, a1, a2, a3]
+    unsafe {
+        asm {
+            SYSCALL [buf], [buf]
+        }
+    }
+    return SysResp { status: buf[0], r0: buf[1], r1: buf[2] }
+}
+
+pub func mem_map(len_trits: i27, perms: i27) -> Result<i27, Error> {
+    val resp = syscall(SYS_MEM_MAP, 0, len_trits, perms, 0)
+    if resp.status != 0 {
+        return Err(Error { code: resp.status })
+    }
+    return Ok(resp.r0)
+}
+
+pub func mem_unmap(addr: i27, len_trits: i27) -> Result<unit, Error> {
+    val resp = syscall(SYS_MEM_UNMAP, addr, len_trits, 0, 0)
+    if resp.status != 0 {
+        return Err(Error { code: resp.status })
+    }
+    return Ok
+}

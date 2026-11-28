@@ -38,7 +38,8 @@ fn run_modules(entry_src: &str, mods: &[(&str, &str)]) -> (i64, ExecState, Strin
 
 struct CapturingHost {
     inner: MemoryHost,
-    stdout: Arc<Mutex<Vec<u8>>>,
+    capture_fd: i64,
+    output: Arc<Mutex<Vec<u8>>>,
 }
 
 impl Host for CapturingHost {
@@ -48,8 +49,8 @@ impl Host for CapturingHost {
 
     fn write(&mut self, fd: i64, buf: &[u8]) -> Result<usize, SysError> {
         let written = self.inner.write(fd, buf)?;
-        if fd == 1 {
-            self.stdout
+        if fd == self.capture_fd {
+            self.output
                 .lock()
                 .unwrap()
                 .extend_from_slice(&buf[..written]);
@@ -82,7 +83,7 @@ impl Host for CapturingHost {
     }
 }
 
-fn run_tril_with_host(src: &str) -> (i64, Vec<u8>, String) {
+fn run_tril_with_host(src: &str, capture_fd: i64) -> (i64, Vec<u8>, String) {
     let tasm = tril::compile_to_tasm(src).unwrap_or_else(|e| panic!("compile failed: {e}\n{src}"));
     let tef = tril::compile_to_tef(src).unwrap_or_else(|e| panic!("assemble failed: {e}\n{tasm}"));
     assert_eq!(assemble(&tasm).unwrap(), tef);
@@ -96,7 +97,8 @@ fn run_tril_with_host(src: &str) -> (i64, Vec<u8>, String) {
             &tef,
             Box::new(CapturingHost {
                 inner: MemoryHost::new(),
-                stdout: Arc::clone(&captured),
+                capture_fd,
+                output: Arc::clone(&captured),
             }),
         )
         .unwrap();
@@ -117,6 +119,48 @@ fn run_tril_with_host(src: &str) -> (i64, Vec<u8>, String) {
 
 fn run_tril(src: &str) -> (i64, ExecState, String) {
     run_modules(src, &[])
+}
+
+#[test]
+fn result_main_writes_error_to_stderr() {
+    let src = "func main() -> Result<i27, Error> { return Err(Error { code: 42 }) }";
+    let (exit, stderr, _) = run_tril_with_host(src, 2);
+    assert_eq!(exit, 1);
+    assert_eq!(stderr, b"Error\n");
+}
+
+#[test]
+fn owned_string_unmapped_on_scope_exit_and_try() {
+    let src = r#"
+        var saved: i27 = 0
+        func probe(addr: i27) -> i27 {
+            var request: vec<i27, 5> = [10, 1, addr, 1, 0]
+            unsafe { asm { SYSCALL [request], [request] } }
+            return request[0]
+        }
+        func ordinary() -> i27 {
+            val text = "a".concat("b")
+            saved = text.data_addr()
+            return probe(saved)
+        }
+        func fail() -> Result<i27, Error> { return Err(Error { code: 7 }) }
+        func early() -> Result<i27, Error> {
+            val text = "c".concat("d")
+            saved = text.data_addr()
+            val status = probe(saved)
+            val value = fail()?
+            return Ok(value + status)
+        }
+        func main() -> i27 {
+            val live = ordinary()
+            val dead = probe(saved)
+            val outcome = early()
+            return live + dead + probe(saved)
+        }
+    "#;
+    let (exit, stdout, _) = run_tril_with_host(src, 1);
+    assert_eq!(stdout, b"ac");
+    assert_eq!(exit, 2 * SysError::Efault.code());
 }
 
 #[test]
@@ -694,7 +738,7 @@ fn inline_asm_indirect_field_preaddressing_syscall_and_barrier() {
         }
     ";
 
-    let (code, stdout, tasm) = run_tril_with_host(src);
+    let (code, stdout, tasm) = run_tril_with_host(src, 1);
     assert_eq!(code, 45);
     assert_eq!(stdout, b"OK\n");
     assert!(

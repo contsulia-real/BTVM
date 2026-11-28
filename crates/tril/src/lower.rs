@@ -7,6 +7,9 @@ use crate::hir::*;
 use crate::mir::*;
 use crate::types::{Type, TypeRegistry};
 
+mod lists;
+mod strings;
+
 struct FuncIoInfo {
     return_type: Type,
     has_sret: bool,
@@ -14,6 +17,10 @@ struct FuncIoInfo {
 }
 
 pub fn lower_program(prog: &TypedProgram) -> MirProgram {
+    let mut types = prog.types.clone();
+    types
+        .intern_vec_checked(Type::I27, 5)
+        .expect("five-word syscall buffer");
     let mut globals = Vec::with_capacity(prog.globals.len());
     for g in &prog.globals {
         globals.push(MirGlobal {
@@ -43,13 +50,13 @@ pub fn lower_program(prog: &TypedProgram) -> MirProgram {
     let mut mir_funcs =
         Vec::with_capacity(prog.funcs.len() + usize::from(!prog.globals.is_empty()));
     for f in &prog.funcs {
-        mir_funcs.push(lower_func(&prog.types, f, &func_ios, &global_is_var));
+        mir_funcs.push(lower_func(&types, f, &func_ios, &global_is_var));
     }
 
     if !prog.globals.is_empty() {
         let init_id = FuncId(mir_funcs.len());
         mir_funcs.push(lower_global_init(
-            &prog.types,
+            &types,
             init_id,
             prog,
             &func_ios,
@@ -58,7 +65,7 @@ pub fn lower_program(prog: &TypedProgram) -> MirProgram {
     }
 
     MirProgram {
-        types: prog.types.clone(),
+        types,
         globals,
         funcs: mir_funcs,
         main_id: prog.main_id,
@@ -111,6 +118,7 @@ fn lower_global_init(
         local_places: HashMap::new(),
         local_tys: HashMap::new(),
         local_is_var: HashMap::new(),
+        borrowed_ptr_locals: HashMap::new(),
         drop_flags: HashMap::new(),
         cleanup_stack: Vec::new(),
         entry_flag_inits: Vec::new(),
@@ -189,6 +197,7 @@ fn lower_func(
         local_places: HashMap::new(),
         local_tys: HashMap::new(),
         local_is_var: HashMap::new(),
+        borrowed_ptr_locals: HashMap::new(),
         drop_flags: HashMap::new(),
         cleanup_stack: Vec::new(),
         entry_flag_inits: Vec::new(),
@@ -224,7 +233,13 @@ fn lower_func(
         }
     }
     for v in &f.locals {
-        if !v.is_param {
+        if v.is_borrowed_ptr {
+            let ptr_p = ctx.alloc_local(format!("__for_ptr_{}", v.name), Type::I27);
+            if let PlaceRoot::Local(ptr_lid) = ptr_p.root {
+                ctx.borrowed_ptr_locals.insert(v.id, ptr_lid);
+            }
+            ctx.local_tys.insert(v.id, v.ty);
+        } else if !v.is_param {
             let p = ctx.alloc_local(v.name.clone(), v.ty);
             if let PlaceRoot::Local(lid) = p.root {
                 ctx.local_is_var.insert(lid, v.is_var);
@@ -294,6 +309,7 @@ struct LowerCtx<'a> {
     local_places: HashMap<VarId, Place>,
     local_tys: HashMap<VarId, Type>,
     local_is_var: HashMap<LocalId, bool>,
+    borrowed_ptr_locals: HashMap<VarId, LocalId>,
     drop_flags: HashMap<VarId, Place>,
     cleanup_stack: Vec<CleanupFrame>,
     entry_flag_inits: Vec<MirStmt>,
@@ -370,6 +386,8 @@ impl<'a> LowerCtx<'a> {
     fn var_place(&self, id: VarId, is_global: bool, ty: Type) -> Place {
         if is_global {
             Place::global(id.0, ty)
+        } else if let Some(&ptr_lid) = self.borrowed_ptr_locals.get(&id) {
+            Place::indirect_local(ptr_lid, ty)
         } else if let Some(&(pidx, is_indirect)) = self.param_info.get(&id) {
             if is_indirect {
                 Place::indirect_param(pidx, ty)
@@ -435,6 +453,30 @@ impl<'a> LowerCtx<'a> {
                     self.emit(MirStmt::IndexAddr {
                         dst_ptr: ptr_p,
                         base: cur,
+                        index: idx_p,
+                        stride_trits: *elem_width_trits,
+                    });
+                    cur = Place::indirect_local(ptr_lid, p.ty);
+                }
+                TypedPlaceStep::ListDynamicIndex {
+                    index,
+                    elem_width_trits,
+                } => {
+                    let idx_p = self.lower_expr(index, None);
+                    if self.terminated {
+                        return idx_p;
+                    }
+                    self.emit(MirStmt::DynamicBoundsCheck {
+                        index: idx_p,
+                        len: cur.project(27, Type::I27),
+                    });
+                    let ptr_p = self.new_temp(Type::I27);
+                    let PlaceRoot::Local(ptr_lid) = ptr_p.root else {
+                        unreachable!();
+                    };
+                    self.emit(MirStmt::DynamicIndexAddr {
+                        dst_ptr: ptr_p,
+                        data_addr: cur.project(0, Type::I27),
                         index: idx_p,
                         stride_trits: *elem_width_trits,
                     });
@@ -513,6 +555,49 @@ impl<'a> LowerCtx<'a> {
                     Place::indirect_local(ptr_lid, expr.ty)
                 }
             }
+            TypedExprKind::ListIndex {
+                target,
+                index,
+                elem_width_trits,
+            } => {
+                let mut base_p = if let Some(tp) = self.try_expr_place(target) {
+                    tp
+                } else {
+                    self.lower_expr(target, None)
+                };
+                if self.terminated {
+                    return base_p;
+                }
+                if let Some(tp) = self.try_expr_place(target) {
+                    base_p = tp;
+                } else if self.expr_may_mutate_place(index, base_p) {
+                    let pinned = self.new_temp(base_p.ty);
+                    self.emit(MirStmt::Copy {
+                        dst: pinned,
+                        src: base_p,
+                    });
+                    base_p = pinned;
+                }
+                let idx_p = self.lower_expr(index, None);
+                if self.terminated {
+                    return idx_p;
+                }
+                self.emit(MirStmt::DynamicBoundsCheck {
+                    index: idx_p,
+                    len: base_p.project(27, Type::I27),
+                });
+                let ptr_p = self.new_temp(Type::I27);
+                let PlaceRoot::Local(ptr_lid) = ptr_p.root else {
+                    unreachable!();
+                };
+                self.emit(MirStmt::DynamicIndexAddr {
+                    dst_ptr: ptr_p,
+                    data_addr: base_p.project(0, Type::I27),
+                    index: idx_p,
+                    stride_trits: *elem_width_trits,
+                });
+                Place::indirect_local(ptr_lid, expr.ty)
+            }
             _ => unreachable!("checked addressable place expression"),
         }
     }
@@ -585,6 +670,24 @@ impl<'a> LowerCtx<'a> {
             kind: CleanupFrameKind::Temp,
             entries: Vec::new(),
         });
+    }
+
+    fn pin_cond_before_temp_drop(&mut self, c: Place) -> Place {
+        if !self.terminated
+            && self
+                .cleanup_stack
+                .last()
+                .is_some_and(|f| !f.entries.is_empty())
+        {
+            let pinned = self.new_temp(Type::Bool);
+            self.emit(MirStmt::Copy {
+                dst: pinned,
+                src: c,
+            });
+            pinned
+        } else {
+            c
+        }
     }
 
     fn pop_and_drop_cleanup_frame(&mut self) {
@@ -700,6 +803,8 @@ impl<'a> LowerCtx<'a> {
             return;
         }
         match ty {
+            Type::String => self.drop_string(place),
+            Type::List(lid) => self.drop_list(place, lid),
             Type::Struct(sid) => {
                 let st = self.types.structs[sid.0].clone();
                 if let Some(df) = st.drop_fn {
@@ -1049,7 +1154,8 @@ impl<'a> LowerCtx<'a> {
                 else_block,
             } => {
                 self.push_temp_scope();
-                let c = self.lower_expr(cond, None);
+                let c_raw = self.lower_expr(cond, None);
+                let c = self.pin_cond_before_temp_drop(c_raw);
                 self.pop_and_drop_cleanup_frame();
                 if self.terminated {
                     return;
@@ -1099,7 +1205,8 @@ impl<'a> LowerCtx<'a> {
 
                 self.switch_to(cond_bb);
                 self.push_temp_scope();
-                let c = self.lower_expr(cond, None);
+                let c_raw = self.lower_expr(cond, None);
+                let c = self.pin_cond_before_temp_drop(c_raw);
                 self.pop_and_drop_cleanup_frame();
                 if self.terminated {
                     return;
@@ -1136,6 +1243,88 @@ impl<'a> LowerCtx<'a> {
                 self.loop_stack.pop();
 
                 self.switch_to(exit_bb);
+            }
+            TypedStmt::For {
+                var_id, iter, body, ..
+            } => {
+                self.push_temp_scope();
+                let iter_p = self.lower_expr(iter, None);
+                if self.terminated {
+                    self.pop_and_drop_cleanup_frame();
+                    return;
+                }
+                if let PlaceRoot::Local(lid) = iter_p.root {
+                    if self.temp_locals.contains(&lid) {
+                        self.addr_taken_temps.insert(lid);
+                    }
+                }
+                let zero = self.word(0);
+                let one = self.word(1);
+                let idx_p = self.word(0);
+                let len_p = match iter.ty {
+                    Type::Vec(vid) => self.word(i64::from(self.types.vec_def(vid).len)),
+                    Type::List(_) => iter_p.project(27, Type::I27),
+                    _ => unreachable!("checked for iterator"),
+                };
+                let ptr_lid = self.borrowed_ptr_locals[var_id];
+                let ptr_place = Place::local(ptr_lid, Type::I27);
+
+                let cond_bb = self.new_block();
+                let body_bb = self.new_block();
+                let step_bb = self.new_block();
+                let exit_bb = self.new_block();
+                self.set_term(MirTerm::Goto(cond_bb));
+
+                self.switch_to(cond_bb);
+                let cond_p = self.binary(BinaryOp::Lt, idx_p, len_p, Type::Bool);
+                self.set_term(MirTerm::BranchBool {
+                    cond: cond_p,
+                    true_bb: body_bb,
+                    false_bb: exit_bb,
+                });
+
+                self.switch_to(body_bb);
+                match iter.ty {
+                    Type::Vec(vid) => {
+                        let stride = self.types.vec_def(vid).elem_width_trits;
+                        self.emit(MirStmt::IndexAddr {
+                            dst_ptr: ptr_place,
+                            base: iter_p,
+                            index: idx_p,
+                            stride_trits: stride,
+                        });
+                    }
+                    Type::List(lid) => {
+                        let stride = self.types.lists[lid.0].elem_width_trits;
+                        self.emit(MirStmt::DynamicIndexAddr {
+                            dst_ptr: ptr_place,
+                            data_addr: iter_p.project(0, Type::I27),
+                            index: idx_p,
+                            stride_trits: stride,
+                        });
+                    }
+                    _ => unreachable!(),
+                }
+                let loop_depth = self.cleanup_stack.len();
+                self.loop_stack.push((step_bb, exit_bb, loop_depth));
+                self.lower_block(body);
+                if !self.terminated {
+                    self.set_term(MirTerm::Goto(step_bb));
+                }
+                self.loop_stack.pop();
+
+                self.switch_to(step_bb);
+                self.emit(MirStmt::Binary {
+                    dst: idx_p,
+                    op: BinaryOp::Add,
+                    lhs: idx_p,
+                    rhs: one,
+                });
+                let _ = zero;
+                self.set_term(MirTerm::Goto(cond_bb));
+
+                self.switch_to(exit_bb);
+                self.pop_and_drop_cleanup_frame();
             }
             TypedStmt::Break => {
                 let &(_, break_bb, depth) = self.loop_stack.last().expect("checked loop");
@@ -1574,12 +1763,17 @@ impl<'a> LowerCtx<'a> {
             return self.places_may_alias(ep, place);
         }
         match &expr.kind {
+            TypedExprKind::StringLit(_) => false,
+            TypedExprKind::StringOp { args, .. } | TypedExprKind::ListOp { args, .. } => {
+                args.iter().any(|a| self.expr_may_read_place(a, place))
+            }
             TypedExprKind::IntConst(_)
             | TypedExprKind::TritConst(_)
             | TypedExprKind::BoolConst(_)
             | TypedExprKind::FloatConst(_)
             | TypedExprKind::NullPtr
             | TypedExprKind::Var { .. } => false,
+            TypedExprKind::Try { expr, .. } => self.expr_may_read_place(expr, place),
             TypedExprKind::Move { id } => {
                 self.places_may_alias(self.var_place(*id, false, expr.ty), place)
             }
@@ -1612,7 +1806,8 @@ impl<'a> LowerCtx<'a> {
             TypedExprKind::VecLit { elems, .. } => {
                 elems.iter().any(|e| self.expr_may_read_place(e, place))
             }
-            TypedExprKind::Index { target, index, .. } => {
+            TypedExprKind::Index { target, index, .. }
+            | TypedExprKind::ListIndex { target, index, .. } => {
                 self.expr_may_read_place(target, place) || self.expr_may_read_place(index, place)
             }
             TypedExprKind::StructLit { fields, .. } => fields
@@ -1697,6 +1892,10 @@ impl<'a> LowerCtx<'a> {
             return false;
         }
         match &expr.kind {
+            TypedExprKind::StringLit(_) => false,
+            TypedExprKind::StringOp { args, .. } | TypedExprKind::ListOp { args, .. } => {
+                args.iter().any(|a| self.expr_may_mutate_place(a, place))
+            }
             TypedExprKind::IntConst(_)
             | TypedExprKind::TritConst(_)
             | TypedExprKind::BoolConst(_)
@@ -1704,6 +1903,7 @@ impl<'a> LowerCtx<'a> {
             | TypedExprKind::NullPtr
             | TypedExprKind::Var { .. }
             | TypedExprKind::Move { .. } => false,
+            TypedExprKind::Try { .. } => true,
             TypedExprKind::PtrOf { .. } => false,
             TypedExprKind::Deref { ptr }
             | TypedExprKind::PtrAddr { ptr }
@@ -1726,7 +1926,8 @@ impl<'a> LowerCtx<'a> {
             TypedExprKind::VecLit { elems, .. } => {
                 elems.iter().any(|e| self.expr_may_mutate_place(e, place))
             }
-            TypedExprKind::Index { target, index, .. } => {
+            TypedExprKind::Index { target, index, .. }
+            | TypedExprKind::ListIndex { target, index, .. } => {
                 self.expr_may_mutate_place(target, place)
                     || self.expr_may_mutate_place(index, place)
             }
@@ -1814,6 +2015,10 @@ impl<'a> LowerCtx<'a> {
             return true;
         }
         match &expr.kind {
+            TypedExprKind::StringLit(_) => false,
+            TypedExprKind::StringOp { .. }
+            | TypedExprKind::ListOp { .. }
+            | TypedExprKind::ListIndex { .. } => true,
             TypedExprKind::IntConst(_)
             | TypedExprKind::TritConst(_)
             | TypedExprKind::BoolConst(_)
@@ -1822,6 +2027,7 @@ impl<'a> LowerCtx<'a> {
             | TypedExprKind::Var { .. }
             | TypedExprKind::Move { .. } => false,
             TypedExprKind::Deref { .. } => true,
+            TypedExprKind::Try { .. } => true,
             TypedExprKind::PtrOf { .. } => false,
             TypedExprKind::PtrOffset { ptr, count, .. } => {
                 self.expr_has_control_or_side_effects(ptr)
@@ -1936,6 +2142,144 @@ impl<'a> LowerCtx<'a> {
         let need_place = expr.ty != Type::Unit;
 
         match &expr.kind {
+            TypedExprKind::Try {
+                expr: inner,
+                result_enum,
+                ok_ty,
+                err_ty,
+            } => {
+                let slot = self.new_temp(Type::Enum(*result_enum));
+                let res = self.lower_expr(inner, Some(slot));
+                let out = self.alloc_dst(dst, *ok_ty);
+                if self.terminated {
+                    return out;
+                }
+                if res != slot {
+                    self.emit(MirStmt::Copy {
+                        dst: slot,
+                        src: res,
+                    });
+                }
+                let ok_tag = self.new_temp(Type::Trit);
+                self.emit(MirStmt::ConstTrit {
+                    dst: ok_tag,
+                    value: -1,
+                });
+                let cond = self.new_temp(Type::Bool);
+                self.emit(MirStmt::Binary {
+                    dst: cond,
+                    op: BinaryOp::Eq,
+                    lhs: slot.project(0, Type::Trit),
+                    rhs: ok_tag,
+                });
+                let ok = self.new_block();
+                let err = self.new_block();
+                self.set_term(MirTerm::BranchBool {
+                    cond,
+                    true_bb: ok,
+                    false_bb: err,
+                });
+                self.switch_to(err);
+                let ret = Place::sret_ptr(self.func_ret_ty);
+                self.emit(MirStmt::ConstTrit {
+                    dst: ret.project(0, Type::Trit),
+                    value: 0,
+                });
+                let width = self.types.width_trits(*err_ty);
+                if width > 0 {
+                    self.emit(MirStmt::Copy {
+                        dst: ret.project(1, *err_ty),
+                        src: slot.project(1, *err_ty),
+                    });
+                }
+                let tail = self.types.width_trits(self.func_ret_ty) - 1 - width;
+                if tail > 0 {
+                    self.emit(MirStmt::ZeroRange {
+                        dst: ret,
+                        offset_trits: i64::from(1 + width),
+                        len_trits: tail,
+                    });
+                }
+                self.unwind_cleanups_from(0);
+                self.set_term(MirTerm::Return);
+                self.switch_to(ok);
+                if self.types.width_trits(*ok_ty) > 0 {
+                    self.emit(MirStmt::Copy {
+                        dst: out,
+                        src: slot.project(1, *ok_ty),
+                    });
+                }
+                if dst.is_none() {
+                    self.register_temp_drop(out, *ok_ty);
+                }
+                out
+            }
+            TypedExprKind::StringLit(bytes) => {
+                let out = self.alloc_dst(dst, Type::String);
+                self.emit(MirStmt::ConstString {
+                    dst: out,
+                    bytes: bytes.clone(),
+                });
+                if dst.is_none() {
+                    self.register_temp_drop(out, Type::String);
+                }
+                out
+            }
+            TypedExprKind::StringOp { op, args } => self.lower_string_op(*op, args, dst, expr.ty),
+            TypedExprKind::ListOp { op, list_id, args } => {
+                self.lower_list_op(*op, *list_id, args, dst, expr.ty)
+            }
+            TypedExprKind::ListIndex {
+                target,
+                index,
+                elem_width_trits,
+            } => {
+                let mut base_p = if let Some(tp) = self.try_expr_place(target) {
+                    tp
+                } else {
+                    self.lower_expr(target, None)
+                };
+                if self.terminated {
+                    return self.alloc_dst(dst, expr.ty);
+                }
+                if let Some(tp) = self.try_expr_place(target) {
+                    base_p = tp;
+                } else if self.expr_may_mutate_place(index, base_p) {
+                    let pinned = self.new_temp(base_p.ty);
+                    self.emit(MirStmt::Copy {
+                        dst: pinned,
+                        src: base_p,
+                    });
+                    base_p = pinned;
+                }
+                let idx_p = self.lower_expr(index, None);
+                if self.terminated {
+                    return self.alloc_dst(dst, expr.ty);
+                }
+                self.emit(MirStmt::DynamicBoundsCheck {
+                    index: idx_p,
+                    len: base_p.project(27, Type::I27),
+                });
+                let ptr_p = self.new_temp(Type::I27);
+                let PlaceRoot::Local(ptr_lid) = ptr_p.root else {
+                    unreachable!();
+                };
+                self.emit(MirStmt::DynamicIndexAddr {
+                    dst_ptr: ptr_p,
+                    data_addr: base_p.project(0, Type::I27),
+                    index: idx_p,
+                    stride_trits: *elem_width_trits,
+                });
+                let src = Place::indirect_local(ptr_lid, expr.ty);
+                if let Some(d) = dst {
+                    if d != src && self.types.width_trits(expr.ty) > 0 {
+                        self.emit(MirStmt::Copy { dst: d, src });
+                    }
+                    d
+                } else {
+                    src
+                }
+            }
             TypedExprKind::IntConst(v) => {
                 let d = self.alloc_dst(dst, expr.ty);
                 self.emit(MirStmt::ConstInt { dst: d, value: *v });
@@ -3085,7 +3429,8 @@ fn block_may_read_place(ctx: &LowerCtx<'_>, block: &TypedBlock, place: Place) ->
                 };
                 if deref_reads
                     || target.steps.iter().any(|s| match s {
-                        TypedPlaceStep::DynamicIndex { index, .. } => {
+                        TypedPlaceStep::DynamicIndex { index, .. }
+                        | TypedPlaceStep::ListDynamicIndex { index, .. } => {
                             ctx.expr_may_read_place(index, place)
                         }
                         TypedPlaceStep::StaticOffset(_) => false,
@@ -3098,7 +3443,8 @@ fn block_may_read_place(ctx: &LowerCtx<'_>, block: &TypedBlock, place: Place) ->
             TypedStmt::CompoundAssign { target, value, .. } => {
                 if typed_place_may_alias(ctx, target, place)
                     || target.steps.iter().any(|s| match s {
-                        TypedPlaceStep::DynamicIndex { index, .. } => {
+                        TypedPlaceStep::DynamicIndex { index, .. }
+                        | TypedPlaceStep::ListDynamicIndex { index, .. } => {
                             ctx.expr_may_read_place(index, place)
                         }
                         TypedPlaceStep::StaticOffset(_) => false,
@@ -3134,6 +3480,11 @@ fn block_may_read_place(ctx: &LowerCtx<'_>, block: &TypedBlock, place: Place) ->
             }
             TypedStmt::Loop { body } | TypedStmt::Unsafe(body) => {
                 if block_may_read_place(ctx, body, place) {
+                    return true;
+                }
+            }
+            TypedStmt::For { iter, body, .. } => {
+                if ctx.expr_may_read_place(iter, place) || block_may_read_place(ctx, body, place) {
                     return true;
                 }
             }
@@ -3175,10 +3526,12 @@ fn typed_place_may_alias(ctx: &LowerCtx<'_>, target: &TypedPlace, place: Place) 
             );
         }
     };
-    let has_dyn = target
-        .steps
-        .iter()
-        .any(|s| matches!(s, TypedPlaceStep::DynamicIndex { .. }));
+    let has_dyn = target.steps.iter().any(|s| {
+        matches!(
+            s,
+            TypedPlaceStep::DynamicIndex { .. } | TypedPlaceStep::ListDynamicIndex { .. }
+        )
+    });
     if !has_dyn {
         let mut off = 0i64;
         for s in &target.steps {
@@ -3214,7 +3567,8 @@ fn block_may_mutate_place(ctx: &LowerCtx<'_>, block: &TypedBlock, place: Place) 
                 if deref_mut
                     || typed_place_may_alias(ctx, target, place)
                     || target.steps.iter().any(|s| match s {
-                        TypedPlaceStep::DynamicIndex { index, .. } => {
+                        TypedPlaceStep::DynamicIndex { index, .. }
+                        | TypedPlaceStep::ListDynamicIndex { index, .. } => {
                             ctx.expr_may_mutate_place(index, place)
                         }
                         TypedPlaceStep::StaticOffset(_) => false,
@@ -3252,6 +3606,13 @@ fn block_may_mutate_place(ctx: &LowerCtx<'_>, block: &TypedBlock, place: Place) 
             }
             TypedStmt::Loop { body } | TypedStmt::Unsafe(body) => {
                 if block_may_mutate_place(ctx, body, place) {
+                    return true;
+                }
+            }
+            TypedStmt::For { iter, body, .. } => {
+                if ctx.expr_may_mutate_place(iter, place)
+                    || block_may_mutate_place(ctx, body, place)
+                {
                     return true;
                 }
             }
@@ -3316,6 +3677,13 @@ fn block_has_control_or_side_effects(ctx: &LowerCtx<'_>, block: &TypedBlock) -> 
             }
             TypedStmt::Loop { body } | TypedStmt::Unsafe(body) => {
                 if block_has_control_or_side_effects(ctx, body) {
+                    return true;
+                }
+            }
+            TypedStmt::For { iter, body, .. } => {
+                if ctx.expr_has_control_or_side_effects(iter)
+                    || block_has_control_or_side_effects(ctx, body)
+                {
                     return true;
                 }
             }
@@ -3423,6 +3791,50 @@ fn pack_temp_slots(
                 }
             }
             MirStmt::BoundsCheck { index, .. } => add_read(*index, &mut uses),
+            MirStmt::DynamicBoundsCheck { index, len } => {
+                add_read(*index, &mut uses);
+                add_read(*len, &mut uses);
+            }
+            MirStmt::CopyDynamic {
+                dst_addr,
+                src_addr,
+                len_trits,
+            } => {
+                for p in [dst_addr, src_addr, len_trits] {
+                    add_read(*p, &mut uses);
+                }
+            }
+            MirStmt::SysMemMap {
+                sys_buf,
+                dst_addr,
+                dst_status,
+                len_trits,
+            } => {
+                add_read(*len_trits, &mut uses);
+                for p in [sys_buf, dst_addr, dst_status] {
+                    add_write(*p, false, &mut uses, &mut defs);
+                }
+            }
+            MirStmt::SysMemUnmap {
+                sys_buf,
+                addr,
+                len_trits,
+            } => {
+                add_read(*addr, &mut uses);
+                add_read(*len_trits, &mut uses);
+                add_write(*sys_buf, false, &mut uses, &mut defs);
+            }
+            MirStmt::ConstString { dst, .. } => add_write(*dst, false, &mut uses, &mut defs),
+            MirStmt::DynamicIndexAddr {
+                dst_ptr,
+                data_addr,
+                index,
+                ..
+            } => {
+                add_read(*data_addr, &mut uses);
+                add_read(*index, &mut uses);
+                add_write(*dst_ptr, false, &mut uses, &mut defs);
+            }
             MirStmt::IndexAddr {
                 dst_ptr,
                 base,
@@ -3453,6 +3865,16 @@ fn pack_temp_slots(
             | MirStmt::VecUnary { dst, src, .. }
             | MirStmt::VecSum { dst, src, .. } => {
                 add_read(*src, &mut uses);
+                add_write(*dst, false, &mut uses, &mut defs);
+            }
+            MirStmt::ListSum {
+                dst,
+                data_addr,
+                len,
+                ..
+            } => {
+                add_read(*data_addr, &mut uses);
+                add_read(*len, &mut uses);
                 add_write(*dst, false, &mut uses, &mut defs);
             }
             MirStmt::Cmp3 { dst, lhs, rhs }

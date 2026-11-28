@@ -189,6 +189,13 @@ pub struct AssignTarget {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Stmt {
+    For {
+        is_var: bool,
+        var_name: String,
+        iter: Expr,
+        body: Block,
+        span: Span,
+    },
     Binding(BindingStmt),
     LocalFunc(FuncDecl),
     Assign {
@@ -333,6 +340,11 @@ pub struct Expr {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExprKind {
+    Try(Box<Expr>),
+    GenericInst {
+        target: Box<Expr>,
+        generics: Vec<TypeArg>,
+    },
     Ident(String),
     IntLit(String),
     TritLit {

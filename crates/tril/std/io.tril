@@ -1,0 +1,49 @@
+use std.sys
+
+pub func write_fd(fd: i27, s: string) -> Result<unit, Error> {
+    val total = s.len()
+    if total == 0 {
+        return Ok
+    }
+    val base = s.data_addr()
+    var written: i27 = 0
+    while written < total {
+        val resp = sys.syscall(sys.SYS_WRITE, fd, base + written * 9, total - written, 0)
+        if resp.status != 0 {
+            return Err(Error { code: resp.status })
+        }
+        if resp.r0 <= 0 {
+            return Err(Error { code: sys.EIO })
+        }
+        written += resp.r0
+    }
+    return Ok
+}
+
+pub func print_str(s: string) -> Result<unit, Error> {
+    return write_fd(sys.FD_STDOUT, s)
+}
+
+pub func println_str(s: string) -> Result<unit, Error> {
+    write_fd(sys.FD_STDOUT, s)?
+    return write_fd(sys.FD_STDOUT, "\n")
+}
+
+pub func print_i27(v: i27) -> Result<unit, Error> {
+    val s = v to string
+    return print_str(s)
+}
+
+pub func println_i27(v: i27) -> Result<unit, Error> {
+    val s = v to string
+    return println_str(s)
+}
+
+pub func eprint_str(s: string) -> Result<unit, Error> {
+    return write_fd(sys.FD_STDERR, s)
+}
+
+pub func eprintln_str(s: string) -> Result<unit, Error> {
+    write_fd(sys.FD_STDERR, s)?
+    return write_fd(sys.FD_STDERR, "\n")
+}

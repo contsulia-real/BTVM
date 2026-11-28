@@ -1,0 +1,163 @@
+use std.sys
+use std.io
+
+struct RawBuf {
+    var addr: i27
+    var cap: i27
+
+    func drop(var self) -> unit {
+        if self.cap > 0 {
+            val _u = sys.syscall(sys.SYS_MEM_UNMAP, self.addr, self.cap * 9, 0, 0)
+            self.addr = 0
+            self.cap = 0
+        }
+    }
+}
+
+pub struct File {
+    var fd: i27
+
+    func drop(var self) -> unit {
+        if self.fd >= 0 {
+            val fd = self.fd
+            self.fd = -1
+            val _c = sys.syscall(sys.SYS_CLOSE, fd, 0, 0, 0)
+        }
+    }
+
+    pub func open_in_dir(dir_id: i27, path: string, flags: i27) -> Result<File, Error> {
+        val resp = sys.syscall(sys.SYS_OPEN, path.data_addr(), path.len(), flags, dir_id)
+        if resp.status != 0 {
+            return Err(Error { code: resp.status })
+        }
+        return Ok(File { fd: resp.r0 })
+    }
+
+    pub func open_read(path: string) -> Result<File, Error> {
+        return File.open_in_dir(0, path, sys.O_READ)
+    }
+
+    pub func open_write(path: string) -> Result<File, Error> {
+        return File.open_in_dir(0, path, sys.O_WRITE + sys.O_CREATE + sys.O_TRUNC)
+    }
+
+    pub func raw_fd(self) -> i27 {
+        return self.fd
+    }
+
+    pub func size(self) -> Result<i27, Error> {
+        if self.fd < 0 {
+            return Err(Error { code: sys.EBADF })
+        }
+        val resp = sys.syscall(sys.SYS_STAT, self.fd, 0, 0, 0)
+        if resp.status != 0 {
+            return Err(Error { code: resp.status })
+        }
+        return Ok(resp.r0)
+    }
+
+    pub func seek(self, offset: i27, whence: i27) -> Result<i27, Error> {
+        if self.fd < 0 {
+            return Err(Error { code: sys.EBADF })
+        }
+        val resp = sys.syscall(sys.SYS_SEEK, self.fd, offset, whence, 0)
+        if resp.status != 0 {
+            return Err(Error { code: resp.status })
+        }
+        return Ok(resp.r0)
+    }
+
+    pub func write_str(self, s: string) -> Result<unit, Error> {
+        if self.fd < 0 {
+            return Err(Error { code: sys.EBADF })
+        }
+        return io.write_fd(self.fd, s)
+    }
+
+    pub func close(var self) -> Result<unit, Error> {
+        if self.fd < 0 {
+            return Err(Error { code: sys.EBADF })
+        }
+        val fd = self.fd
+        self.fd = -1
+        val resp = sys.syscall(sys.SYS_CLOSE, fd, 0, 0, 0)
+        if resp.status != 0 {
+            return Err(Error { code: resp.status })
+        }
+        return Ok
+    }
+
+    pub func read_to_string(self) -> Result<string, Error> {
+        if self.fd < 0 {
+            return Err(Error { code: sys.EBADF })
+        }
+        var init_cap: i27 = 64
+        val st = sys.syscall(sys.SYS_STAT, self.fd, 0, 0, 0)
+        if st.status == 0 and st.r0 > 0 {
+            if st.r0 > sys.MAX_MAP_BYTES {
+                return Err(Error { code: sys.ENOMEM })
+            }
+            if st.r0 < sys.MAX_MAP_BYTES {
+                init_cap = st.r0 + 1
+            } else {
+                init_cap = st.r0
+            }
+        }
+        val first_addr = sys.mem_map(init_cap * 9, sys.PERM_RW)?
+        var buf = RawBuf { addr: first_addr, cap: init_cap }
+        var len: i27 = 0
+        while true {
+            if len == buf.cap {
+                if buf.cap >= sys.MAX_MAP_BYTES {
+                    return Err(Error { code: sys.ENOMEM })
+                }
+                var new_cap: i27 = sys.MAX_MAP_BYTES
+                if buf.cap <= sys.MAX_MAP_BYTES / 2 {
+                    new_cap = buf.cap * 2
+                }
+                val new_addr = sys.mem_map(new_cap * 9, sys.PERM_RW)?
+                unsafe {
+                    val src = buf.addr as ptr<i9>
+                    val dst = new_addr as var ptr<i9>
+                    var i: i27 = 0
+                    while i < len {
+                        *(dst.offset(i)) = *(src.offset(i))
+                        i += 1
+                    }
+                }
+                val old_addr = buf.addr
+                val old_cap = buf.cap
+                buf.addr = new_addr
+                buf.cap = new_cap
+                val _u = sys.syscall(sys.SYS_MEM_UNMAP, old_addr, old_cap * 9, 0, 0)
+            }
+            val rd = sys.syscall(sys.SYS_READ, self.fd, buf.addr + len * 9, buf.cap - len, 0)
+            if rd.status != 0 {
+                return Err(Error { code: rd.status })
+            }
+            if rd.r0 == 0 {
+                break
+            }
+            len += rd.r0
+        }
+        if len == 0 {
+            return Ok("")
+        }
+        val out_addr = buf.addr
+        val out_cap = buf.cap
+        buf.addr = 0
+        buf.cap = 0
+        return Ok(unsafe { string.from_raw_parts(out_addr, len, out_cap) })
+    }
+}
+
+pub func read_to_string(path: string) -> Result<string, Error> {
+    val f = File.open_read(path)?
+    return f.read_to_string()
+}
+
+pub func write_string(path: string, content: string) -> Result<unit, Error> {
+    var f = File.open_write(path)?
+    f.write_str(content)?
+    return f.close()
+}

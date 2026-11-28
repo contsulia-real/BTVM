@@ -4,7 +4,7 @@ use btvm::btf::DecodedFloat;
 
 use crate::ast::{BinaryOp, CastKind, UnaryOp};
 use crate::span::Span;
-use crate::types::{EnumId, StructId, Type, TypeRegistry, VecId};
+use crate::types::{EnumId, ListId, StructId, Type, TypeRegistry, VecId};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct FuncId(pub usize);
@@ -38,6 +38,7 @@ pub struct TypedVar {
     pub is_var: bool,
     pub is_param: bool,
     pub is_move_param: bool,
+    pub is_borrowed_ptr: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -64,6 +65,10 @@ pub enum TypedPlaceStep {
     DynamicIndex {
         index: Box<TypedExpr>,
         len: u32,
+        elem_width_trits: u32,
+    },
+    ListDynamicIndex {
+        index: Box<TypedExpr>,
         elem_width_trits: u32,
     },
 }
@@ -115,6 +120,12 @@ pub enum TypedStmt {
         body: TypedBlock,
     },
     Loop {
+        body: TypedBlock,
+    },
+    For {
+        var_id: VarId,
+        is_var: bool,
+        iter: TypedExpr,
         body: TypedBlock,
     },
     Unsafe(TypedBlock),
@@ -172,8 +183,59 @@ pub struct TypedExpr {
     pub span: Span,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum StringOp {
+    Len,
+    Cap,
+    IsEmpty,
+    DataAddr,
+    ByteAt,
+    Concat,
+    Clone,
+    FromRawParts,
+    Format,
+    Eq,
+    Ne,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ListOp {
+    New,
+    WithCapacity,
+    Len,
+    Cap,
+    IsEmpty,
+    DataAddr,
+    Push,
+    TryPush,
+    Pop,
+    Clear,
+    Sum,
+}
+
 #[derive(Clone, Debug)]
 pub enum TypedExprKind {
+    Try {
+        expr: Box<TypedExpr>,
+        result_enum: EnumId,
+        ok_ty: Type,
+        err_ty: Type,
+    },
+    StringLit(Vec<u8>),
+    StringOp {
+        op: StringOp,
+        args: Vec<TypedExpr>,
+    },
+    ListOp {
+        op: ListOp,
+        list_id: ListId,
+        args: Vec<TypedExpr>,
+    },
+    ListIndex {
+        target: Box<TypedExpr>,
+        index: Box<TypedExpr>,
+        elem_width_trits: u32,
+    },
     IntConst(i64),
     TritConst(i8),
     BoolConst(bool),

@@ -164,6 +164,36 @@ pub enum MirAsmPart {
 
 #[derive(Clone, Debug)]
 pub enum MirStmt {
+    ConstString {
+        dst: Place,
+        bytes: Vec<u8>,
+    },
+    SysMemMap {
+        sys_buf: Place,
+        dst_addr: Place,
+        dst_status: Place,
+        len_trits: Place,
+    },
+    SysMemUnmap {
+        sys_buf: Place,
+        addr: Place,
+        len_trits: Place,
+    },
+    CopyDynamic {
+        dst_addr: Place,
+        src_addr: Place,
+        len_trits: Place,
+    },
+    DynamicBoundsCheck {
+        index: Place,
+        len: Place,
+    },
+    DynamicIndexAddr {
+        dst_ptr: Place,
+        data_addr: Place,
+        index: Place,
+        stride_trits: u32,
+    },
     LifetimeStart(LocalId),
     AddrOf {
         dst: Place,
@@ -296,6 +326,12 @@ pub enum MirStmt {
         src: Place,
         elem_ty: Type,
         len: u32,
+    },
+    ListSum {
+        dst: Place,
+        data_addr: Place,
+        len: Place,
+        elem_ty: Type,
     },
     VecDot {
         dst: Place,

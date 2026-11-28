@@ -6,6 +6,16 @@ use btvm::btf::FloatFormat;
 use btvm::core::{h_bound, Width, H};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ListId(pub usize);
+
+#[derive(Clone, Debug)]
+pub struct ListDef {
+    pub id: ListId,
+    pub elem: Type,
+    pub elem_width_trits: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct StructId(pub usize);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -31,6 +41,8 @@ pub enum Type {
     Enum(EnumId),
     Vec(VecId),
     Ptr(PtrId),
+    String,
+    List(ListId),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -92,8 +104,13 @@ pub struct EnumDef {
     pub variants: Vec<EnumVariantDef>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct TypeRegistry {
+    pub error_struct: StructId,
+    pub lists: Vec<ListDef>,
+    list_intern: HashMap<Type, ListId>,
+    result_intern: HashMap<(Type, Type), EnumId>,
+    result_meta: HashMap<EnumId, (Type, Type)>,
     pub structs: Vec<StructDef>,
     pub enums: Vec<EnumDef>,
     pub vecs: Vec<VecDef>,
@@ -102,9 +119,110 @@ pub struct TypeRegistry {
     ptr_intern: HashMap<(Type, bool, bool), PtrId>,
 }
 
+impl Default for TypeRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TypeRegistry {
     pub fn new() -> Self {
-        Self::default()
+        let id = StructId(0);
+        Self {
+            error_struct: id,
+            structs: vec![StructDef {
+                id,
+                owner_mod: usize::MAX,
+                is_pub: true,
+                name: "Error".into(),
+                fields: vec![FieldDef {
+                    is_pub: true,
+                    name: "code".into(),
+                    ty: Type::I27,
+                    is_var: false,
+                    offset_trits: 0,
+                    width_trits: 27,
+                }],
+                width_trits: 27,
+                drop_fn: None,
+            }],
+            lists: vec![],
+            enums: vec![],
+            vecs: vec![],
+            ptrs: vec![],
+            list_intern: HashMap::new(),
+            vec_intern: HashMap::new(),
+            ptr_intern: HashMap::new(),
+            result_intern: HashMap::new(),
+            result_meta: HashMap::new(),
+        }
+    }
+
+    pub fn intern_list(&mut self, elem: Type) -> ListId {
+        if let Some(id) = self.list_intern.get(&elem) {
+            return *id;
+        }
+        let id = ListId(self.lists.len());
+        self.lists.push(ListDef {
+            id,
+            elem,
+            elem_width_trits: self.width_trits(elem),
+        });
+        self.list_intern.insert(elem, id);
+        id
+    }
+    pub fn intern_list_checked(&mut self, elem: Type) -> Result<ListId, String> {
+        if self.width_trits(elem) == 0 {
+            return Err("list element type cannot have zero width".into());
+        }
+        Ok(self.intern_list(elem))
+    }
+    pub fn result_types(&self, id: EnumId) -> Option<(Type, Type)> {
+        self.result_meta.get(&id).copied()
+    }
+    pub fn intern_result(&mut self, ok: Type, err: Type) -> EnumId {
+        if let Some(id) = self.result_intern.get(&(ok, err)) {
+            return *id;
+        }
+        let id = EnumId(self.enums.len());
+        let variants = [("Ok", "value", -1, ok), ("Err", "error", 0, err)]
+            .into_iter()
+            .map(|(name, field, tag_value, ty)| {
+                let width = self.width_trits(ty);
+                EnumVariantDef {
+                    name: name.into(),
+                    tag_value,
+                    payload_width_trits: width,
+                    fields: if ty == Type::Unit {
+                        vec![]
+                    } else {
+                        vec![FieldDef {
+                            is_pub: true,
+                            name: field.into(),
+                            ty,
+                            is_var: false,
+                            offset_trits: 1,
+                            width_trits: width,
+                        }]
+                    },
+                }
+            })
+            .collect();
+        let width = self.width_trits(ok).max(self.width_trits(err));
+        self.enums.push(EnumDef {
+            id,
+            owner_mod: usize::MAX,
+            is_pub: true,
+            name: format!("Result<{}, {}>", self.type_name(ok), self.type_name(err)),
+            tag_ty: Type::Trit,
+            payload_offset_trits: 1,
+            max_payload_width_trits: width,
+            width_trits: width.saturating_add(1),
+            variants,
+        });
+        self.result_intern.insert((ok, err), id);
+        self.result_meta.insert(id, (ok, err));
+        id
     }
 
     pub fn vec_def(&self, id: VecId) -> &VecDef {
@@ -173,6 +291,7 @@ impl TypeRegistry {
 
     pub fn is_move(&self, ty: Type) -> bool {
         match ty {
+            Type::String | Type::List(_) => true,
             Type::Struct(sid) => {
                 let st = &self.structs[sid.0];
                 st.drop_fn.is_some() || st.fields.iter().any(|f| self.is_move(f.ty))
@@ -245,6 +364,7 @@ impl TypeRegistry {
 
     pub fn type_name(&self, ty: Type) -> String {
         match ty {
+            Type::List(id) => format!("list<{}>", self.type_name(self.lists[id.0].elem)),
             Type::Struct(id) => self.structs[id.0].name.clone(),
             Type::Enum(id) => self.enums[id.0].name.clone(),
             Type::Vec(id) => {
@@ -301,6 +421,7 @@ impl Type {
             "i27" => Some(Self::I27),
             "f27" => Some(Self::F27),
             "f54" => Some(Self::F54),
+            "string" => Some(Self::String),
             "unit" => Some(Self::Unit),
             _ => None,
         }
@@ -315,6 +436,8 @@ impl Type {
             Self::I27 => "i27",
             Self::F27 => "f27",
             Self::F54 => "f54",
+            Self::String => "string",
+            Self::List(_) => "<list>",
             Self::Unit => "unit",
             Self::Struct(_) => "<struct>",
             Self::Enum(_) => "<enum>",
@@ -324,7 +447,10 @@ impl Type {
     }
 
     pub const fn is_composite(self) -> bool {
-        matches!(self, Self::Struct(_) | Self::Enum(_) | Self::Vec(_))
+        matches!(
+            self,
+            Self::String | Self::List(_) | Self::Struct(_) | Self::Enum(_) | Self::Vec(_)
+        )
     }
 
     /// Fixed scalar width in Trits (`0` for `Unit`; composites require `TypeRegistry::width_trits`).
@@ -335,6 +461,7 @@ impl Type {
             Self::I9 => 9,
             Self::I27 | Self::F27 | Self::Ptr(_) => 27,
             Self::F54 => 54,
+            Self::String | Self::List(_) => 81,
             Self::Unit => 0,
             Self::Struct(_) | Self::Enum(_) | Self::Vec(_) => 0,
         }

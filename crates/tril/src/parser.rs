@@ -661,6 +661,7 @@ impl Parser {
                 stmts.last(),
                 Some(
                     Stmt::If { .. }
+                        | Stmt::For { .. }
                         | Stmt::While { .. }
                         | Stmt::Loop { .. }
                         | Stmt::Unsafe { .. }
@@ -685,6 +686,26 @@ impl Parser {
             }
             TokenKind::Kw(Kw::Func) => Ok(Stmt::LocalFunc(self.parse_func(false, false, None)?)),
             TokenKind::Kw(Kw::If) => self.parse_if_stmt(),
+            TokenKind::Kw(Kw::For) => {
+                let start = self.advance().span;
+                let is_var = self.peek().kind == TokenKind::Kw(Kw::Var);
+                if is_var {
+                    self.advance();
+                }
+                let (var_name, _) = self.expect_ident("expected loop variable")?;
+                self.expect(TokenKind::Kw(Kw::In), "expected 'in'")?;
+                let iter = self.parse_expr(true)?;
+                self.skip_newlines();
+                let body = self.parse_block()?;
+                let span = start.merge(body.span);
+                Ok(Stmt::For {
+                    is_var,
+                    var_name,
+                    iter,
+                    body,
+                    span,
+                })
+            }
             TokenKind::Kw(Kw::While) => self.parse_while_stmt(),
             TokenKind::Kw(Kw::Loop) => self.parse_loop_stmt(),
             TokenKind::Kw(Kw::Unsafe) => {
@@ -913,7 +934,10 @@ impl Parser {
         match tok.kind {
             TokenKind::Ident(name) if name == "_" => Ok(Pattern::Wildcard(tok.span)),
             TokenKind::Ident(name) => {
-                if self.peek().kind == TokenKind::Dot {
+                if self.peek().kind == TokenKind::Dot
+                    || matches!(name.as_str(), "Ok" | "Err")
+                        && self.peek().kind == TokenKind::LParen
+                {
                     let mut path = vec![name];
                     let mut end_span = tok.span;
                     while self.peek().kind == TokenKind::Dot {
@@ -1514,6 +1538,22 @@ impl Parser {
                             },
                             span,
                         };
+                    } else if !generics.is_empty() && self.peek().kind == TokenKind::Dot {
+                        let span = expr.span.merge(mspan);
+                        let member_expr = Expr {
+                            kind: ExprKind::MemberAccess {
+                                target: Box::new(expr),
+                                member,
+                            },
+                            span,
+                        };
+                        expr = Expr {
+                            kind: ExprKind::GenericInst {
+                                target: Box::new(member_expr),
+                                generics,
+                            },
+                            span: span.merge(self.tokens[self.pos - 1].span),
+                        };
                     } else if generics.is_empty() {
                         let span = expr.span.merge(mspan);
                         expr = Expr {
@@ -1555,6 +1595,13 @@ impl Parser {
                         span,
                     };
                 }
+                TokenKind::Question => {
+                    let span = expr.span.merge(self.advance().span);
+                    expr = Expr {
+                        kind: ExprKind::Try(Box::new(expr)),
+                        span,
+                    };
+                }
                 TokenKind::Lt if self.looks_like_generic_call_or_member() => {
                     let generics = self.try_parse_generic_args();
                     if self.peek().kind == TokenKind::LParen {
@@ -1565,6 +1612,15 @@ impl Parser {
                                 callee: Box::new(expr),
                                 generics,
                                 args,
+                            },
+                            span,
+                        };
+                    } else if self.peek().kind == TokenKind::Dot {
+                        let span = expr.span.merge(self.tokens[self.pos - 1].span);
+                        expr = Expr {
+                            kind: ExprKind::GenericInst {
+                                target: Box::new(expr),
+                                generics,
                             },
                             span,
                         };
@@ -1762,6 +1818,7 @@ fn stmt_span(s: &Stmt) -> Span {
         Stmt::LocalFunc(f) => f.span,
         Stmt::Assign { span, .. }
         | Stmt::If { span, .. }
+        | Stmt::For { span, .. }
         | Stmt::While { span, .. }
         | Stmt::Loop { span, .. }
         | Stmt::Unsafe { span, .. }
