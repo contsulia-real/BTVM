@@ -18,7 +18,9 @@ pub(super) struct ImplTable<'ast> {
     extensions: Vec<(ModuleId, &'ast ExtendDecl)>,
     resolved: HashMap<(Type, IfaceId), (ModuleId, bool, Vec<FuncSig>)>,
     generic_methods: HashMap<(Type, IfaceId, usize), MethodTemplate<'ast>>,
+    resolving: HashSet<Type>,
     checked: HashSet<Type>,
+    applied_extensions: HashSet<(Type, usize)>,
     pub(super) pending_types: Vec<(Type, Span)>,
     bounds: Vec<(Type, TypeRef, ModuleId, SubstEnv)>,
 }
@@ -156,7 +158,7 @@ impl<'ast> Checker<'ast> {
         depth: usize,
         span: Span,
     ) -> Result<(), CompileError> {
-        if !self.impls.checked.insert(ty) {
+        if self.impls.checked.contains(&ty) || !self.impls.resolving.insert(ty) {
             return Ok(());
         }
         if depth >= MAX_MONO_DEPTH {
@@ -200,67 +202,90 @@ impl<'ast> Checker<'ast> {
                 self.register_impl(ty, iface, mid, None, true, &env, scopes, depth, tr.span)?;
             }
         }
-        for i in 0..self.impls.extensions.len() {
-            let (mid, decl) = self.impls.extensions[i];
-            let mut env = SubstEnv::empty();
-            if unify_type_ref(
-                &decl.target,
-                ty,
-                mid,
-                scopes,
-                &decl.generics,
-                &mut env,
-                &mut HashSet::new(),
-                self,
-                false,
-                decl.span,
-            )
-            .is_err()
-            {
-                continue;
-            }
-            for param in &decl.generics {
-                let (name, span) = generic_param_name(param);
-                if !env.types.contains_key(name) && !env.consts.contains_key(name) {
-                    return Err(CompileError::new(
-                        span,
-                        format!("unconstrained extend parameter '{name}'"),
-                    ));
+        loop {
+            let mut changed = false;
+            for i in 0..self.impls.extensions.len() {
+                if !self.impls.applied_extensions.contains(&(ty, i))
+                    && self.try_apply_extension(ty, i, scopes, depth)?
+                {
+                    self.impls.applied_extensions.insert((ty, i));
+                    changed = true;
                 }
             }
-            let mut applies = true;
-            for param in &decl.generics {
-                if let GenericParam::Type { name, bounds, .. } = param {
-                    for bound in bounds {
-                        let needed = resolve_iface(bound, mid, scopes, self, &env, depth + 1)?;
-                        let inner = env.types[name];
-                        self.ensure_impls(inner, scopes, depth + 1, bound.span)?;
-                        applies &= self
-                            .impls
-                            .resolved
-                            .get(&(inner, needed))
-                            .is_some_and(|(owner, public, _)| *public || *owner == mid);
+            if !changed {
+                break;
+            }
+        }
+        self.impls.resolving.remove(&ty);
+        self.impls.checked.insert(ty);
+        Ok(())
+    }
+
+    fn try_apply_extension(
+        &mut self,
+        ty: Type,
+        index: usize,
+        scopes: &[ModScope],
+        depth: usize,
+    ) -> Result<bool, CompileError> {
+        let (mid, decl) = self.impls.extensions[index];
+        let mut env = SubstEnv::empty();
+        if unify_type_ref(
+            &decl.target,
+            ty,
+            mid,
+            scopes,
+            &decl.generics,
+            &mut env,
+            &mut HashSet::new(),
+            self,
+            false,
+            decl.span,
+        )
+        .is_err()
+        {
+            return Ok(false);
+        }
+        for param in &decl.generics {
+            let (name, span) = generic_param_name(param);
+            if !env.types.contains_key(name) && !env.consts.contains_key(name) {
+                return Err(CompileError::new(
+                    span,
+                    format!("unconstrained extend parameter '{name}'"),
+                ));
+            }
+        }
+        for param in &decl.generics {
+            if let GenericParam::Type { name, bounds, .. } = param {
+                for bound in bounds {
+                    let needed = resolve_iface(bound, mid, scopes, self, &env, depth + 1)?;
+                    let inner = env.types[name];
+                    self.ensure_impls(inner, scopes, depth + 1, bound.span)?;
+                    if !self
+                        .impls
+                        .resolved
+                        .get(&(inner, needed))
+                        .is_some_and(|(owner, public, _)| *public || *owner == mid)
+                    {
+                        return Ok(false);
                     }
                 }
             }
-            if !applies {
-                continue;
-            }
-            env.types.insert("Self".into(), ty);
-            let iface = resolve_iface(&decl.iface, mid, scopes, self, &env, depth + 1)?;
-            self.register_impl(
-                ty,
-                iface,
-                mid,
-                Some(&decl.methods),
-                decl.is_pub,
-                &env,
-                scopes,
-                depth,
-                decl.span,
-            )?;
         }
-        Ok(())
+        env.types.insert("Self".into(), ty);
+        let iface = resolve_iface(&decl.iface, mid, scopes, self, &env, depth + 1)?;
+        self.register_impl(
+            ty,
+            iface,
+            mid,
+            Some(&decl.methods),
+            decl.is_pub,
+            &env,
+            scopes,
+            depth,
+            decl.span,
+        )?;
+        Ok(true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -428,6 +453,13 @@ impl<'ast> Checker<'ast> {
                         )
                     })?
             };
+            if matches!(ty, Type::Struct(id) if self.types.structs[id.0].drop_fn == Some(sig.id.0))
+            {
+                return Err(CompileError::new(
+                    span,
+                    "cannot bind RAII destructor 'drop' as an interface method",
+                ));
+            }
             let self_mode = required.self_mode.map(|sp| match sp {
                 SelfParam::Val => ParamMode::Val,
                 SelfParam::Var => ParamMode::Var,

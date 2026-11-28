@@ -52,6 +52,66 @@ fn mutable_view_dispatch_and_widening() {
 }
 
 #[test]
+fn dynamic_var_argument_preserves_preceding_values() {
+    execute(
+        "
+        interface Changer {
+            func change(self, var x: i27) -> i27
+            func first(self, a: i27, b: i27) -> i27
+        }
+        extend i27: Changer {
+            func change(self, var x: i27) -> i27 { x = self; return x }
+            func first(self, a: i27, b: i27) -> i27 { return a }
+        }
+        func first(a: i27, b: i27) -> i27 { return a }
+        func main() -> i27 {
+            val n: i27 = 9
+            val view = n as Changer
+            var x: i27 = 2
+            val a = first(x, view.change(x))
+            var y: i27 = 3
+            val b = view.first(y, view.change(y))
+            return a * 1000 + b * 100 + x * 10 + y
+        }",
+        2399,
+    );
+}
+
+#[test]
+fn dynamic_receiver_is_evaluated_before_argument_rebinds_it() {
+    execute(
+        "
+        interface Reader { func read(self, n: i27) -> i27 }
+        extend i27: Reader { func read(self, n: i27) -> i27 { return self + n } }
+        val REPLACEMENT: i27 = 9
+        func rebind(var v: Reader) -> i27 { v = REPLACEMENT as Reader; return 1 }
+        func main() -> i27 {
+            val original: i27 = 4
+            var v = original as Reader
+            val result = v.read(rebind(v))
+            return result * 10 + v.read(0)
+        }",
+        59,
+    );
+}
+
+#[test]
+fn infix_method_dispatches_through_interface_view() {
+    execute(
+        "
+        interface Combine { func combine(self, b: i27) -> i27 }
+        extend i27: Combine { func combine(self, b: i27) -> i27 { return self * 10 + b } }
+        func main() -> i27 {
+            val n: i27 = 4
+            val a = n as Combine
+            val b: i27 = 2
+            return a combine b
+        }",
+        42,
+    );
+}
+
+#[test]
 fn error_conversion_only_on_error_edge() {
     execute(
         "

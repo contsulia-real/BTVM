@@ -2176,6 +2176,14 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    fn argument_may_mutate_place(&self, arg: &TypedExpr, is_var: bool, place: Place) -> bool {
+        (is_var
+            && self
+                .try_expr_place(arg)
+                .is_none_or(|p| self.places_may_alias(p, place)))
+            || self.expr_may_mutate_place(arg, place)
+    }
+
     fn expr_may_mutate_place(&self, expr: &TypedExpr, place: Place) -> bool {
         if self.place_is_immutable(place) {
             return false;
@@ -2271,23 +2279,16 @@ impl<'a> LowerCtx<'a> {
                     return true;
                 }
                 let callee_params = &self.func_ios[func.0].params;
-                for (arg, (_, is_var, _)) in args.iter().zip(callee_params) {
-                    if *is_var {
-                        if let Some(ap) = self.try_expr_place(arg) {
-                            if self.places_may_alias(ap, place) {
-                                return true;
-                            }
-                        } else {
-                            return true;
-                        }
-                    }
-                    if self.expr_may_mutate_place(arg, place) {
-                        return true;
-                    }
-                }
-                false
+                args.iter().zip(callee_params).any(|(arg, (_, is_var, _))| {
+                    self.argument_may_mutate_place(arg, *is_var, place)
+                })
             }
-            TypedExprKind::IfaceCall { receiver, args, .. } => {
+            TypedExprKind::IfaceCall {
+                receiver,
+                iface_id,
+                method_idx,
+                args,
+            } => {
                 if matches!(
                     place.root,
                     PlaceRoot::Global(_)
@@ -2297,15 +2298,15 @@ impl<'a> LowerCtx<'a> {
                 ) {
                     return true;
                 }
-                if self.expr_may_mutate_place(receiver, place) {
-                    return true;
-                }
-                for a in args {
-                    if self.expr_may_mutate_place(a, place) {
-                        return true;
-                    }
-                }
-                false
+                let params = &self.types.ifaces[iface_id.0].methods[*method_idx].params;
+                self.expr_may_mutate_place(receiver, place)
+                    || args.iter().zip(params).any(|(arg, (mode, _))| {
+                        self.argument_may_mutate_place(
+                            arg,
+                            *mode == crate::ast::ParamMode::Var,
+                            place,
+                        )
+                    })
             }
             TypedExprKind::IfExpr {
                 cond,
@@ -3614,18 +3615,33 @@ impl<'a> LowerCtx<'a> {
                 args,
             } => {
                 let layout = compute_iface_call_layout(self.types, *iface_id, *method_idx);
-                let recv_p = self.lower_expr(receiver, None);
+                let mut recv_p = self.lower_expr(receiver, None);
                 if self.terminated {
                     return self.alloc_dst(dst, expr.ty);
+                }
+                let params = &self.types.ifaces[iface_id.0].methods[*method_idx].params;
+                if !self.is_temp_place(recv_p)
+                    && args.iter().zip(params).any(|(arg, (mode, _))| {
+                        self.argument_may_mutate_place(
+                            arg,
+                            *mode == crate::ast::ParamMode::Var,
+                            recv_p,
+                        )
+                    })
+                {
+                    let snapshot = self.new_temp(receiver.ty);
+                    self.emit(MirStmt::Copy {
+                        dst: snapshot,
+                        src: recv_p,
+                    });
+                    recv_p = snapshot;
                 }
                 let pg = self.begin_partial_group();
                 let mut completed = true;
                 let mut arg_entries: Vec<(Place, bool)> = Vec::with_capacity(args.len());
                 for (i, (arg, mp)) in args.iter().zip(&layout.params).enumerate() {
-                    let is_var = self.types.ifaces[iface_id.0].methods[*method_idx].params[i].0
-                        == crate::ast::ParamMode::Var;
-                    let is_move = self.types.ifaces[iface_id.0].methods[*method_idx].params[i].0
-                        == crate::ast::ParamMode::Move;
+                    let is_var = params[i].0 == crate::ast::ParamMode::Var;
+                    let is_move = params[i].0 == crate::ast::ParamMode::Move;
                     let is_indirect = mp.is_indirect;
                     let mut p = if is_var {
                         self.lower_expr_addr_place(arg)

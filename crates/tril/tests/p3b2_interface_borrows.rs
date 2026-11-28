@@ -14,6 +14,136 @@ fn program(body: &str) -> String {
     format!("{DECLS}\nfunc main() -> i27 {{\n{body}\n}}")
 }
 
+fn check_view_case(decls: &str, body: &str, diagnostic: Option<&str>) {
+    let src = format!("{DECLS}\n{decls}\nfunc main() -> i27 {{\n{body}\n}}");
+    let result = tril::check(&src);
+    match diagnostic {
+        Some(message) => {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(message), "{error}\n{src}");
+        }
+        None => {
+            result.unwrap_or_else(|error| panic!("{error}\n{src}"));
+        }
+    }
+}
+
+#[test]
+fn dynamic_mutable_receivers_check_stored_argument_lifetimes() {
+    let decls = "
+        interface Sink { func set(var self, v: View) -> unit }
+        struct Slot: Sink {
+            var v: View
+            func set(var self, v: View) -> unit { self.v = v }
+        }";
+    check_view_case(
+        decls,
+        "val a = Number { n: 0 }; var slot = Slot { v: a as View };
+         val sink = slot as var Sink;
+         if true { val local = Number { n: 1 }; sink.set(local as View) }; return 0",
+        Some("escapes"),
+    );
+    check_view_case(
+        &format!(
+            "{decls}\nextend Slot: View {{ func read(self) -> i27 {{ return self.v.read() }} }}"
+        ),
+        "val a = Number { n: 0 }; var slot = Slot { v: a as View };
+         (slot as var Sink).set(slot as View); return 0",
+        Some("borrow"),
+    );
+    check_view_case(
+        &format!(
+            "{decls}\nfunc write(sink: var Sink) -> unit {{
+                    val local = Number {{ n: 1 }}; sink.set(local as View) }}"
+        ),
+        "return 0",
+        Some("escapes"),
+    );
+    check_view_case(
+        decls,
+        "var a = Number { n: 0 }; var b = Number { n: 1 };
+         var slot = Slot { v: a as View };
+         if true { val sink = slot as var Sink; sink.set(b as View) };
+         b.n = 2; return slot.v.read()",
+        Some("borrow"),
+    );
+    check_view_case(
+        decls,
+        "var a = Number { n: 0 }; val b = Number { n: 1 };
+         var slot = Slot { v: a as View };
+         if true { val sink = slot as var Sink; sink.set(b as View) };
+         return slot.v.read()",
+        None,
+    );
+}
+
+#[test]
+fn parameter_slots_and_incoming_views_have_distinct_lifetimes() {
+    let read = "interface Read { func get(self) -> i27 }
+                extend Holder: Read { func get(self) -> i27 { return self.v.read() } }";
+    for helper in [
+        "func bad(move h: Holder) -> Read { return h as Read }",
+        "func bad(var h: Holder) -> Read { return h as Read }",
+        "func put(var out: View) -> unit { val a = Number { n: 1 }; out = a as View }",
+    ] {
+        check_view_case(&format!("{read}\n{helper}"), "return 0", Some("escapes"));
+    }
+    check_view_case(
+        "func inner(h: Holder) -> View { return h.v }
+         func forward(v: View) -> View { return v }
+         func put(var out: View, v: View) -> unit { out = v }",
+        "val a = Number { n: 1 }; val b = Number { n: 2 }; var out = a as View;
+         put(out, b as View); return forward(inner(Holder { v: out })).read()",
+        None,
+    );
+}
+
+#[test]
+fn mutable_view_reborrows_protect_the_source_until_release() {
+    let counter = "
+        interface Counter {
+            func read(self) -> i27
+            func bump(var self, n: i27) -> unit
+        }
+        extend Number: Counter {
+            func read(self) -> i27 { return self.n }
+            func bump(var self, n: i27) -> unit { self.n += n }
+        }";
+    let setup = "var x = Number { n: 0 }; var m = x as var Counter;";
+    for body in [
+        "val ro = m as Counter; m.bump(1); return ro.read()",
+        "val ro = [m as Counter]; m.bump(1); return ro[0].read()",
+        "val other = m; m.bump(1); return other.read()",
+        "val other = m as var Counter; return m.read()",
+    ] {
+        check_view_case(counter, &format!("{setup}\n{body}"), Some("borrow"));
+    }
+    for body in [
+        "if true { val ro = m as Counter; ro.read() }; m.bump(1); return m.read()",
+        "val y = Number { n: 3 }; var ro = m as Counter; ro = y as Counter;
+         m.bump(1); return ro.read()",
+        "val other = m; other.bump(1); return other.read()",
+    ] {
+        check_view_case(counter, &format!("{setup}\n{body}"), None);
+    }
+}
+
+#[test]
+fn replacing_one_view_field_releases_only_its_previous_borrow() {
+    let pair = "struct Pair { var v: View, var w: View }";
+    let setup = "var a = Number { n: 1 }; var b = Number { n: 2 };
+                 var c = Number { n: 3 };
+                 var h = Pair { v: a as View, w: c as View }; h.v = b as View;";
+    check_view_case(pair, &format!("{setup} a.n = 2; return h.w.read()"), None);
+    for mutation in ["b.n = 4", "c.n = 4"] {
+        check_view_case(
+            pair,
+            &format!("{setup} {mutation}; return 0"),
+            Some("borrow"),
+        );
+    }
+}
+
 #[test]
 fn lexical_views_follow_calls_aggregate_stores_branches_and_loops() {
     for body in [
@@ -103,4 +233,69 @@ fn lexical_views_allow_global_and_param_returns_and_reject_invalid_mutability() 
         mut_call_err.contains("mutable interface view"),
         "{mut_call_err}"
     );
+}
+
+#[test]
+fn returned_global_views_conflict_with_direct_and_transitive_accesses() {
+    let globals = "
+        var MUT_G: Number = Number { n: 1 }
+        val IMM_G: Number = Number { n: 9 }
+        func mutate() -> unit { MUT_G.n = 2 }
+        func indirect() -> unit { mutate() }
+        func get_mut() -> var View { return MUT_G as var View }
+        func get_imm() -> View { return IMM_G as View }
+        func get_g() -> View { val v = MUT_G as View; return v }
+    ";
+    for (body, ok) in [
+        ("val v = get_g(); MUT_G.n = 2; return v.read()", false),
+        ("val v = get_g(); indirect(); return v.read()", false),
+        ("val v = get_mut(); return MUT_G.n", false),
+        ("change(MUT_G, get_g()); return 0", false),
+        ("val v = get_imm(); indirect(); return v.read()", true),
+        (
+            "var v = get_g(); v = get_imm(); indirect(); return v.read()",
+            true,
+        ),
+        ("val v = get_g(); return MUT_G.n + v.read()", true),
+    ] {
+        // The producer and mutating callees are declared after the caller.
+        let src = format!("{DECLS}\nfunc main() -> i27 {{ {body} }}\n{globals}");
+        let result = tril::check(&src);
+        if ok {
+            result.unwrap_or_else(|err| panic!("{body}\n{err}"));
+        } else {
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.contains("borrow") && err.contains("MUT_G"),
+                "{body}\n{err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn returned_global_views_flow_through_recursive_and_dynamic_calls() {
+    let src = format!(
+        "{DECLS}
+        var MUT_G: Number = Number {{ n: 1 }}
+        interface Source {{ func get(self) -> View }}
+        struct Reader: Source {{
+            val flag: bool
+            func get(self) -> View {{ return relay(self.flag) }}
+        }}
+        func main() -> i27 {{
+            val r = Reader {{ flag: true }}
+            val s = r as Source
+            val v = s.get()
+            MUT_G.n = 2
+            return v.read()
+        }}
+        func relay(b: bool) -> View {{ return next(b) }}
+        func next(b: bool) -> View {{
+            if b {{ return MUT_G as View }}
+            return relay(true)
+        }}"
+    );
+    let err = tril::check(&src).unwrap_err().to_string();
+    assert!(err.contains("borrow") && err.contains("MUT_G"), "{err}");
 }

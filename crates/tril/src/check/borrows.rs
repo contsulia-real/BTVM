@@ -7,14 +7,15 @@ type Origins = Vec<BorrowOrigin>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct BorrowOrigin {
     // Incoming views and expression temporaries have no concrete root in this frame.
-    path: Option<PlacePath>,
-    exclusive: bool,
-    min_depth: usize,
+    pub(super) path: Option<PlacePath>,
+    pub(super) from_call: Option<BorrowCall>,
+    pub(super) exclusive: bool,
+    pub(super) min_depth: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct BorrowFacts {
-    pub(super) var_borrows: HashMap<Root, Origins>,
+    pub(super) var_borrows: HashMap<PlacePath, Origins>,
 }
 
 #[derive(Default)]
@@ -22,7 +23,8 @@ pub(super) struct ExprBorrows {
     pub(super) iter_sources: HashMap<VarId, Root>,
     pub(super) var_scope_depth: HashMap<VarId, usize>,
     // Snapshot each child at evaluation time. A later argument or branch can change its source.
-    last_borrows: HashMap<(usize, usize), Origins>,
+    pub(super) returned_globals: Vec<global_views::GlobalSource>,
+    last_borrows: HashMap<(usize, usize, Type), Origins>,
 }
 
 fn union_into(dest: &mut Origins, sources: impl IntoIterator<Item = BorrowOrigin>) {
@@ -40,10 +42,10 @@ impl InitState {
         }
         let mut facts = BorrowFacts::default();
         for state in [self, other] {
-            for (&root, origins) in &state.borrows.var_borrows {
-                if root.1 || state.may_live.contains(&root.0) {
+            for (path, origins) in &state.borrows.var_borrows {
+                if path.root.1 || state.may_live.contains(&path.root.0) {
                     union_into(
-                        facts.var_borrows.entry(root).or_default(),
+                        facts.var_borrows.entry(path.clone()).or_default(),
                         origins.iter().cloned(),
                     );
                 }
@@ -56,14 +58,13 @@ impl InitState {
 impl FnChecker<'_, '_> {
     pub(super) fn register_param_borrows(&mut self, id: VarId, ty: Type) {
         let view = self.checker.types.contains_iface_view(ty);
-        self.expr_borrows
-            .var_scope_depth
-            .insert(id, if view { 1 } else { 2 });
+        self.expr_borrows.var_scope_depth.insert(id, 2);
         if view {
             Rc::make_mut(&mut self.init.borrows).var_borrows.insert(
-                (id, false),
+                (id, false).into(),
                 vec![BorrowOrigin {
                     path: None,
+                    from_call: None,
                     exclusive: false,
                     min_depth: 1,
                 }],
@@ -76,17 +77,26 @@ impl FnChecker<'_, '_> {
             for var in scope.values() {
                 Rc::make_mut(&mut self.init.borrows)
                     .var_borrows
-                    .remove(&(var.id, false));
+                    .retain(|path, _| path.root != (var.id, false));
             }
         }
     }
 
     /// Keep evaluated arguments and aggregate elements borrowed during evaluation of their siblings.
     pub(super) fn hold_expr_borrows(&mut self, expr: &TypedExpr) {
-        for origin in self.expr_origins(expr) {
-            if let Some(path) = origin.path {
+        self.hold_origins(&self.expr_origins(expr));
+    }
+
+    pub(super) fn hold_origins(&mut self, origins: &[BorrowOrigin]) {
+        for origin in origins {
+            let source = origin
+                .path
+                .clone()
+                .map(ActiveSource::Place)
+                .or_else(|| origin.from_call.map(ActiveSource::Returned));
+            if let Some(source) = source {
                 self.active_borrows.push(ActiveBorrow {
-                    path,
+                    source,
                     exclusive: origin.exclusive,
                     reason: "earlier interface view",
                 });
@@ -116,7 +126,9 @@ impl FnChecker<'_, '_> {
                     if other_idx == idx {
                         continue;
                     }
-                    if self.expr_origins(other).iter().any(|origin| {
+                    let other_origins = self.expr_origins(other);
+                    self.check_returned_argument_alias(place, *mode, &other_origins, span);
+                    if other_origins.iter().any(|origin| {
                         (origin.exclusive || *mode != ParamMode::Val)
                             && origin
                                 .path
@@ -139,8 +151,8 @@ impl FnChecker<'_, '_> {
                     union_into(&mut origins, self.expr_origins(other));
                 }
             }
-            let root = self.extract_path_from_typed_expr(arg).map(|p| p.root);
-            self.store_origins(root, true, origins, span)?;
+            let path = self.extract_path_from_typed_expr(arg);
+            self.store_origins(path, true, origins, span)?;
         }
         Ok(())
     }
@@ -160,18 +172,76 @@ impl FnChecker<'_, '_> {
         span: Span,
         action: &str,
     ) -> Result<(), CompileError> {
-        for (&(id, global), origins) in &self.init.borrows.var_borrows {
-            if !global && !self.init.may_live.contains(&id) {
-                continue;
+        if self.live_view_origins().any(|origin| {
+            (exclusive || origin.exclusive)
+                && origin.path.as_ref().is_some_and(|p| paths_overlap(p, path))
+        }) {
+            return Err(CompileError::new(
+                span,
+                format!("cannot {action} place while borrowed by a live interface view"),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn live_view_origins(&self) -> impl Iterator<Item = &BorrowOrigin> {
+        let live = &self.init.may_live;
+        self.init
+            .borrows
+            .var_borrows
+            .iter()
+            .filter(move |(p, _)| p.root.1 || live.contains(&p.root.0))
+            .flat_map(|(_, origins)| origins)
+    }
+
+    // Evaluating the receiver copies its descriptor before evaluating the arguments.
+    // Hold its backing places, while allowing the descriptor slot itself to be rebound.
+    pub(super) fn receiver_origins(&self, receiver: &TypedExpr) -> Origins {
+        let mut origins = self.expr_origins(receiver);
+        if let Some(path) = self.extract_path_from_typed_expr(receiver) {
+            origins.retain(|origin| origin.path.as_ref() != Some(&path));
+        }
+        origins
+    }
+
+    #[inline(never)]
+    pub(super) fn propagate_receiver_borrows(
+        &mut self,
+        receiver: &[BorrowOrigin],
+        recv_path: Option<&PlacePath>,
+        mut_self: bool,
+        args: &[TypedExpr],
+        span: Span,
+    ) -> Result<(), CompileError> {
+        let mut stored = Vec::new();
+        for arg in args {
+            for origin in self.expr_origins(arg) {
+                if let Some(p) = &origin.path {
+                    if recv_path
+                        .is_some_and(|r| (mut_self || origin.exclusive) && paths_overlap(r, p))
+                        || receiver.iter().any(|r| {
+                            (mut_self || r.exclusive || origin.exclusive)
+                                && r.path.as_ref().is_some_and(|q| paths_overlap(q, p))
+                        })
+                    {
+                        return Err(CompileError::new(
+                            span,
+                            "argument overlaps borrowed interface receiver",
+                        ));
+                    }
+                }
+                union_into(&mut stored, [origin]);
             }
-            if origins.iter().any(|origin| {
-                (exclusive || origin.exclusive)
-                    && origin.path.as_ref().is_some_and(|p| paths_overlap(p, path))
-            }) {
-                return Err(CompileError::new(
-                    span,
-                    format!("cannot {action} place while borrowed by a live interface view"),
-                ));
+        }
+        if mut_self && !stored.is_empty() {
+            for origin in receiver {
+                if let Some(path) = &origin.path {
+                    self.store_origins(Some(path.clone()), true, stored.clone(), span)?;
+                } else if let Some(call) = origin.from_call {
+                    self.record_returned_global_store(call, &stored, span);
+                } else {
+                    self.validate_escape(&stored, origin.min_depth, span)?;
+                }
             }
         }
         Ok(())
@@ -194,31 +264,71 @@ impl FnChecker<'_, '_> {
 
     fn store_origins(
         &mut self,
-        root: Option<Root>,
-        projected: bool,
+        path: Option<PlacePath>,
+        weak: bool,
         origins: Origins,
         span: Span,
     ) -> Result<(), CompileError> {
-        if let Some((id, false)) = root {
+        let Some(path) = path else {
+            return self.validate_escape(&origins, 0, span);
+        };
+        let mut depth = self.root_depth(path.root);
+        if let (id, false) = path.root {
             if let Some(&source) = self.expr_borrows.iter_sources.get(&id) {
-                self.store_origins(Some(source), true, origins.clone(), span)?;
+                self.store_origins(Some(source.into()), true, origins.clone(), span)?;
+            } else if self.locals[id.0].is_param && self.locals[id.0].is_var {
+                depth = 1;
             }
         }
-        let depth = root.map_or(0, |root| self.root_depth(root));
         self.validate_escape(&origins, depth, span)?;
-        if let Some(root) = root {
-            let map = &mut Rc::make_mut(&mut self.init.borrows).var_borrows;
-            if projected {
-                if !origins.is_empty() {
-                    union_into(map.entry(root).or_default(), origins);
-                }
-            } else if origins.is_empty() {
-                map.remove(&root);
-            } else {
-                map.insert(root, origins);
-            }
+        let map = &mut Rc::make_mut(&mut self.init.borrows).var_borrows;
+        if !weak && !path.steps.contains(&PathStep::DynIndex) {
+            map.retain(|p, _| p.root != path.root || !p.steps.starts_with(&path.steps));
+        }
+        if !origins.is_empty() {
+            union_into(map.entry(path).or_default(), origins);
         }
         Ok(())
+    }
+
+    #[inline(never)]
+    pub(super) fn store_value(
+        &mut self,
+        path: Option<PlacePath>,
+        value: &TypedExpr,
+    ) -> Result<(), CompileError> {
+        let Some(path) = path else {
+            return self.validate_escape(&self.expr_origins(value), 0, value.span);
+        };
+        // Literal fields and vector elements are definite, independent storage locations.
+        match &value.kind {
+            TypedExprKind::StructLit { struct_id, fields } => {
+                self.store_origins(Some(path.clone()), false, Vec::new(), value.span)?;
+                for (offset, field) in fields {
+                    if self.checker.types.contains_iface_view(field.ty) {
+                        let idx = self.checker.types.structs[struct_id.0]
+                            .fields
+                            .iter()
+                            .position(|f| f.offset_trits == *offset)
+                            .expect("typed struct field");
+                        let mut target = path.clone();
+                        target.steps.push(PathStep::Field(idx));
+                        self.store_value(Some(target), field)?;
+                    }
+                }
+                Ok(())
+            }
+            TypedExprKind::VecLit { elems, .. } => {
+                self.store_origins(Some(path.clone()), false, Vec::new(), value.span)?;
+                for (idx, elem) in elems.iter().enumerate() {
+                    let mut target = path.clone();
+                    target.steps.push(PathStep::ConstIndex(idx as u32));
+                    self.store_value(Some(target), elem)?;
+                }
+                Ok(())
+            }
+            _ => self.store_origins(Some(path), false, self.expr_origins(value), value.span),
+        }
     }
 
     #[inline(never)]
@@ -227,21 +337,19 @@ impl FnChecker<'_, '_> {
         for item in &typed {
             match item {
                 TypedStmt::Assign { target, value }
-                    if self.checker.types.contains_iface_view(value.ty) =>
+                    if target.steps.is_empty()
+                        && self.checker.types.contains_iface_view(value.ty) =>
                 {
                     let root = match target.root {
                         TypedPlaceRoot::Var { id, is_global } => Some((id, is_global)),
                         TypedPlaceRoot::Deref(_) => None,
                     };
-                    self.store_origins(
-                        root,
-                        !target.steps.is_empty(),
-                        self.expr_origins(value),
-                        value.span,
-                    )?;
+                    self.store_value(root.map(PlacePath::from), value)?;
                 }
                 TypedStmt::Return { value: Some(value) } => {
-                    self.validate_escape(&self.expr_origins(value), 1, value.span)?;
+                    let origins = self.expr_origins(value);
+                    self.validate_escape(&origins, 1, value.span)?;
+                    self.record_global_return(&origins);
                 }
                 _ => {}
             }
@@ -249,15 +357,24 @@ impl FnChecker<'_, '_> {
         Ok(typed)
     }
 
+    pub(super) fn check_view_copy(&self, expr: &TypedExpr) -> Result<(), CompileError> {
+        if matches!(expr.ty, Type::IfaceView(_, true)) {
+            if let Some(path) = self.extract_path_from_typed_expr(expr) {
+                self.check_exclusive_borrow(&path, expr.span, "copy mutable view")?;
+            }
+        }
+        Ok(())
+    }
+
     /// Look up the child's snapshot before consulting current variable state.
     pub(super) fn expr_origins(&self, expr: &TypedExpr) -> Origins {
         if !self.checker.types.contains_iface_view(expr.ty) {
             return Vec::new();
         }
-        if let Some(origins) = self
-            .expr_borrows
-            .last_borrows
-            .get(&(expr.span.start, expr.span.end))
+        if let Some(origins) =
+            self.expr_borrows
+                .last_borrows
+                .get(&(expr.span.start, expr.span.end, expr.ty))
         {
             return origins.clone();
         }
@@ -268,25 +385,38 @@ impl FnChecker<'_, '_> {
     fn derive_origins(&self, expr: &TypedExpr) -> Origins {
         use TypedExprKind::*;
         let mut origins = Vec::new();
+        if let Some(path) = self
+            .extract_path_from_typed_expr(expr)
+            .or_else(|| match expr.kind {
+                Move { id } => Some((id, false).into()),
+                _ => None,
+            })
+        {
+            for (slot, stored) in &self.init.borrows.var_borrows {
+                if paths_overlap(slot, &path) {
+                    union_into(&mut origins, stored.iter().cloned());
+                }
+            }
+            if matches!(expr.ty, Type::IfaceView(_, true)) {
+                union_into(
+                    &mut origins,
+                    [BorrowOrigin {
+                        min_depth: self.root_depth(path.root),
+                        path: Some(path),
+                        exclusive: true,
+                        from_call: None,
+                    }],
+                );
+            }
+            return origins;
+        }
         let mut add = |e: &TypedExpr| union_into(&mut origins, self.expr_origins(e));
         match &expr.kind {
-            Var { id, is_global } => {
-                return self
-                    .init
-                    .borrows
-                    .var_borrows
-                    .get(&(*id, *is_global))
-                    .cloned()
-                    .unwrap_or_default()
-            }
-            Move { id } => {
-                return self
-                    .init
-                    .borrows
-                    .var_borrows
-                    .get(&(*id, false))
-                    .cloned()
-                    .unwrap_or_default()
+            Cast { expr: source, .. } if matches!(expr.ty, Type::IfaceView(_, false)) => {
+                origins = self.expr_origins(source);
+                for origin in &mut origins {
+                    origin.exclusive = false;
+                }
             }
             MakeIfaceView { expr, is_var, .. } => {
                 add(expr);
@@ -298,6 +428,7 @@ impl FnChecker<'_, '_> {
                     &mut origins,
                     [BorrowOrigin {
                         path,
+                        from_call: None,
                         min_depth,
                         exclusive: *is_var,
                     }],
@@ -339,6 +470,14 @@ impl FnChecker<'_, '_> {
             }
             _ => {}
         }
+        if let Some(call) = BorrowCall::from_expr(expr) {
+            origins.push(BorrowOrigin {
+                path: None,
+                from_call: Some(call),
+                exclusive: !matches!(expr.ty, Type::IfaceView(_, false)),
+                min_depth: 0,
+            });
+        }
         origins
     }
 
@@ -354,6 +493,10 @@ impl FnChecker<'_, '_> {
         let typed = self.type_check_expr(expr, hint, consume, check_borrow);
         self.active_borrows.truncate(saved);
         let typed = typed?;
+        self.record_global_call(&typed);
+        if consume && !matches!(hint, Some(Type::IfaceView(_, false))) {
+            self.check_view_copy(&typed)?;
+        }
         match &typed.kind {
             TypedExprKind::MakeIfaceView {
                 expr: source,
@@ -385,7 +528,7 @@ impl FnChecker<'_, '_> {
                         "cannot grow a list while borrowing its storage",
                     ));
                 }
-                self.store_origins(receiver.map(|p| p.root), true, origins, args[1].span)?;
+                self.store_origins(receiver, true, origins, args[1].span)?;
             }
             TypedExprKind::ListOp {
                 op: ListOp::Clear,
@@ -393,11 +536,7 @@ impl FnChecker<'_, '_> {
                 ..
             } => {
                 if let Some(path) = self.extract_path_from_typed_expr(&args[0]) {
-                    if path.steps.is_empty() {
-                        Rc::make_mut(&mut self.init.borrows)
-                            .var_borrows
-                            .remove(&path.root);
-                    }
+                    self.store_origins(Some(path), false, Vec::new(), typed.span)?;
                 }
             }
             TypedExprKind::Try {
@@ -405,7 +544,9 @@ impl FnChecker<'_, '_> {
                 err_ty,
                 ..
             } if self.checker.types.contains_iface_view(*err_ty) => {
-                self.validate_escape(&self.expr_origins(source), 1, source.span)?;
+                let origins = self.expr_origins(source);
+                self.validate_escape(&origins, 1, source.span)?;
+                self.record_global_return(&origins);
             }
             _ => {}
         }
@@ -413,7 +554,7 @@ impl FnChecker<'_, '_> {
             let origins = self.derive_origins(&typed);
             self.expr_borrows
                 .last_borrows
-                .insert((typed.span.start, typed.span.end), origins);
+                .insert((typed.span.start, typed.span.end, typed.ty), origins);
         }
         Ok(typed)
     }

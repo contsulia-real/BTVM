@@ -6,6 +6,9 @@ use std::rc::Rc;
 mod borrows;
 use borrows::{BorrowFacts, ExprBorrows};
 
+mod global_views;
+use global_views::{BorrowCall, GlobalViewChecks};
+
 mod impls;
 use impls::ImplTable;
 
@@ -44,23 +47,38 @@ struct FuncSig {
 }
 
 #[derive(Clone, Debug)]
+enum ActiveSource {
+    Place(PlacePath),
+    Returned(BorrowCall),
+}
+
+#[derive(Clone, Debug)]
 struct ActiveBorrow {
-    path: PlacePath,
+    source: ActiveSource,
     exclusive: bool,
     reason: &'static str,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum PathStep {
     Field(usize),
     ConstIndex(u32),
     DynIndex,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 struct PlacePath {
     root: (VarId, bool),
     steps: Vec<PathStep>,
+}
+
+impl From<(VarId, bool)> for PlacePath {
+    fn from(root: (VarId, bool)) -> Self {
+        Self {
+            root,
+            steps: Vec::new(),
+        }
+    }
 }
 
 fn paths_overlap(a: &PlacePath, b: &PlacePath) -> bool {
@@ -145,7 +163,7 @@ impl InitState {
     fn retain_below(&mut self, limit: usize) {
         Rc::make_mut(&mut self.borrows)
             .var_borrows
-            .retain(|(id, global), _| *global || id.0 < limit);
+            .retain(|path, _| path.root.1 || path.root.0 .0 < limit);
         self.must.retain(|id| id.0 < limit);
         self.may.retain(|id| id.0 < limit);
         self.must_live.retain(|id| id.0 < limit);
@@ -1572,7 +1590,12 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
         .map(|opt| opt.expect("every declared function checked"))
         .collect();
 
-    verify_global_borrow_exclusivity(&funcs, &checker.globals, &checker.types)?;
+    verify_global_borrow_exclusivity(
+        &funcs,
+        &checker.globals,
+        &checker.types,
+        checker.global_view_checks,
+    )?;
 
     Ok(TypedProgram {
         types: checker.types,
@@ -2894,6 +2917,7 @@ struct Checker<'ast> {
     types: TypeRegistry,
     impls: ImplTable<'ast>,
     global_borrows: Rc<BorrowFacts>,
+    global_view_checks: GlobalViewChecks,
     globals: Vec<TypedGlobal>,
     funcs: Vec<Option<TypedFunc>>,
     methods: HashMap<(Type, String), FuncSig>,
@@ -2926,6 +2950,7 @@ impl<'ast> Checker<'ast> {
             types: TypeRegistry::new(),
             impls: ImplTable::default(),
             global_borrows: Rc::default(),
+            global_view_checks: GlobalViewChecks::default(),
             globals: Vec::new(),
             funcs: Vec::new(),
             methods: HashMap::new(),
@@ -3641,7 +3666,7 @@ impl<'ast> Checker<'ast> {
             let id = VarId(fn_ctx.checker.globals.len());
             Rc::make_mut(&mut fn_ctx.checker.global_borrows)
                 .var_borrows
-                .insert((id, true), origins);
+                .insert((id, true).into(), origins);
         }
         debug_assert!(fn_ctx.locals.is_empty());
         fn_ctx.coerce_to(checked, target, expr.span)
@@ -3741,6 +3766,7 @@ impl<'ast> Checker<'ast> {
             ));
         }
 
+        fn_ctx.finish_global_returns(id);
         let locals = std::mem::take(&mut fn_ctx.locals);
         self.funcs[id.0] = Some(TypedFunc {
             id,
@@ -3780,8 +3806,10 @@ struct FnChecker<'a, 'ast> {
 impl<'a, 'ast> FnChecker<'a, 'ast> {
     fn check_shared_borrow(&self, path: &PlacePath, span: Span) -> Result<(), CompileError> {
         self.check_live_view_borrows(path, false, span, "read")?;
+        self.record_global_access(path, false, span);
         for b in &self.active_borrows {
-            if b.exclusive && paths_overlap(&b.path, path) {
+            if b.exclusive && matches!(&b.source, ActiveSource::Place(p) if paths_overlap(p, path))
+            {
                 return Err(CompileError::new(
                     span,
                     format!(
@@ -3801,8 +3829,9 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         action: &str,
     ) -> Result<(), CompileError> {
         self.check_live_view_borrows(path, true, span, action)?;
+        self.record_global_access(path, true, span);
         for b in &self.active_borrows {
-            if paths_overlap(&b.path, path) {
+            if matches!(&b.source, ActiveSource::Place(p) if paths_overlap(p, path)) {
                 return Err(CompileError::new(
                     span,
                     format!("cannot {action} place while it is borrowed by {}", b.reason),
@@ -3827,7 +3856,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 self.check_shared_borrow(&p, span)?;
             }
             self.active_borrows.push(ActiveBorrow {
-                path: p,
+                source: ActiveSource::Place(p),
                 exclusive,
                 reason,
             });
@@ -4158,7 +4187,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         if let Some(path) = p_opt {
                             arg_paths.push((0, true, path.clone()));
                             self.active_borrows.push(ActiveBorrow {
-                                path,
+                                source: ActiveSource::Place(path),
                                 exclusive: false,
                                 reason: "mutable call argument",
                             });
@@ -4187,7 +4216,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         if let Some(path) = self.extract_path_from_typed_expr(&recv_typed) {
                             if self.checker.types.is_move(recv_typed.ty) {
                                 self.active_borrows.push(ActiveBorrow {
-                                    path: path.clone(),
+                                    source: ActiveSource::Place(path.clone()),
                                     exclusive: false,
                                     reason: "borrowed call argument",
                                 });
@@ -4231,7 +4260,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         if let Some(path) = path_opt {
                             arg_paths.push((idx + arg_offset, true, path.clone()));
                             self.active_borrows.push(ActiveBorrow {
-                                path,
+                                source: ActiveSource::Place(path),
                                 exclusive: false,
                                 reason: "mutable call argument",
                             });
@@ -4283,7 +4312,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         if let Some(path) = self.extract_path_from_typed_expr(&checked) {
                             if self.checker.types.is_move(checked.ty) {
                                 self.active_borrows.push(ActiveBorrow {
-                                    path: path.clone(),
+                                    source: ActiveSource::Place(path.clone()),
                                     exclusive: false,
                                     reason: "borrowed call argument",
                                 });
@@ -4601,6 +4630,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         ),
                     ));
                 }
+                nested.finish_global_returns(sig.id);
                 self.checker.funcs[sig.id.0] = Some(TypedFunc {
                     id: sig.id,
                     symbol: sig.symbol,
@@ -5023,6 +5053,9 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                                 {
                                     return Err(CompileError::new(*span, format!("variable '{label_name}' was moved while evaluating projected assignment right-hand side")));
                                 }
+                                if self.checker.types.contains_iface_view(place.ty) {
+                                    self.store_value(path_opt, &coerced)?;
+                                }
                                 Ok(vec![TypedStmt::Assign {
                                     target: place,
                                     value: coerced,
@@ -5244,7 +5277,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     let origins = self.expr_origins(&iter_typed);
                     Rc::make_mut(&mut entry_init.borrows)
                         .var_borrows
-                        .insert((var_id, false), origins);
+                        .insert((var_id, false).into(), origins);
                 }
                 let mut header_init = entry_init.clone();
                 header_init.mark_init(var_id);
@@ -5763,6 +5796,9 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
             ));
         }
 
+        if is_global {
+            self.record_global_access(&(root, true).into(), true, span);
+        }
         Ok(Some(TypedAsmPart::Slot {
             root,
             is_global,
@@ -6353,7 +6389,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                                     let origins = self.expr_origins(&scr);
                                     Rc::make_mut(&mut self.init.borrows)
                                         .var_borrows
-                                        .insert((bid, false), origins);
+                                        .insert((bid, false).into(), origins);
                                 }
                                 if self.checker.types.needs_drop(fdef.ty) {
                                     pat_owned_locals.push(bid);
@@ -6379,6 +6415,13 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 }
             };
 
+            if let TypedPattern::Predicate { func, .. } = &typed_pat {
+                self.record_call_sources(
+                    BorrowCall::Direct(*func),
+                    std::iter::once(&scr),
+                    arm.span,
+                );
+            }
             let body_res = match &arm.body {
                 MatchBody::Expr(e) => {
                     if as_expr {
@@ -6901,7 +6944,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         if let Some(path) = path_opt {
                             arg_paths.push((idx, true, *pty, path.clone()));
                             self.active_borrows.push(ActiveBorrow {
-                                path,
+                                source: ActiveSource::Place(path),
                                 exclusive: false,
                                 reason: "mutable call argument",
                             });
@@ -6931,8 +6974,9 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                                 },
                             ));
                         }
-                        self.hold_expr_borrows(&checked);
-                        typed_args.push(self.coerce_to(checked, *pty, arg.span)?);
+                        let coerced = self.coerce_to(checked, *pty, arg.span)?;
+                        self.hold_expr_borrows(&coerced);
+                        typed_args.push(coerced);
                     }
                     ParamMode::Val => {
                         let checked = if idx == 0 {
@@ -6953,15 +6997,16 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         if let Some(path) = self.extract_path_from_typed_expr(&checked) {
                             if self.checker.types.is_move(*pty) {
                                 self.active_borrows.push(ActiveBorrow {
-                                    path: path.clone(),
+                                    source: ActiveSource::Place(path.clone()),
                                     exclusive: false,
                                     reason: "borrowed call argument",
                                 });
                             }
                             arg_paths.push((idx, false, *pty, path));
                         }
-                        self.hold_expr_borrows(&checked);
-                        typed_args.push(self.coerce_to(checked, *pty, arg.span)?);
+                        let coerced = self.coerce_to(checked, *pty, arg.span)?;
+                        self.hold_expr_borrows(&coerced);
+                        typed_args.push(coerced);
                     }
                 }
             }
@@ -7032,9 +7077,20 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
             .map(|&(mode, ty)| (mode, String::new(), ty))
             .collect();
         let ty = method.return_type;
+        let mut_self = method.self_mode == Some(SelfParam::Var);
         let arg_exprs = args.iter().collect::<Vec<_>>();
-        self.hold_expr_borrows(&receiver);
+        let recv_path = self.extract_path_from_typed_expr(&receiver);
+        if let Some(path) = &recv_path {
+            if mut_self {
+                self.check_exclusive_borrow(path, span, "mutably call")?;
+            } else {
+                self.check_shared_borrow(path, span)?;
+            }
+        }
+        let recv_origins = self.receiver_origins(&receiver);
+        self.hold_origins(&recv_origins);
         let args = self.check_call_args(&params, name, &arg_exprs, None, span)?;
+        self.propagate_receiver_borrows(&recv_origins, recv_path.as_ref(), mut_self, &args, span)?;
         Ok(TypedExpr {
             kind: TypedExprKind::IfaceCall {
                 receiver: Box::new(receiver),
@@ -7191,7 +7247,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
             self.check_expr(recv_expr, None)?
         };
         if let Type::IfaceView(iface_id, is_var) = recv_typed.ty {
-            if !generics.is_empty() || is_infix {
+            if !generics.is_empty() || (is_infix && explicit_args.len() != 1) {
                 return Err(CompileError::new(
                     span,
                     "invalid interface method invocation",
@@ -11084,6 +11140,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         span: Span,
     ) -> Result<TypedExpr, CompileError> {
         if expr.ty == target {
+            self.check_view_copy(&expr)?;
             return Ok(expr);
         }
         if self.checker.types.can_implicit_widen(expr.ty, target) {
@@ -11261,6 +11318,7 @@ fn stmt_span(stmt: &Stmt) -> Span {
 #[derive(Default)]
 struct FuncGlobalSummary {
     iface_calls: Vec<(crate::types::IfaceId, usize)>,
+    iface_global_args: Vec<(IfaceId, usize, usize, VarId)>,
     direct_reads: HashSet<VarId>,
     direct_writes: HashSet<VarId>,
     direct_callees: HashSet<FuncId>,
@@ -11352,12 +11410,23 @@ fn collect_expr_globals(expr: &TypedExpr, funcs: &[TypedFunc], out: &mut FuncGlo
         } => {
             out.iface_calls.push((*iface_id, *method_idx));
             collect_expr_globals(receiver, funcs, out);
-            for arg in args {
+            for (index, arg) in args.iter().enumerate() {
+                if let Some(id) = extract_global_root(arg) {
+                    out.iface_global_args
+                        .push((*iface_id, *method_idx, index, id));
+                }
                 collect_expr_globals(arg, funcs, out);
             }
         }
-        TypedExprKind::MakeIfaceView { expr: base, .. }
-        | TypedExprKind::FieldAccess { base, .. }
+        TypedExprKind::MakeIfaceView {
+            expr: base, is_var, ..
+        } => {
+            if *is_var {
+                out.direct_writes.extend(extract_global_root(base));
+            }
+            collect_expr_globals(base, funcs, out);
+        }
+        TypedExprKind::FieldAccess { base, .. }
         | TypedExprKind::Unary { expr: base, .. }
         | TypedExprKind::Cast { expr: base, .. }
         | TypedExprKind::VecRepeat { value: base, .. }
@@ -11365,9 +11434,18 @@ fn collect_expr_globals(expr: &TypedExpr, funcs: &[TypedFunc], out: &mut FuncGlo
         | TypedExprKind::VecLen { vec: base, .. } => {
             collect_expr_globals(base, funcs, out);
         }
-        TypedExprKind::StringOp { args: elems, .. }
-        | TypedExprKind::ListOp { args: elems, .. }
-        | TypedExprKind::VecLit { elems, .. } => {
+        TypedExprKind::ListOp { op, args, .. } => {
+            if matches!(
+                op,
+                ListOp::Push | ListOp::TryPush | ListOp::Clear | ListOp::Pop
+            ) {
+                out.direct_writes.extend(extract_global_root(&args[0]));
+            }
+            for arg in args {
+                collect_expr_globals(arg, funcs, out);
+            }
+        }
+        TypedExprKind::StringOp { args: elems, .. } | TypedExprKind::VecLit { elems, .. } => {
             for e in elems {
                 collect_expr_globals(e, funcs, out);
             }
@@ -11557,12 +11635,18 @@ fn verify_global_borrow_exclusivity(
     funcs: &[TypedFunc],
     globals: &[TypedGlobal],
     types: &TypeRegistry,
+    global_views: GlobalViewChecks,
 ) -> Result<(), CompileError> {
     let n = funcs.len();
     let mut summaries: Vec<FuncGlobalSummary> = Vec::with_capacity(n);
     for f in funcs {
         let mut s = FuncGlobalSummary::default();
         collect_block_globals(&f.body, funcs, &mut s);
+        for &(iface, slot, index, id) in &s.iface_global_args {
+            if types.ifaces[iface.0].methods[slot].params[index].0 == ParamMode::Var {
+                s.direct_writes.insert(id);
+            }
+        }
         for (iface, slot) in &s.iface_calls {
             s.direct_callees.extend(
                 types
@@ -11618,5 +11702,5 @@ fn verify_global_borrow_exclusivity(
         }
     }
 
-    Ok(())
+    global_views.verify(funcs.len(), types, globals, &trans_reads, &trans_writes)
 }

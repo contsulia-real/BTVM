@@ -44,6 +44,67 @@ fn bounded_static_from_calls_substitute_self() {
 }
 
 #[test]
+fn conditional_extensions_resolve_transitive_bounds_in_reverse_order() {
+    run(
+        r#"
+        interface A { func a(self) -> i27 }
+        interface B { func b(self) -> i27 }
+        interface C { func c(self) -> i27 }
+        struct S { val n: i27 }
+        extend<T: B> T: C {
+            func c(self) -> i27 { return self.b() + 1 }
+        }
+        extend<T: A> T: B {
+            func b(self) -> i27 { return self.a() + 1 }
+        }
+        extend S: A {
+            func a(self) -> i27 { return self.n }
+        }
+        func get<T: C>(x: T) -> i27 { return x.c() }
+        func main() -> i27 { return get(S { n: 40 }) }
+        "#,
+        42,
+    );
+}
+
+#[test]
+fn conditional_extensions_require_a_base_implementation() {
+    let err = tril::check(
+        r#"
+        interface A { func a(self) -> i27 }
+        interface B { func b(self) -> i27 }
+        struct S { val n: i27 }
+        extend<T: A> T: B { func b(self) -> i27 { return 1 } }
+        extend<T: B> T: A { func a(self) -> i27 { return 2 } }
+        func get<T: B>(x: T) -> i27 { return x.b() }
+        func main() -> i27 { return get(S { n: 40 }) }
+        "#,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("does not implement"), "{err}");
+}
+
+#[test]
+fn attached_destructor_cannot_satisfy_interface_requirement() {
+    let err = tril::check(
+        r#"
+        interface Dropper { func drop(var self) -> unit }
+        struct Owner: Dropper {
+            var n: i27
+            func drop(var self) -> unit { self.n = 0 }
+        }
+        func main() -> i27 { return 0 }
+        "#,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("cannot bind RAII destructor 'drop' as an interface method"),
+        "{err}"
+    );
+}
+
+#[test]
 fn implementation_diagnostics() {
     for (src, expected) in [
         ("interface I { func get(self) -> i27 }\nstruct S: I { val x: i27 }", "missing method"),
