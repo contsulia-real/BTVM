@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use crate::ast::BinaryOp;
 use crate::hir::*;
 use crate::mir::*;
-use crate::types::{Type, TypeRegistry};
+use crate::types::{ListId, Type, TypeRegistry};
 
 mod lists;
 mod strings;
@@ -14,6 +14,44 @@ struct FuncIoInfo {
     return_type: Type,
     has_sret: bool,
     params: Vec<(Type, bool, bool)>, // (type, is_var, is_move_param)
+}
+
+fn list_elem_reaches_list(types: &TypeRegistry, target: ListId) -> bool {
+    let mut visited: HashSet<Type> = HashSet::new();
+    let mut stack = vec![types.lists[target.0].elem];
+    while let Some(ty) = stack.pop() {
+        if let Type::List(lid) = ty {
+            if lid == target {
+                return true;
+            }
+        }
+        if !visited.insert(ty) {
+            continue;
+        }
+        match ty {
+            Type::List(lid) => stack.push(types.lists[lid.0].elem),
+            Type::Struct(sid) => {
+                for f in &types.structs[sid.0].fields {
+                    stack.push(f.ty);
+                }
+            }
+            Type::Enum(eid) => {
+                for v in &types.enums[eid.0].variants {
+                    for f in &v.fields {
+                        stack.push(f.ty);
+                    }
+                }
+            }
+            Type::Vec(vid) => {
+                let v = &types.vecs[vid.0];
+                if v.len > 0 {
+                    stack.push(v.elem);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 pub fn lower_program(prog: &TypedProgram) -> MirProgram {
@@ -30,7 +68,7 @@ pub fn lower_program(prog: &TypedProgram) -> MirProgram {
     }
     let global_is_var: Vec<bool> = prog.globals.iter().map(|g| g.is_var).collect();
 
-    let func_ios: Vec<FuncIoInfo> = prog
+    let mut func_ios: Vec<FuncIoInfo> = prog
         .funcs
         .iter()
         .map(|f| FuncIoInfo {
@@ -47,10 +85,39 @@ pub fn lower_program(prog: &TypedProgram) -> MirProgram {
         })
         .collect();
 
-    let mut mir_funcs =
-        Vec::with_capacity(prog.funcs.len() + usize::from(!prog.globals.is_empty()));
+    if !prog.globals.is_empty() {
+        func_ios.push(FuncIoInfo {
+            return_type: Type::Unit,
+            has_sret: false,
+            params: Vec::new(),
+        });
+    }
+
+    let mut list_drop_glue: HashMap<ListId, FuncId> = HashMap::new();
+    let mut list_drop_order: Vec<(ListId, FuncId)> = Vec::new();
+    for idx in 0..types.lists.len() {
+        let lid = ListId(idx);
+        if list_elem_reaches_list(&types, lid) {
+            let glue_id = FuncId(func_ios.len());
+            func_ios.push(FuncIoInfo {
+                return_type: Type::Unit,
+                has_sret: false,
+                params: vec![(Type::List(lid), true, false)],
+            });
+            list_drop_glue.insert(lid, glue_id);
+            list_drop_order.push((lid, glue_id));
+        }
+    }
+
+    let mut mir_funcs = Vec::with_capacity(func_ios.len());
     for f in &prog.funcs {
-        mir_funcs.push(lower_func(&types, f, &func_ios, &global_is_var));
+        mir_funcs.push(lower_func(
+            &types,
+            f,
+            &func_ios,
+            &global_is_var,
+            &list_drop_glue,
+        ));
     }
 
     if !prog.globals.is_empty() {
@@ -61,6 +128,18 @@ pub fn lower_program(prog: &TypedProgram) -> MirProgram {
             prog,
             &func_ios,
             &global_is_var,
+            &list_drop_glue,
+        ));
+    }
+
+    for (lid, glue_id) in list_drop_order {
+        mir_funcs.push(lower_list_drop_glue(
+            &types,
+            glue_id,
+            lid,
+            &func_ios,
+            &global_is_var,
+            &list_drop_glue,
         ));
     }
 
@@ -107,11 +186,13 @@ fn lower_global_init(
     prog: &TypedProgram,
     func_ios: &[FuncIoInfo],
     global_is_var: &[bool],
+    list_drop_glue: &HashMap<ListId, FuncId>,
 ) -> MirFunc {
     let mut ctx = LowerCtx {
         types,
         func_ios,
         global_is_var,
+        list_drop_glue,
         param_is_var: Vec::new(),
         func_ret_ty: Type::Unit,
         param_info: HashMap::new(),
@@ -170,11 +251,73 @@ fn lower_global_init(
     mir_fn
 }
 
+fn lower_list_drop_glue(
+    types: &TypeRegistry,
+    id: FuncId,
+    lid: ListId,
+    func_ios: &[FuncIoInfo],
+    global_is_var: &[bool],
+    list_drop_glue: &HashMap<ListId, FuncId>,
+) -> MirFunc {
+    let param_specs = [(Type::List(lid), true, false)];
+    let (has_sret, params, io_size) = compute_io_layout(types, Type::Unit, &param_specs);
+    let mut ctx = LowerCtx {
+        types,
+        func_ios,
+        global_is_var,
+        list_drop_glue,
+        param_is_var: vec![true],
+        func_ret_ty: Type::Unit,
+        param_info: HashMap::new(),
+        local_places: HashMap::new(),
+        local_tys: HashMap::new(),
+        local_is_var: HashMap::new(),
+        borrowed_ptr_locals: HashMap::new(),
+        drop_flags: HashMap::new(),
+        cleanup_stack: Vec::new(),
+        entry_flag_inits: Vec::new(),
+        partial_group_counter: 0,
+        temp_locals: HashSet::new(),
+        addr_taken_temps: HashSet::new(),
+        locals: Vec::new(),
+        locals_trits: 0,
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            stmts: Vec::new(),
+            term: MirTerm::Return,
+        }],
+        cur_bb: BlockId(0),
+        terminated: false,
+        loop_stack: Vec::new(),
+        temp_counter: 0,
+    };
+
+    ctx.drop_list(Place::indirect_param(0, Type::List(lid)), lid);
+    if !ctx.terminated {
+        ctx.set_term(MirTerm::Return);
+    }
+    ctx.prepend_entry_flag_inits();
+    let mut mir_fn = MirFunc {
+        id,
+        symbol: format!("__drop_list_{}", lid.0),
+        has_sret,
+        params,
+        return_type: Type::Unit,
+        io_size,
+        locals: ctx.locals,
+        locals_trits: ctx.locals_trits,
+        blocks: ctx.blocks,
+    };
+    pack_temp_slots(&mut mir_fn, types, &ctx.temp_locals, &ctx.addr_taken_temps);
+    mir_fn
+}
+
 fn lower_func(
     types: &TypeRegistry,
     f: &TypedFunc,
     func_ios: &[FuncIoInfo],
     global_is_var: &[bool],
+    list_drop_glue: &HashMap<ListId, FuncId>,
 ) -> MirFunc {
     let param_specs: Vec<(Type, bool, bool)> = f
         .params
@@ -191,6 +334,7 @@ fn lower_func(
         types,
         func_ios,
         global_is_var,
+        list_drop_glue,
         param_is_var,
         func_ret_ty: f.return_type,
         param_info: HashMap::new(),
@@ -303,6 +447,7 @@ struct LowerCtx<'a> {
     types: &'a TypeRegistry,
     func_ios: &'a [FuncIoInfo],
     global_is_var: &'a [bool],
+    list_drop_glue: &'a HashMap<ListId, FuncId>,
     param_is_var: Vec<bool>,
     func_ret_ty: Type,
     param_info: HashMap<VarId, (usize, bool)>,
@@ -794,7 +939,22 @@ impl<'a> LowerCtx<'a> {
         }
         match ty {
             Type::String => self.drop_string(place),
-            Type::List(lid) => self.drop_list(place, lid),
+            Type::List(lid) => {
+                if let Some(&glue_id) = self.list_drop_glue.get(&lid) {
+                    if let PlaceRoot::Local(loc) = place.root {
+                        if self.temp_locals.contains(&loc) {
+                            self.addr_taken_temps.insert(loc);
+                        }
+                    }
+                    self.emit(MirStmt::Call {
+                        dst: None,
+                        func: glue_id,
+                        args: vec![CallArg::ByAddr(place)],
+                    });
+                } else {
+                    self.drop_list(place, lid);
+                }
+            }
             Type::Struct(sid) => {
                 let st = self.types.structs[sid.0].clone();
                 if let Some(df) = st.drop_fn {

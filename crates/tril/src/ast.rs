@@ -52,6 +52,25 @@ pub enum ParamMode {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GenericParam {
+    Type {
+        name: String,
+        span: Span,
+    },
+    Const {
+        name: String,
+        ty: Option<TypeRef>,
+        span: Span,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConstLenExpr {
+    Literal(u32),
+    Param(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TypeArg {
     Type(TypeRef),
     ConstInt(u32, Span),
@@ -94,9 +113,10 @@ pub enum SelfParam {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FuncDecl {
     pub is_pub: bool,
+    pub generics: Vec<GenericParam>,
     pub self_param: Option<SelfParam>,
     pub name: String,
-    pub receiver: Option<Vec<String>>,
+    pub receiver: Option<TypeRef>,
     pub params: Vec<Param>,
     pub return_type: TypeRef,
     pub body: Block,
@@ -116,6 +136,7 @@ pub struct FieldDecl {
 pub struct StructDecl {
     pub is_pub: bool,
     pub name: String,
+    pub generics: Vec<GenericParam>,
     pub fields: Vec<FieldDecl>,
     pub methods: Vec<FuncDecl>,
     pub span: Span,
@@ -132,6 +153,7 @@ pub struct EnumVariantDecl {
 pub struct EnumDecl {
     pub is_pub: bool,
     pub name: String,
+    pub generics: Vec<GenericParam>,
     pub variants: Vec<EnumVariantDecl>,
     pub span: Span,
 }
@@ -286,6 +308,7 @@ pub enum Pattern {
     },
     Path {
         path: Vec<String>,
+        generics: Vec<TypeArg>,
         bindings: Vec<PatternBinding>,
         has_parens: bool,
         span: Span,
@@ -357,6 +380,7 @@ pub enum ExprKind {
     NullLit,
     StructLit {
         type_path: Vec<String>,
+        generics: Vec<TypeArg>,
         fields: Vec<(String, Expr, Span)>,
     },
     Move(Box<Expr>),
@@ -364,7 +388,7 @@ pub enum ExprKind {
     VecLit(Vec<Expr>),
     VecRepeat {
         value: Box<Expr>,
-        len: u32,
+        len: ConstLenExpr,
         len_span: Span,
     },
     Call {

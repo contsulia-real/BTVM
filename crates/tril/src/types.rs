@@ -104,6 +104,12 @@ pub struct EnumDef {
     pub variants: Vec<EnumVariantDef>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum MonoArg {
+    Type(Type),
+    Const(u32),
+}
+
 #[derive(Clone, Debug)]
 pub struct TypeRegistry {
     pub error_struct: StructId,
@@ -111,6 +117,8 @@ pub struct TypeRegistry {
     list_intern: HashMap<Type, ListId>,
     result_intern: HashMap<(Type, Type), EnumId>,
     result_meta: HashMap<EnumId, (Type, Type)>,
+    struct_origin: HashMap<StructId, (usize, Vec<MonoArg>)>,
+    enum_origin: HashMap<EnumId, (usize, Vec<MonoArg>)>,
     pub structs: Vec<StructDef>,
     pub enums: Vec<EnumDef>,
     pub vecs: Vec<VecDef>,
@@ -155,7 +163,29 @@ impl TypeRegistry {
             ptr_intern: HashMap::new(),
             result_intern: HashMap::new(),
             result_meta: HashMap::new(),
+            struct_origin: HashMap::new(),
+            enum_origin: HashMap::new(),
         }
+    }
+
+    pub fn set_struct_origin(&mut self, id: StructId, template_id: usize, args: Vec<MonoArg>) {
+        self.struct_origin.insert(id, (template_id, args));
+    }
+
+    pub fn struct_origin(&self, id: StructId) -> Option<(usize, &[MonoArg])> {
+        self.struct_origin
+            .get(&id)
+            .map(|(tid, args)| (*tid, args.as_slice()))
+    }
+
+    pub fn set_enum_origin(&mut self, id: EnumId, template_id: usize, args: Vec<MonoArg>) {
+        self.enum_origin.insert(id, (template_id, args));
+    }
+
+    pub fn enum_origin(&self, id: EnumId) -> Option<(usize, &[MonoArg])> {
+        self.enum_origin
+            .get(&id)
+            .map(|(tid, args)| (*tid, args.as_slice()))
     }
 
     pub fn intern_list(&mut self, elem: Type) -> ListId {

@@ -1,6 +1,6 @@
 //! Name resolution, multi-module visibility, ownership/move/drop, borrow checking, pointers & asm.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use btvm::core::decode_balanced_int;
 
@@ -11,7 +11,8 @@ use crate::hir::*;
 use crate::module::{LoadedGraph, LoadedModule, ModuleId, ResolvedUseKind};
 use crate::span::Span;
 use crate::types::{
-    EnumDef, EnumId, EnumVariantDef, FieldDef, StructDef, StructId, Type, TypeRegistry, VecId,
+    EnumDef, EnumId, EnumVariantDef, FieldDef, ListId, MonoArg, StructDef, StructId, Type,
+    TypeRegistry, VecId,
 };
 
 #[derive(Clone)]
@@ -158,6 +159,67 @@ impl<T: Clone> Binding<T> {
     }
 }
 
+const MAX_MONO_DEPTH: usize = 64;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct GenericStructId(usize);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct GenericEnumId(usize);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct GenericFuncId(usize);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct GenericExtId(usize);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum GenericTypeTemplate {
+    Struct(GenericStructId),
+    Enum(GenericEnumId),
+}
+
+#[derive(Clone, Debug, Default)]
+struct SubstEnv {
+    types: HashMap<String, Type>,
+    consts: HashMap<String, u32>,
+}
+
+impl SubstEnv {
+    fn empty() -> Self {
+        Self::default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum ExtTargetKey {
+    GenericStruct(GenericStructId),
+    GenericEnum(GenericEnumId),
+    Vec,
+    List,
+    Result,
+    Ptr,
+    Concrete(Type),
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum FuncMonoKey {
+    TopFunc(GenericFuncId, Vec<MonoArg>),
+    StructMethod(GenericStructId, usize, Vec<MonoArg>),
+    ConcreteStructMethod(StructId, usize, Vec<MonoArg>),
+    ExtMethod(GenericExtId, Vec<MonoArg>),
+}
+
+#[derive(Clone)]
+struct PendingMonoBody<'a> {
+    mod_id: ModuleId,
+    id: FuncId,
+    sig: FuncSig,
+    decl: &'a FuncDecl,
+    subst: SubstEnv,
+    mono_depth: usize,
+}
+
 trait SameTarget {
     fn same_target(&self, other: &Self) -> bool;
 }
@@ -186,6 +248,24 @@ impl SameTarget for VarEntry {
     }
 }
 
+impl SameTarget for GenericTypeTemplate {
+    fn same_target(&self, other: &Self) -> bool {
+        self == other
+    }
+}
+
+impl SameTarget for GenericFuncId {
+    fn same_target(&self, other: &Self) -> bool {
+        self == other
+    }
+}
+
+impl SameTarget for GenericExtId {
+    fn same_target(&self, other: &Self) -> bool {
+        self == other
+    }
+}
+
 fn insert_binding<T: Clone + SameTarget>(
     map: &mut HashMap<String, Binding<T>>,
     key: String,
@@ -205,10 +285,10 @@ fn insert_binding<T: Clone + SameTarget>(
     }
 }
 
-fn insert_ext_binding(
-    map: &mut HashMap<(Type, String), Binding<FuncSig>>,
-    key: (Type, String),
-    val: FuncSig,
+fn insert_ext_binding<K: Clone + Eq + std::hash::Hash, T: Clone + SameTarget>(
+    map: &mut HashMap<(K, String), Binding<T>>,
+    key: (K, String),
+    val: T,
     ambig_msg: String,
 ) {
     match map.get_mut(&key) {
@@ -216,7 +296,7 @@ fn insert_ext_binding(
             map.insert(key, Binding::Unique(val));
         }
         Some(existing) => match existing {
-            Binding::Unique(prev) if prev.id == val.id => {}
+            Binding::Unique(prev) if prev.same_target(&val) => {}
             _ => {
                 *existing = Binding::Ambiguous(ambig_msg);
             }
@@ -228,18 +308,27 @@ fn insert_ext_binding(
 struct ModScope {
     mod_id: usize,
     own_types: HashMap<String, (Type, bool)>,
+    own_generic_types: HashMap<String, (GenericTypeTemplate, bool)>,
     own_funcs: HashMap<String, (FuncSig, bool)>,
+    own_generic_funcs: HashMap<String, (GenericFuncId, bool)>,
     own_globals: HashMap<String, (VarEntry, bool)>,
     own_ext_methods: HashMap<(Type, String), (FuncSig, bool)>,
+    own_generic_exts: HashMap<(ExtTargetKey, String), (GenericExtId, bool)>,
     export_types: HashMap<String, Binding<Type>>,
+    export_generic_types: HashMap<String, Binding<GenericTypeTemplate>>,
     export_funcs: HashMap<String, Binding<FuncSig>>,
+    export_generic_funcs: HashMap<String, Binding<GenericFuncId>>,
     export_globals: HashMap<String, Binding<VarEntry>>,
     export_ext_methods: HashMap<(Type, String), Binding<FuncSig>>,
+    export_generic_exts: HashMap<(ExtTargetKey, String), Binding<GenericExtId>>,
     export_modules: HashMap<String, Binding<ModuleId>>,
     visible_types: HashMap<String, Binding<Type>>,
+    visible_generic_types: HashMap<String, Binding<GenericTypeTemplate>>,
     visible_funcs: HashMap<String, Binding<FuncSig>>,
+    visible_generic_funcs: HashMap<String, Binding<GenericFuncId>>,
     visible_globals: HashMap<String, Binding<VarEntry>>,
     visible_ext_methods: HashMap<(Type, String), Binding<FuncSig>>,
+    visible_generic_exts: HashMap<(ExtTargetKey, String), Binding<GenericExtId>>,
     visible_modules: HashMap<String, Binding<ModuleId>>,
     imported_full_mods: HashMap<Vec<String>, ModuleId>,
 }
@@ -282,13 +371,7 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
             ..ModScope::default()
         })
         .collect();
-    let mut checker = Checker {
-        types: TypeRegistry::new(),
-        globals: Vec::new(),
-        funcs: Vec::new(),
-        methods: HashMap::new(),
-        static_methods: HashMap::new(),
-    };
+    let mut checker = Checker::new();
 
     for scope in &mut scopes {
         scope.visible_types.insert(
@@ -296,7 +379,7 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
             Binding::Unique(Type::Struct(checker.types.error_struct)),
         );
     }
-    // Pass 0a: Register composite type names (struct & enum) per module in topological order,
+    // Pass 0a: Register composite type names & generic type templates per module in topological order,
     // and populate type & submodule imports (`use` / `pub use`).
     let mut struct_decls: Vec<(StructId, ModuleId, &StructDecl)> = Vec::new();
     let mut enum_decls: Vec<(EnumId, ModuleId, &EnumDecl)> = Vec::new();
@@ -307,6 +390,7 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
             match item {
                 TopItem::Struct(decl) => {
                     if scopes[mid.0].own_types.contains_key(&decl.name)
+                        || scopes[mid.0].own_generic_types.contains_key(&decl.name)
                         || is_reserved_type_name(&decl.name)
                     {
                         return Err(CompileError::new(
@@ -320,32 +404,100 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                             format!("struct '{}' must declare at least one field", decl.name),
                         ));
                     }
-                    let sid = StructId(checker.types.structs.len());
-                    let ty = Type::Struct(sid);
-                    scopes[mid.0]
-                        .own_types
-                        .insert(decl.name.clone(), (ty, decl.is_pub));
-                    scopes[mid.0]
-                        .visible_types
-                        .insert(decl.name.clone(), Binding::Unique(ty));
-                    if decl.is_pub {
+                    if decl.generics.is_empty() {
+                        let sid = StructId(checker.types.structs.len());
+                        let ty = Type::Struct(sid);
                         scopes[mid.0]
-                            .export_types
+                            .own_types
+                            .insert(decl.name.clone(), (ty, decl.is_pub));
+                        scopes[mid.0]
+                            .visible_types
                             .insert(decl.name.clone(), Binding::Unique(ty));
+                        if decl.is_pub {
+                            scopes[mid.0]
+                                .export_types
+                                .insert(decl.name.clone(), Binding::Unique(ty));
+                        }
+                        checker.types.structs.push(StructDef {
+                            id: sid,
+                            owner_mod: mid.0,
+                            is_pub: decl.is_pub,
+                            name: decl.name.clone(),
+                            fields: Vec::new(),
+                            width_trits: 0,
+                            drop_fn: None,
+                        });
+                        checker.pending_layout_structs.push((sid, decl.span));
+                        struct_decls.push((sid, mid, decl));
+                    } else {
+                        validate_generic_params(&decl.generics, &[], mid, &scopes, &mut checker)?;
+                        let mut seen_fields = HashSet::new();
+                        for f in &decl.fields {
+                            if !seen_fields.insert(f.name.as_str()) {
+                                return Err(CompileError::new(
+                                    f.span,
+                                    format!(
+                                        "duplicate field '{}' in struct '{}'",
+                                        f.name, decl.name
+                                    ),
+                                ));
+                            }
+                        }
+                        let mut seen_methods = HashSet::new();
+                        for m in &decl.methods {
+                            if seen_fields.contains(m.name.as_str()) {
+                                return Err(CompileError::new(
+                                    m.span,
+                                    format!(
+                                        "method '{}' conflicts with field '{}' on struct '{}'",
+                                        m.name, m.name, decl.name
+                                    ),
+                                ));
+                            }
+                            if !seen_methods.insert(m.name.as_str()) {
+                                return Err(CompileError::new(
+                                    m.span,
+                                    format!(
+                                        "duplicate method '{}' on struct '{}'",
+                                        m.name, decl.name
+                                    ),
+                                ));
+                            }
+                            if m.name == "drop" && !m.generics.is_empty() {
+                                return Err(CompileError::new(
+                                    m.span,
+                                    "destructor `drop` cannot declare method-level generic parameters",
+                                ));
+                            }
+                            if !m.generics.is_empty() {
+                                validate_generic_params(
+                                    &m.generics,
+                                    &decl.generics,
+                                    mid,
+                                    &scopes,
+                                    &mut checker,
+                                )?;
+                            }
+                        }
+                        let gsid = GenericStructId(checker.generic_structs.len());
+                        checker.generic_structs.push((mid, decl));
+                        let tpl = GenericTypeTemplate::Struct(gsid);
+                        scopes[mid.0]
+                            .own_generic_types
+                            .insert(decl.name.clone(), (tpl, decl.is_pub));
+                        scopes[mid.0]
+                            .visible_generic_types
+                            .insert(decl.name.clone(), Binding::Unique(tpl));
+                        if decl.is_pub {
+                            scopes[mid.0]
+                                .export_generic_types
+                                .insert(decl.name.clone(), Binding::Unique(tpl));
+                        }
                     }
-                    checker.types.structs.push(StructDef {
-                        id: sid,
-                        owner_mod: mid.0,
-                        is_pub: decl.is_pub,
-                        name: decl.name.clone(),
-                        fields: Vec::new(),
-                        width_trits: 0,
-                        drop_fn: None,
-                    });
-                    struct_decls.push((sid, mid, decl));
                 }
                 TopItem::Enum(decl) => {
                     if scopes[mid.0].own_types.contains_key(&decl.name)
+                        || scopes[mid.0].own_generic_types.contains_key(&decl.name)
                         || is_reserved_type_name(&decl.name)
                     {
                         return Err(CompileError::new(
@@ -360,22 +512,8 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                             format!("enum '{}' must declare at least one variant", decl.name),
                         ));
                     };
-                    let eid = EnumId(checker.types.enums.len());
-                    let ty = Type::Enum(eid);
-                    scopes[mid.0]
-                        .own_types
-                        .insert(decl.name.clone(), (ty, decl.is_pub));
-                    scopes[mid.0]
-                        .visible_types
-                        .insert(decl.name.clone(), Binding::Unique(ty));
-                    if decl.is_pub {
-                        scopes[mid.0]
-                            .export_types
-                            .insert(decl.name.clone(), Binding::Unique(ty));
-                    }
-                    let mut vdefs = Vec::with_capacity(decl.variants.len());
                     let mut seen_v = HashSet::new();
-                    for (vidx, vdecl) in decl.variants.iter().enumerate() {
+                    for vdecl in &decl.variants {
                         if !seen_v.insert(vdecl.name.as_str()) {
                             return Err(CompileError::new(
                                 vdecl.span,
@@ -385,32 +523,81 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                                 ),
                             ));
                         }
-                        vdefs.push(EnumVariantDef {
-                            name: vdecl.name.clone(),
-                            tag_value: tag_base + vidx as i64,
-                            fields: Vec::new(),
-                            payload_width_trits: 0,
-                        });
                     }
-                    let tag_w = tag_ty.width_trits();
-                    checker.types.enums.push(EnumDef {
-                        id: eid,
-                        owner_mod: mid.0,
-                        is_pub: decl.is_pub,
-                        name: decl.name.clone(),
-                        tag_ty,
-                        payload_offset_trits: tag_w,
-                        max_payload_width_trits: 0,
-                        width_trits: tag_w,
-                        variants: vdefs,
-                    });
-                    enum_decls.push((eid, mid, decl));
+                    if decl.generics.is_empty() {
+                        let eid = EnumId(checker.types.enums.len());
+                        let ty = Type::Enum(eid);
+                        scopes[mid.0]
+                            .own_types
+                            .insert(decl.name.clone(), (ty, decl.is_pub));
+                        scopes[mid.0]
+                            .visible_types
+                            .insert(decl.name.clone(), Binding::Unique(ty));
+                        if decl.is_pub {
+                            scopes[mid.0]
+                                .export_types
+                                .insert(decl.name.clone(), Binding::Unique(ty));
+                        }
+                        let mut vdefs = Vec::with_capacity(decl.variants.len());
+                        for (vidx, vdecl) in decl.variants.iter().enumerate() {
+                            vdefs.push(EnumVariantDef {
+                                name: vdecl.name.clone(),
+                                tag_value: tag_base + vidx as i64,
+                                fields: Vec::new(),
+                                payload_width_trits: 0,
+                            });
+                        }
+                        let tag_w = tag_ty.width_trits();
+                        checker.types.enums.push(EnumDef {
+                            id: eid,
+                            owner_mod: mid.0,
+                            is_pub: decl.is_pub,
+                            name: decl.name.clone(),
+                            tag_ty,
+                            payload_offset_trits: tag_w,
+                            max_payload_width_trits: 0,
+                            width_trits: tag_w,
+                            variants: vdefs,
+                        });
+                        checker.pending_layout_enums.push((eid, decl.span));
+                        enum_decls.push((eid, mid, decl));
+                    } else {
+                        validate_generic_params(&decl.generics, &[], mid, &scopes, &mut checker)?;
+                        for vdecl in &decl.variants {
+                            let mut seen_vf = HashSet::new();
+                            for f in &vdecl.fields {
+                                if !seen_vf.insert(f.name.as_str()) {
+                                    return Err(CompileError::new(
+                                        f.span,
+                                        format!(
+                                            "duplicate field '{}' in variant '{}.{}'",
+                                            f.name, decl.name, vdecl.name
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        let geid = GenericEnumId(checker.generic_enums.len());
+                        checker.generic_enums.push((mid, decl));
+                        let tpl = GenericTypeTemplate::Enum(geid);
+                        scopes[mid.0]
+                            .own_generic_types
+                            .insert(decl.name.clone(), (tpl, decl.is_pub));
+                        scopes[mid.0]
+                            .visible_generic_types
+                            .insert(decl.name.clone(), Binding::Unique(tpl));
+                        if decl.is_pub {
+                            scopes[mid.0]
+                                .export_generic_types
+                                .insert(decl.name.clone(), Binding::Unique(tpl));
+                        }
+                    }
                 }
                 TopItem::Use(_) | TopItem::Func(_) | TopItem::Binding(_) => {}
             }
         }
 
-        // Import types & module bindings from already-processed dependency modules (`topo_order`).
+        // Import types, generic type templates & module bindings from dependency modules.
         let mut my_scope = scopes[mid.0].clone();
         for imp in &lmod.imports {
             let target_scope = &scopes[imp.target_mod.0];
@@ -443,74 +630,33 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                     }
                 }
                 ResolvedUseKind::Symbol { name, alias } => {
-                    if let Some(binding) = target_scope.export_types.get(name) {
-                        let ty = binding.resolve(imp.span)?;
-                        let bind_name = alias.as_deref().unwrap_or(name).to_string();
-                        if is_reserved_type_name(&bind_name) {
-                            return Err(CompileError::new(
-                                imp.span,
-                                format!(
-                                    "imported alias '{bind_name}' conflicts with built-in type"
-                                ),
-                            ));
-                        }
-                        if my_scope.own_types.contains_key(&bind_name) {
-                            return Err(CompileError::new(
-                                imp.span,
-                                format!("imported type '{bind_name}' conflicts with local type declaration"),
-                            ));
-                        }
-                        let msg =
-                            format!("ambiguous type '{bind_name}'; use qualified path or alias");
-                        insert_binding(
-                            &mut my_scope.visible_types,
-                            bind_name.clone(),
-                            ty,
-                            msg.clone(),
-                        );
-                        if imp.is_pub {
-                            insert_binding(&mut my_scope.export_types, bind_name, ty, msg);
-                        }
-                    }
+                    import_type_symbol(
+                        &mut my_scope,
+                        target_scope,
+                        name,
+                        alias.as_deref(),
+                        imp.is_pub,
+                        imp.span,
+                    )?;
                 }
                 ResolvedUseKind::Group(items) => {
                     for it in items {
-                        if let Some(binding) = target_scope.export_types.get(&it.name) {
-                            let ty = binding.resolve(it.span)?;
-                            let bind_name = it.alias.as_deref().unwrap_or(&it.name).to_string();
-                            if is_reserved_type_name(&bind_name) {
-                                return Err(CompileError::new(
-                                    it.span,
-                                    format!(
-                                        "imported alias '{bind_name}' conflicts with built-in type"
-                                    ),
-                                ));
-                            }
-                            if my_scope.own_types.contains_key(&bind_name) {
-                                return Err(CompileError::new(
-                                    it.span,
-                                    format!("imported type '{bind_name}' conflicts with local type declaration"),
-                                ));
-                            }
-                            let msg = format!(
-                                "ambiguous type '{bind_name}'; use qualified path or alias"
-                            );
-                            insert_binding(
-                                &mut my_scope.visible_types,
-                                bind_name.clone(),
-                                ty,
-                                msg.clone(),
-                            );
-                            if imp.is_pub {
-                                insert_binding(&mut my_scope.export_types, bind_name, ty, msg);
-                            }
-                        }
+                        import_type_symbol(
+                            &mut my_scope,
+                            target_scope,
+                            &it.name,
+                            it.alias.as_deref(),
+                            imp.is_pub,
+                            it.span,
+                        )?;
                     }
                 }
                 ResolvedUseKind::Glob => {
                     for (tname, binding) in &target_scope.export_types {
                         if let Binding::Unique(ty) = binding {
-                            if !my_scope.own_types.contains_key(tname) {
+                            if !my_scope.own_types.contains_key(tname)
+                                && !my_scope.own_generic_types.contains_key(tname)
+                            {
                                 let msg = format!(
                                     "ambiguous type '{tname}'; use qualified path or alias"
                                 );
@@ -531,13 +677,38 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                             }
                         }
                     }
+                    for (tname, binding) in &target_scope.export_generic_types {
+                        if let Binding::Unique(tpl) = binding {
+                            if !my_scope.own_types.contains_key(tname)
+                                && !my_scope.own_generic_types.contains_key(tname)
+                            {
+                                let msg = format!(
+                                    "ambiguous generic type '{tname}'; use qualified path or alias"
+                                );
+                                insert_binding(
+                                    &mut my_scope.visible_generic_types,
+                                    tname.clone(),
+                                    *tpl,
+                                    msg.clone(),
+                                );
+                                if imp.is_pub {
+                                    insert_binding(
+                                        &mut my_scope.export_generic_types,
+                                        tname.clone(),
+                                        *tpl,
+                                        msg,
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
         scopes[mid.0] = my_scope;
     }
 
-    // Pass 0b: Resolve field types inside structs & enums using each defining module's scope.
+    // Pass 0b: Resolve field types inside non-generic structs & enums using each defining module's scope.
     for &(sid, mid, decl) in &struct_decls {
         let mut seen_fields = HashSet::new();
         let mut fdefs = Vec::with_capacity(decl.fields.len());
@@ -548,7 +719,15 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                     format!("duplicate field '{}' in struct '{}'", f.name, decl.name),
                 ));
             }
-            let fty = resolve_type(&f.ty, mid, &scopes, &mut checker.types, false)?;
+            let fty = resolve_type(
+                &f.ty,
+                mid,
+                &scopes,
+                &mut checker,
+                &SubstEnv::empty(),
+                false,
+                0,
+            )?;
             if fty == Type::Unit {
                 return Err(CompileError::new(
                     f.span,
@@ -581,7 +760,15 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                         ),
                     ));
                 }
-                let fty = resolve_type(&f.ty, mid, &scopes, &mut checker.types, false)?;
+                let fty = resolve_type(
+                    &f.ty,
+                    mid,
+                    &scopes,
+                    &mut checker,
+                    &SubstEnv::empty(),
+                    false,
+                    0,
+                )?;
                 if fty == Type::Unit {
                     return Err(CompileError::new(
                         f.span,
@@ -602,24 +789,25 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
     }
 
     // Pass 0c: DFS value-containment cycle check & exact Trit layout computation.
-    compute_composite_layouts(&mut checker.types, &struct_decls, &enum_decls)?;
+    checker.finalize_pending_layouts()?;
 
     // Pass 1 (in topological order):
-    // Import functions/extensions/globals from dependency modules, register inherent methods,
-    // extension methods, free functions, and check & register globals in dependency order.
+    // Import functions/extensions/globals, register concrete & generic functions/extensions,
+    // and check & register globals in dependency order.
     let mut pending_top_funcs: Vec<PendingTopFunc<'_>> = Vec::new();
     let mut pending_methods: Vec<PendingMethod<'_>> = Vec::new();
 
     for &mid in &graph.topo_order {
         let lmod = &graph.modules[mid.0];
 
-        // 1a. Embedded methods inside structs declared in `mid`.
+        // 1a. Embedded methods inside non-generic structs declared in `mid`.
         for &(sid, smid, st_decl) in &struct_decls {
             if smid != mid {
                 continue;
             }
+            checker.concrete_struct_decls.insert(sid, (smid, st_decl));
             let self_ty = Type::Struct(sid);
-            for m in &st_decl.methods {
+            for (m_idx, m) in st_decl.methods.iter().enumerate() {
                 if checker.types.structs[sid.0]
                     .fields
                     .iter()
@@ -637,14 +825,38 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                     || checker
                         .static_methods
                         .contains_key(&(self_ty, m.name.clone()))
+                    || checker
+                        .concrete_generic_methods
+                        .contains_key(&(sid, m.name.clone()))
                 {
                     return Err(CompileError::new(
                         m.span,
                         format!("duplicate method '{}' on struct '{}'", m.name, st_decl.name),
                     ));
                 }
-                let sig =
-                    checker.register_method_sig(mid, &scopes, self_ty, &st_decl.name, m, "__m")?;
+                if !m.generics.is_empty() {
+                    if m.name == "drop" {
+                        return Err(CompileError::new(
+                            m.span,
+                            "destructor `drop` cannot declare method-level generic parameters",
+                        ));
+                    }
+                    validate_generic_params(&m.generics, &[], mid, &scopes, &mut checker)?;
+                    checker
+                        .concrete_generic_methods
+                        .insert((sid, m.name.clone()), m_idx);
+                    continue;
+                }
+                let sig = checker.register_method_sig(
+                    mid,
+                    &scopes,
+                    self_ty,
+                    &st_decl.name,
+                    m,
+                    "__m",
+                    &SubstEnv::empty(),
+                    0,
+                )?;
                 if m.name == "drop" {
                     if m.self_param != Some(SelfParam::Var)
                         || !m.params.is_empty()
@@ -676,88 +888,159 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
             }
         }
 
-        // 1b. Module top-level functions & extension methods.
+        // 1b. Module top-level functions & extension methods (concrete & generic).
         for item in &lmod.program.items {
             if let TopItem::Func(decl) = item {
-                if let Some(recv_path) = &decl.receiver {
-                    let recv_ty = resolve_type_path(recv_path, mid, &scopes, true, decl.span)?;
-                    if recv_ty == Type::Unit {
-                        return Err(CompileError::new(
-                            decl.span,
-                            "cannot define extension method on `unit`",
-                        ));
-                    }
+                if let Some(recv_tr) = &decl.receiver {
                     if decl.name == "drop" {
                         return Err(CompileError::new(
                             decl.span,
                             "`drop` destructors must be declared directly inside `struct` definitions",
                         ));
                     }
-                    if let Type::Struct(sid) = recv_ty {
-                        if checker.types.structs[sid.0]
-                            .fields
-                            .iter()
-                            .any(|f| f.name == decl.name)
+                    if decl.generics.is_empty() {
+                        let recv_ty = resolve_type(
+                            recv_tr,
+                            mid,
+                            &scopes,
+                            &mut checker,
+                            &SubstEnv::empty(),
+                            true,
+                            0,
+                        )?;
+                        if recv_ty == Type::Unit {
+                            return Err(CompileError::new(
+                                decl.span,
+                                "cannot define extension method on `unit`",
+                            ));
+                        }
+                        if let Type::Struct(sid) = recv_ty {
+                            if checker.types.structs[sid.0]
+                                .fields
+                                .iter()
+                                .any(|f| f.name == decl.name)
+                            {
+                                return Err(CompileError::new(
+                                    decl.span,
+                                    format!(
+                                        "extension method '{}' conflicts with field on struct '{}'",
+                                        decl.name,
+                                        checker.types.type_name(recv_ty)
+                                    ),
+                                ));
+                            }
+                            if checker.methods.contains_key(&(recv_ty, decl.name.clone()))
+                                || checker
+                                    .static_methods
+                                    .contains_key(&(recv_ty, decl.name.clone()))
+                                || checker
+                                    .concrete_generic_methods
+                                    .contains_key(&(sid, decl.name.clone()))
+                            {
+                                return Err(CompileError::new(
+                                    decl.span,
+                                    format!(
+                                        "extension method '{}.{}' conflicts with inherent method on `{}`",
+                                        checker.types.type_name(recv_ty),
+                                        decl.name,
+                                        checker.types.type_name(recv_ty)
+                                    ),
+                                ));
+                            }
+                        }
+                        if scopes[mid.0]
+                            .own_ext_methods
+                            .contains_key(&(recv_ty, decl.name.clone()))
                         {
                             return Err(CompileError::new(
                                 decl.span,
                                 format!(
-                                    "extension method '{}' conflicts with field on struct '{}'",
-                                    decl.name,
-                                    recv_path.join(".")
+                                    "duplicate extension method '{}.{}'",
+                                    checker.types.type_name(recv_ty),
+                                    decl.name
                                 ),
                             ));
                         }
-                        if checker.methods.contains_key(&(recv_ty, decl.name.clone()))
-                            || checker
-                                .static_methods
-                                .contains_key(&(recv_ty, decl.name.clone()))
-                        {
-                            return Err(CompileError::new(
-                                decl.span,
-                                format!(
-                                    "extension method '{}.{}' conflicts with inherent method on `{}`",
-                                    recv_path.join("."),
-                                    decl.name,
-                                    checker.types.type_name(recv_ty)
-                                ),
-                            ));
-                        }
-                    }
-                    if scopes[mid.0]
-                        .own_ext_methods
-                        .contains_key(&(recv_ty, decl.name.clone()))
-                    {
-                        return Err(CompileError::new(
-                            decl.span,
-                            format!(
-                                "duplicate extension method '{}.{}'",
-                                recv_path.join("."),
-                                decl.name
-                            ),
-                        ));
-                    }
-                    let recv_disp = recv_path.join("_");
-                    let sig = checker
-                        .register_method_sig(mid, &scopes, recv_ty, &recv_disp, decl, "__ext")?;
-                    let id = sig.id;
-                    scopes[mid.0]
-                        .own_ext_methods
-                        .insert((recv_ty, decl.name.clone()), (sig.clone(), decl.is_pub));
-                    scopes[mid.0]
-                        .visible_ext_methods
-                        .insert((recv_ty, decl.name.clone()), Binding::Unique(sig.clone()));
-                    if decl.is_pub {
+                        let recv_disp = sanitize_symbol(&checker.types.type_name(recv_ty));
+                        let sig = checker.register_method_sig(
+                            mid,
+                            &scopes,
+                            recv_ty,
+                            &recv_disp,
+                            decl,
+                            "__ext",
+                            &SubstEnv::empty(),
+                            0,
+                        )?;
+                        let id = sig.id;
                         scopes[mid.0]
-                            .export_ext_methods
+                            .own_ext_methods
+                            .insert((recv_ty, decl.name.clone()), (sig.clone(), decl.is_pub));
+                        scopes[mid.0]
+                            .visible_ext_methods
                             .insert((recv_ty, decl.name.clone()), Binding::Unique(sig.clone()));
+                        if decl.is_pub {
+                            scopes[mid.0]
+                                .export_ext_methods
+                                .insert((recv_ty, decl.name.clone()), Binding::Unique(sig.clone()));
+                        }
+                        pending_methods.push(PendingMethod {
+                            mod_id: mid,
+                            id,
+                            sig,
+                            decl,
+                        });
+                    } else {
+                        validate_generic_params(&decl.generics, &[], mid, &scopes, &mut checker)?;
+                        let target_key = classify_ext_target(
+                            recv_tr,
+                            mid,
+                            &scopes,
+                            &mut checker,
+                            &decl.generics,
+                        )?;
+                        if let ExtTargetKey::GenericStruct(gsid) = target_key {
+                            let st_decl = checker.generic_structs[gsid.0].1;
+                            if st_decl.fields.iter().any(|f| f.name == decl.name) {
+                                return Err(CompileError::new(
+                                    decl.span,
+                                    format!(
+                                        "extension method '{}' conflicts with field on struct '{}'",
+                                        decl.name, st_decl.name
+                                    ),
+                                ));
+                            }
+                            if st_decl.methods.iter().any(|m| m.name == decl.name) {
+                                return Err(CompileError::new(
+                                    decl.span,
+                                    format!(
+                                        "extension method '{}.{}' conflicts with inherent method",
+                                        st_decl.name, decl.name
+                                    ),
+                                ));
+                            }
+                        }
+                        let key = (target_key, decl.name.clone());
+                        if scopes[mid.0].own_generic_exts.contains_key(&key) {
+                            return Err(CompileError::new(
+                                decl.span,
+                                format!("duplicate generic extension method '{}'", decl.name),
+                            ));
+                        }
+                        let gext_id = GenericExtId(checker.generic_exts.len());
+                        checker.generic_exts.push((mid, decl));
+                        scopes[mid.0]
+                            .own_generic_exts
+                            .insert(key.clone(), (gext_id, decl.is_pub));
+                        scopes[mid.0]
+                            .visible_generic_exts
+                            .insert(key.clone(), Binding::Unique(gext_id));
+                        if decl.is_pub {
+                            scopes[mid.0]
+                                .export_generic_exts
+                                .insert(key, Binding::Unique(gext_id));
+                        }
                     }
-                    pending_methods.push(PendingMethod {
-                        mod_id: mid,
-                        id,
-                        sig,
-                        decl,
-                    });
                 } else {
                     if decl.self_param.is_some() {
                         return Err(CompileError::new(
@@ -772,7 +1055,9 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                         ));
                     }
                     if scopes[mid.0].own_types.contains_key(&decl.name)
+                        || scopes[mid.0].own_generic_types.contains_key(&decl.name)
                         || scopes[mid.0].own_funcs.contains_key(&decl.name)
+                        || scopes[mid.0].own_generic_funcs.contains_key(&decl.name)
                         || scopes[mid.0].own_globals.contains_key(&decl.name)
                     {
                         return Err(CompileError::new(
@@ -780,62 +1065,107 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                             format!("duplicate top-level symbol '{}'", decl.name),
                         ));
                     }
-                    let mut params = Vec::with_capacity(decl.params.len());
-                    for p in &decl.params {
-                        if p.name == "self" {
+                    if decl.generics.is_empty() {
+                        let mut params = Vec::with_capacity(decl.params.len());
+                        for p in &decl.params {
+                            if p.name == "self" {
+                                return Err(CompileError::new(
+                                    p.span,
+                                    "`self` parameter is only allowed in struct or extension methods",
+                                ));
+                            }
+                            let ty = resolve_type(
+                                &p.ty,
+                                mid,
+                                &scopes,
+                                &mut checker,
+                                &SubstEnv::empty(),
+                                true,
+                                0,
+                            )?;
+                            params.push((p.mode, p.name.clone(), ty));
+                        }
+                        let ret_ty = resolve_type(
+                            &decl.return_type,
+                            mid,
+                            &scopes,
+                            &mut checker,
+                            &SubstEnv::empty(),
+                            true,
+                            0,
+                        )?;
+                        let id = FuncId(checker.funcs.len());
+                        let symbol = if mid == graph.entry_id {
+                            decl.name.clone()
+                        } else {
+                            format!("m{}__{}", mid.0, decl.name)
+                        };
+                        let sig = FuncSig {
+                            id,
+                            owner_mod: mid.0,
+                            is_pub: decl.is_pub,
+                            symbol,
+                            params,
+                            return_type: ret_ty,
+                        };
+                        checker.funcs.push(None);
+                        scopes[mid.0]
+                            .own_funcs
+                            .insert(decl.name.clone(), (sig.clone(), decl.is_pub));
+                        scopes[mid.0]
+                            .visible_funcs
+                            .insert(decl.name.clone(), Binding::Unique(sig.clone()));
+                        if decl.is_pub {
+                            scopes[mid.0]
+                                .export_funcs
+                                .insert(decl.name.clone(), Binding::Unique(sig.clone()));
+                        }
+                        pending_top_funcs.push(PendingTopFunc {
+                            mod_id: mid,
+                            id,
+                            sig,
+                            decl,
+                        });
+                    } else {
+                        if decl.name == "main" {
                             return Err(CompileError::new(
-                                p.span,
-                                "`self` parameter is only allowed in struct or extension methods",
+                                decl.span,
+                                "entrypoint `main` cannot have generic parameters",
                             ));
                         }
-                        let ty = resolve_type(&p.ty, mid, &scopes, &mut checker.types, true)?;
-                        params.push((p.mode, p.name.clone(), ty));
-                    }
-                    let ret_ty =
-                        resolve_type(&decl.return_type, mid, &scopes, &mut checker.types, true)?;
-                    let id = FuncId(checker.funcs.len());
-                    let symbol = if mid == graph.entry_id {
-                        decl.name.clone()
-                    } else {
-                        format!("m{}__{}", mid.0, decl.name)
-                    };
-                    let sig = FuncSig {
-                        id,
-                        owner_mod: mid.0,
-                        is_pub: decl.is_pub,
-                        symbol,
-                        params,
-                        return_type: ret_ty,
-                    };
-                    checker.funcs.push(None);
-                    scopes[mid.0]
-                        .own_funcs
-                        .insert(decl.name.clone(), (sig.clone(), decl.is_pub));
-                    scopes[mid.0]
-                        .visible_funcs
-                        .insert(decl.name.clone(), Binding::Unique(sig.clone()));
-                    if decl.is_pub {
+                        for p in &decl.params {
+                            if p.name == "self" {
+                                return Err(CompileError::new(
+                                    p.span,
+                                    "`self` parameter is only allowed in struct or extension methods",
+                                ));
+                            }
+                        }
+                        validate_generic_params(&decl.generics, &[], mid, &scopes, &mut checker)?;
+                        let gfid = GenericFuncId(checker.generic_funcs.len());
+                        checker.generic_funcs.push((mid, decl));
                         scopes[mid.0]
-                            .export_funcs
-                            .insert(decl.name.clone(), Binding::Unique(sig.clone()));
+                            .own_generic_funcs
+                            .insert(decl.name.clone(), (gfid, decl.is_pub));
+                        scopes[mid.0]
+                            .visible_generic_funcs
+                            .insert(decl.name.clone(), Binding::Unique(gfid));
+                        if decl.is_pub {
+                            scopes[mid.0]
+                                .export_generic_funcs
+                                .insert(decl.name.clone(), Binding::Unique(gfid));
+                        }
                     }
-                    pending_top_funcs.push(PendingTopFunc {
-                        mod_id: mid,
-                        id,
-                        sig,
-                        decl,
-                    });
                 }
             }
         }
 
-        // 1c. Populate imported functions, globals, and extension methods from dependency exports.
+        // 1c. Populate imported functions, generic functions, globals, and extension methods.
         let mut my_scope = scopes[mid.0].clone();
         for imp in &lmod.imports {
             let target_scope = &scopes[imp.target_mod.0];
             match &imp.kind {
                 ResolvedUseKind::Module { .. } => {
-                    // Explicit module import enables `pub` extension methods defined in target module.
                     for ((ty, mname), binding) in &target_scope.export_ext_methods {
                         if let Binding::Unique(sig) = binding {
                             let msg = format!(
@@ -853,6 +1183,27 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                                     &mut my_scope.export_ext_methods,
                                     (*ty, mname.clone()),
                                     sig.clone(),
+                                    msg,
+                                );
+                            }
+                        }
+                    }
+                    for ((tkey, mname), binding) in &target_scope.export_generic_exts {
+                        if let Binding::Unique(geid) = binding {
+                            let msg = format!(
+                                "ambiguous generic extension method '{mname}'; imported from multiple modules"
+                            );
+                            insert_ext_binding(
+                                &mut my_scope.visible_generic_exts,
+                                (*tkey, mname.clone()),
+                                *geid,
+                                msg.clone(),
+                            );
+                            if imp.is_pub {
+                                insert_ext_binding(
+                                    &mut my_scope.export_generic_exts,
+                                    (*tkey, mname.clone()),
+                                    *geid,
                                     msg,
                                 );
                             }
@@ -887,6 +1238,7 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                     for (fname, binding) in &target_scope.export_funcs {
                         if let Binding::Unique(sig) = binding {
                             if !my_scope.own_funcs.contains_key(fname)
+                                && !my_scope.own_generic_funcs.contains_key(fname)
                                 && !my_scope.own_globals.contains_key(fname)
                             {
                                 let msg = format!(
@@ -909,9 +1261,36 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                             }
                         }
                     }
+                    for (fname, binding) in &target_scope.export_generic_funcs {
+                        if let Binding::Unique(gfid) = binding {
+                            if !my_scope.own_funcs.contains_key(fname)
+                                && !my_scope.own_generic_funcs.contains_key(fname)
+                                && !my_scope.own_globals.contains_key(fname)
+                            {
+                                let msg = format!(
+                                    "ambiguous imported generic function '{fname}'; use qualified path or `as` alias"
+                                );
+                                insert_binding(
+                                    &mut my_scope.visible_generic_funcs,
+                                    fname.clone(),
+                                    *gfid,
+                                    msg.clone(),
+                                );
+                                if imp.is_pub {
+                                    insert_binding(
+                                        &mut my_scope.export_generic_funcs,
+                                        fname.clone(),
+                                        *gfid,
+                                        msg,
+                                    );
+                                }
+                            }
+                        }
+                    }
                     for (gname, binding) in &target_scope.export_globals {
                         if let Binding::Unique(entry) = binding {
                             if !my_scope.own_funcs.contains_key(gname)
+                                && !my_scope.own_generic_funcs.contains_key(gname)
                                 && !my_scope.own_globals.contains_key(gname)
                             {
                                 let msg = format!(
@@ -956,6 +1335,27 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                             }
                         }
                     }
+                    for ((tkey, mname), binding) in &target_scope.export_generic_exts {
+                        if let Binding::Unique(geid) = binding {
+                            let msg = format!(
+                                "ambiguous generic extension method '{mname}'; imported from multiple modules"
+                            );
+                            insert_ext_binding(
+                                &mut my_scope.visible_generic_exts,
+                                (*tkey, mname.clone()),
+                                *geid,
+                                msg.clone(),
+                            );
+                            if imp.is_pub {
+                                insert_ext_binding(
+                                    &mut my_scope.export_generic_exts,
+                                    (*tkey, mname.clone()),
+                                    *geid,
+                                    msg,
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -965,7 +1365,9 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
         for item in &lmod.program.items {
             if let TopItem::Binding(bind) = item {
                 if scopes[mid.0].own_types.contains_key(&bind.name)
+                    || scopes[mid.0].own_generic_types.contains_key(&bind.name)
                     || scopes[mid.0].own_funcs.contains_key(&bind.name)
+                    || scopes[mid.0].own_generic_funcs.contains_key(&bind.name)
                     || scopes[mid.0].own_globals.contains_key(&bind.name)
                 {
                     return Err(CompileError::new(
@@ -974,7 +1376,9 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                     ));
                 }
                 let ty = match &bind.ty {
-                    Some(tr) => resolve_type(tr, mid, &scopes, &mut checker.types, true)?,
+                    Some(tr) => {
+                        resolve_type(tr, mid, &scopes, &mut checker, &SubstEnv::empty(), true, 0)?
+                    }
                     None => {
                         return Err(CompileError::new(
                             bind.span,
@@ -1037,6 +1441,12 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
 
     // Verify `main` entrypoint ONLY in `graph.entry_id`.
     let entry_scope = &scopes[graph.entry_id.0];
+    if entry_scope.own_generic_funcs.contains_key("main") {
+        return Err(CompileError::new(
+            Span::default(),
+            "entrypoint `main` cannot declare generic parameters",
+        ));
+    }
     let main_sig = entry_scope
         .own_funcs
         .get("main")
@@ -1054,12 +1464,42 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
         ));
     }
 
-    // Pass 2: Check all functions and methods across all modules.
+    // Pass 2: Check all concrete functions & methods, then drain monomorphization worklist until empty.
     for pf in pending_top_funcs {
-        checker.check_func_body(&scopes[pf.mod_id.0], &scopes, pf.id, &pf.sig, pf.decl, &[])?;
+        checker.check_func_body(
+            &scopes[pf.mod_id.0],
+            &scopes,
+            pf.id,
+            &pf.sig,
+            pf.decl,
+            &[],
+            SubstEnv::empty(),
+            0,
+        )?;
     }
     for pm in pending_methods {
-        checker.check_func_body(&scopes[pm.mod_id.0], &scopes, pm.id, &pm.sig, pm.decl, &[])?;
+        checker.check_func_body(
+            &scopes[pm.mod_id.0],
+            &scopes,
+            pm.id,
+            &pm.sig,
+            pm.decl,
+            &[],
+            SubstEnv::empty(),
+            0,
+        )?;
+    }
+    while let Some(job) = checker.mono_worklist.pop_front() {
+        checker.check_func_body(
+            &scopes[job.mod_id.0],
+            &scopes,
+            job.id,
+            &job.sig,
+            job.decl,
+            &[],
+            job.subst,
+            job.mono_depth,
+        )?;
     }
 
     let funcs: Vec<TypedFunc> = checker
@@ -1078,6 +1518,62 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
     })
 }
 
+fn import_type_symbol(
+    my_scope: &mut ModScope,
+    target_scope: &ModScope,
+    name: &str,
+    alias: Option<&str>,
+    is_pub: bool,
+    span: Span,
+) -> Result<(), CompileError> {
+    let bind_name = alias.unwrap_or(name).to_string();
+    let check_conflict = || -> Result<(), CompileError> {
+        if is_reserved_type_name(&bind_name) {
+            return Err(CompileError::new(
+                span,
+                format!("imported alias '{bind_name}' conflicts with built-in type"),
+            ));
+        }
+        if my_scope.own_types.contains_key(&bind_name)
+            || my_scope.own_generic_types.contains_key(&bind_name)
+        {
+            return Err(CompileError::new(
+                span,
+                format!("imported type '{bind_name}' conflicts with local type declaration"),
+            ));
+        }
+        Ok(())
+    };
+    if let Some(binding) = target_scope.export_types.get(name) {
+        let ty = binding.resolve(span)?;
+        check_conflict()?;
+        let msg = format!("ambiguous type '{bind_name}'; use qualified path or alias");
+        insert_binding(
+            &mut my_scope.visible_types,
+            bind_name.clone(),
+            ty,
+            msg.clone(),
+        );
+        if is_pub {
+            insert_binding(&mut my_scope.export_types, bind_name, ty, msg);
+        }
+    } else if let Some(binding) = target_scope.export_generic_types.get(name) {
+        let tpl = binding.resolve(span)?;
+        check_conflict()?;
+        let msg = format!("ambiguous generic type '{bind_name}'; use qualified path or alias");
+        insert_binding(
+            &mut my_scope.visible_generic_types,
+            bind_name.clone(),
+            tpl,
+            msg.clone(),
+        );
+        if is_pub {
+            insert_binding(&mut my_scope.export_generic_types, bind_name, tpl, msg);
+        }
+    }
+    Ok(())
+}
+
 fn import_single_value_or_ext(
     my_scope: &mut ModScope,
     target_scope: &ModScope,
@@ -1088,12 +1584,14 @@ fn import_single_value_or_ext(
     types: &TypeRegistry,
 ) -> Result<(), CompileError> {
     let bind_name = alias.unwrap_or(name).to_string();
-    let mut matched = target_scope.export_types.contains_key(name);
+    let mut matched = target_scope.export_types.contains_key(name)
+        || target_scope.export_generic_types.contains_key(name);
 
     if let Some(binding) = target_scope.export_funcs.get(name) {
         matched = true;
         let sig = binding.resolve(span)?;
         if my_scope.own_funcs.contains_key(&bind_name)
+            || my_scope.own_generic_funcs.contains_key(&bind_name)
             || my_scope.own_globals.contains_key(&bind_name)
         {
             return Err(CompileError::new(
@@ -1113,10 +1611,41 @@ fn import_single_value_or_ext(
         }
     }
 
+    if let Some(binding) = target_scope.export_generic_funcs.get(name) {
+        matched = true;
+        let gfid = binding.resolve(span)?;
+        if my_scope.own_funcs.contains_key(&bind_name)
+            || my_scope.own_generic_funcs.contains_key(&bind_name)
+            || my_scope.own_globals.contains_key(&bind_name)
+        {
+            return Err(CompileError::new(
+                span,
+                format!("imported symbol '{bind_name}' conflicts with local declaration"),
+            ));
+        }
+        let msg =
+            format!("ambiguous generic function '{bind_name}'; use qualified path or `as` alias");
+        insert_binding(
+            &mut my_scope.visible_generic_funcs,
+            bind_name.clone(),
+            gfid,
+            msg.clone(),
+        );
+        if is_pub {
+            insert_binding(
+                &mut my_scope.export_generic_funcs,
+                bind_name.clone(),
+                gfid,
+                msg,
+            );
+        }
+    }
+
     if let Some(binding) = target_scope.export_globals.get(name) {
         matched = true;
         let entry = binding.resolve(span)?;
         if my_scope.own_funcs.contains_key(&bind_name)
+            || my_scope.own_generic_funcs.contains_key(&bind_name)
             || my_scope.own_globals.contains_key(&bind_name)
         {
             return Err(CompileError::new(
@@ -1162,13 +1691,39 @@ fn import_single_value_or_ext(
                 }
             }
         }
+        for ((tkey, mname), binding) in &target_scope.export_generic_exts {
+            if mname == name {
+                matched = true;
+                let geid = binding.resolve(span)?;
+                let msg = format!(
+                    "ambiguous generic extension method '{mname}'; imported from multiple modules"
+                );
+                insert_ext_binding(
+                    &mut my_scope.visible_generic_exts,
+                    (*tkey, mname.clone()),
+                    geid,
+                    msg.clone(),
+                );
+                if is_pub {
+                    insert_ext_binding(
+                        &mut my_scope.export_generic_exts,
+                        (*tkey, mname.clone()),
+                        geid,
+                        msg,
+                    );
+                }
+            }
+        }
     }
 
     if !matched {
         let priv_note = if target_scope.own_types.contains_key(name)
+            || target_scope.own_generic_types.contains_key(name)
             || target_scope.own_funcs.contains_key(name)
+            || target_scope.own_generic_funcs.contains_key(name)
             || target_scope.own_globals.contains_key(name)
             || target_scope.own_ext_methods.keys().any(|(_, m)| m == name)
+            || target_scope.own_generic_exts.keys().any(|(_, m)| m == name)
         {
             format!("item '{name}' is private in target module (requires `pub`)")
         } else {
@@ -1185,6 +1740,86 @@ fn is_reserved_type_name(name: &str) -> bool {
             name,
             "Error" | "Result" | "_" | "vec" | "list" | "string" | "ptr" | "self"
         )
+}
+
+fn generic_param_name(p: &GenericParam) -> (&str, Span) {
+    match p {
+        GenericParam::Type { name, span } | GenericParam::Const { name, span, .. } => {
+            (name.as_str(), *span)
+        }
+    }
+}
+
+fn validate_generic_params<'ast>(
+    params: &[GenericParam],
+    parent_params: &[GenericParam],
+    cur_mod: ModuleId,
+    all_scopes: &[ModScope],
+    checker: &mut Checker<'ast>,
+) -> Result<(), CompileError> {
+    let mut seen: HashSet<&str> = parent_params
+        .iter()
+        .map(|p| generic_param_name(p).0)
+        .collect();
+    for p in params {
+        let (name, span) = generic_param_name(p);
+        if is_reserved_type_name(name) {
+            return Err(CompileError::new(
+                span,
+                format!("generic parameter name '{name}' is reserved"),
+            ));
+        }
+        if !seen.insert(name) {
+            return Err(CompileError::new(
+                span,
+                format!("duplicate or shadowing generic parameter '{name}'"),
+            ));
+        }
+        if let GenericParam::Const { ty: Some(tr), .. } = p {
+            let cty = resolve_type(
+                tr,
+                cur_mod,
+                all_scopes,
+                checker,
+                &SubstEnv::empty(),
+                true,
+                0,
+            )?;
+            if !cty.is_int() || cty == Type::Trit {
+                return Err(CompileError::new(
+                    tr.span,
+                    format!(
+                        "const generic parameter '{name}' requires balanced integer type (`i3`, `i9`, or `i27`), found `{}`",
+                        checker.types.type_name(cty)
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_symbol(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn format_mono_name(base: &str, args: &[MonoArg], types: &TypeRegistry) -> String {
+    let parts: Vec<String> = args
+        .iter()
+        .map(|a| match a {
+            MonoArg::Type(t) => types.type_name(*t),
+            MonoArg::Const(n) => n.to_string(),
+        })
+        .collect();
+    format!("{base}<{}>", parts.join(", "))
 }
 
 fn resolve_module_path(
@@ -1244,7 +1879,11 @@ fn resolve_type_path(
         .export_types
         .get(tname)
         .ok_or_else(|| {
-            if all_scopes[target_mid.0].own_types.contains_key(tname) {
+            if all_scopes[target_mid.0].own_types.contains_key(tname)
+                || all_scopes[target_mid.0]
+                    .own_generic_types
+                    .contains_key(tname)
+            {
                 CompileError::new(span, format!("type '{tname}' is private (requires `pub`)"))
             } else {
                 CompileError::new(
@@ -1260,12 +1899,196 @@ fn resolve_type_path(
         .resolve(span)
 }
 
-fn resolve_type(
+fn resolve_generic_type_path(
+    path: &[String],
+    cur_mod: ModuleId,
+    all_scopes: &[ModScope],
+    span: Span,
+) -> Result<GenericTypeTemplate, CompileError> {
+    if path.len() == 1 {
+        let name = &path[0];
+        let scope = &all_scopes[cur_mod.0];
+        if let Some(binding) = scope.visible_generic_types.get(name) {
+            return binding.resolve(span);
+        }
+        return Err(CompileError::new(
+            span,
+            format!("unknown generic type '{name}'"),
+        ));
+    }
+    let scope = &all_scopes[cur_mod.0];
+    let target_mid = resolve_module_path(scope, all_scopes, &path[..path.len() - 1], span)?;
+    let tname = path.last().unwrap();
+    all_scopes[target_mid.0]
+        .export_generic_types
+        .get(tname)
+        .ok_or_else(|| {
+            if all_scopes[target_mid.0]
+                .own_generic_types
+                .contains_key(tname)
+                || all_scopes[target_mid.0].own_types.contains_key(tname)
+            {
+                CompileError::new(span, format!("type '{tname}' is private (requires `pub`)"))
+            } else {
+                CompileError::new(
+                    span,
+                    format!(
+                        "unknown type '{}' in module '{}'",
+                        tname,
+                        path[..path.len() - 1].join(".")
+                    ),
+                )
+            }
+        })?
+        .resolve(span)
+}
+
+fn classify_ext_target<'ast>(
+    recv_tr: &TypeRef,
+    mid: ModuleId,
+    all_scopes: &[ModScope],
+    checker: &mut Checker<'ast>,
+    decl_generics: &[GenericParam],
+) -> Result<ExtTargetKey, CompileError> {
+    if recv_tr.single_name() == Some("ptr") {
+        return Ok(ExtTargetKey::Ptr);
+    }
+    if recv_tr.is_var_ptr || recv_tr.nullable {
+        return Err(CompileError::new(
+            recv_tr.span,
+            "invalid receiver type modifier on extension method",
+        ));
+    }
+    match recv_tr.single_name() {
+        Some("vec") => return Ok(ExtTargetKey::Vec),
+        Some("list") => return Ok(ExtTargetKey::List),
+        Some("Result") => return Ok(ExtTargetKey::Result),
+        Some(name)
+            if recv_tr.generics.is_empty()
+                && decl_generics
+                    .iter()
+                    .any(|p| generic_param_name(p).0 == name) =>
+        {
+            return Err(CompileError::new(
+                recv_tr.span,
+                format!(
+                    "extension method receiver cannot be bare generic parameter `{name}` (interfaces are deferred to P3-B2)"
+                ),
+            ));
+        }
+        _ => {}
+    }
+    if let Ok(tpl) = resolve_generic_type_path(&recv_tr.path, mid, all_scopes, recv_tr.span) {
+        return Ok(match tpl {
+            GenericTypeTemplate::Struct(gsid) => ExtTargetKey::GenericStruct(gsid),
+            GenericTypeTemplate::Enum(geid) => ExtTargetKey::GenericEnum(geid),
+        });
+    }
+    let concrete = resolve_type(
+        recv_tr,
+        mid,
+        all_scopes,
+        checker,
+        &SubstEnv::empty(),
+        true,
+        0,
+    )?;
+    Ok(ExtTargetKey::Concrete(concrete))
+}
+
+fn resolve_const_arg(
+    arg: &TypeArg,
+    subst: &SubstEnv,
+    param_span: Span,
+) -> Result<u32, CompileError> {
+    match arg {
+        TypeArg::ConstInt(n, _) => Ok(*n),
+        TypeArg::Type(tr)
+            if tr.generics.is_empty() && !tr.is_var_ptr && !tr.nullable && tr.path.len() == 1 =>
+        {
+            subst.consts.get(&tr.path[0]).copied().ok_or_else(|| {
+                CompileError::new(
+                    tr.span,
+                    format!(
+                        "const generic argument '{}' must be a non-negative integer constant or bound const parameter",
+                        tr.path[0]
+                    ),
+                )
+            })
+        }
+        TypeArg::Type(tr) => Err(CompileError::new(
+            tr.span.merge(param_span),
+            "expected non-negative integer constant length for const generic argument",
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_mono_args<'ast>(
+    template_params: &[GenericParam],
+    type_args: &[TypeArg],
+    cur_mod: ModuleId,
+    all_scopes: &[ModScope],
+    checker: &mut Checker<'ast>,
+    subst: &SubstEnv,
+    finalize_widths: bool,
+    depth: usize,
+    span: Span,
+) -> Result<Vec<MonoArg>, CompileError> {
+    if type_args.len() != template_params.len() {
+        return Err(CompileError::new(
+            span,
+            format!(
+                "expected {} generic argument(s), found {}",
+                template_params.len(),
+                type_args.len()
+            ),
+        ));
+    }
+    let mut out = Vec::with_capacity(template_params.len());
+    for (param, arg) in template_params.iter().zip(type_args) {
+        match param {
+            GenericParam::Type { name, .. } => {
+                let TypeArg::Type(inner) = arg else {
+                    return Err(CompileError::new(
+                        span,
+                        format!("generic parameter `{name}` expects a type argument"),
+                    ));
+                };
+                let resolved = resolve_type(
+                    inner,
+                    cur_mod,
+                    all_scopes,
+                    checker,
+                    subst,
+                    finalize_widths,
+                    depth,
+                )?;
+                out.push(MonoArg::Type(resolved));
+            }
+            GenericParam::Const { span: pspan, .. } => {
+                let val = resolve_const_arg(arg, subst, *pspan)?;
+                if i64::from(val) > btvm::core::H {
+                    return Err(CompileError::new(
+                        span,
+                        format!("const generic length {val} exceeds BTVM H bound"),
+                    ));
+                }
+                out.push(MonoArg::Const(val));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn resolve_type<'ast>(
     tr: &TypeRef,
     cur_mod: ModuleId,
     all_scopes: &[ModScope],
-    types: &mut TypeRegistry,
+    checker: &mut Checker<'ast>,
+    subst: &SubstEnv,
     finalize_widths: bool,
+    depth: usize,
 ) -> Result<Type, CompileError> {
     if tr.single_name() == Some("ptr") {
         if tr.generics.len() != 1 {
@@ -1275,14 +2098,22 @@ fn resolve_type(
             ));
         }
         let elem_ty = match &tr.generics[0] {
-            TypeArg::Type(inner) => {
-                resolve_type(inner, cur_mod, all_scopes, types, finalize_widths)?
-            }
+            TypeArg::Type(inner) => resolve_type(
+                inner,
+                cur_mod,
+                all_scopes,
+                checker,
+                subst,
+                finalize_widths,
+                depth,
+            )?,
             TypeArg::ConstInt(_, sp) => {
                 return Err(CompileError::new(*sp, "`ptr<T>` argument must be a type"));
             }
         };
-        let pid = types.intern_ptr(elem_ty, tr.is_var_ptr, tr.nullable);
+        let pid = checker
+            .types
+            .intern_ptr(elem_ty, tr.is_var_ptr, tr.nullable);
         return Ok(Type::Ptr(pid));
     }
     if tr.is_var_ptr {
@@ -1296,6 +2127,23 @@ fn resolve_type(
             tr.span,
             "suffix `?` is only supported on `ptr<T>` pointer types in P3-A4a",
         ));
+    }
+    if let Some(name) = tr.single_name() {
+        if let Some(&ty) = subst.types.get(name) {
+            if !tr.generics.is_empty() {
+                return Err(CompileError::new(
+                    tr.span,
+                    format!("type parameter `{name}` cannot accept generic arguments"),
+                ));
+            }
+            return Ok(ty);
+        }
+        if subst.consts.contains_key(name) {
+            return Err(CompileError::new(
+                tr.span,
+                format!("const generic parameter `{name}` cannot be used as a type"),
+            ));
+        }
     }
     if let Some(name @ ("Result" | "list")) = tr.single_name() {
         let arity = if name == "Result" { 2 } else { 1 };
@@ -1314,26 +2162,36 @@ fn resolve_type(
                 ty,
                 cur_mod,
                 all_scopes,
-                types,
+                checker,
+                subst,
                 finalize_widths,
+                depth,
             )?);
         }
         return Ok(if name == "Result" {
-            if finalize_widths && args.iter().any(|&ty| types.width_trits(ty) == u32::MAX) {
+            if finalize_widths
+                && checker.instantiating_types == 0
+                && args
+                    .iter()
+                    .any(|&ty| checker.types.width_trits(ty) == u32::MAX)
+            {
                 return Err(CompileError::new(
                     tr.span,
                     "Result width exceeds u32 capacity",
                 ));
             }
-            Type::Enum(types.intern_result(args[0], args[1]))
-        } else if finalize_widths {
+            Type::Enum(checker.types.intern_result(args[0], args[1]))
+        } else if finalize_widths && checker.instantiating_types == 0 {
             Type::List(
-                types
+                checker
+                    .types
                     .intern_list_checked(args[0])
                     .map_err(|msg| CompileError::new(tr.span, msg))?,
             )
         } else {
-            Type::List(types.intern_list(args[0]))
+            let lid = checker.types.intern_list(args[0]);
+            checker.pending_layout_lists.push((lid, tr.span));
+            Type::List(lid)
         });
     }
     if tr.single_name() == Some("vec") {
@@ -1344,9 +2202,15 @@ fn resolve_type(
             ));
         }
         let elem_ty = match &tr.generics[0] {
-            TypeArg::Type(inner) => {
-                resolve_type(inner, cur_mod, all_scopes, types, finalize_widths)?
-            }
+            TypeArg::Type(inner) => resolve_type(
+                inner,
+                cur_mod,
+                all_scopes,
+                checker,
+                subst,
+                finalize_widths,
+                depth,
+            )?,
             TypeArg::ConstInt(_, sp) => {
                 return Err(CompileError::new(
                     *sp,
@@ -1354,31 +2218,555 @@ fn resolve_type(
                 ));
             }
         };
-        let len = match &tr.generics[1] {
-            TypeArg::ConstInt(n, _) => *n,
-            TypeArg::Type(t) => {
-                return Err(CompileError::new(
-                    t.span,
-                    "second argument of `vec<T, N>` must be a non-negative integer length",
-                ));
-            }
-        };
-        let vid = if finalize_widths {
-            types
+        let len = resolve_const_arg(&tr.generics[1], subst, tr.span)?;
+        let vid = if finalize_widths && checker.instantiating_types == 0 {
+            checker
+                .types
                 .intern_vec_checked(elem_ty, len)
                 .map_err(|m| CompileError::new(tr.span, m))?
         } else {
-            types.intern_vec(elem_ty, len)
+            let vid = checker.types.intern_vec(elem_ty, len);
+            checker.pending_layout_vecs.push((vid, tr.span));
+            vid
         };
         return Ok(Type::Vec(vid));
     }
-    if !tr.generics.is_empty() {
+
+    if let Ok(concrete) = resolve_type_path(&tr.path, cur_mod, all_scopes, true, tr.span) {
+        if !tr.generics.is_empty() {
+            return Err(CompileError::new(
+                tr.span,
+                format!(
+                    "type `{}` does not accept generic arguments",
+                    tr.path.join(".")
+                ),
+            ));
+        }
+        return Ok(concrete);
+    }
+
+    let tpl = resolve_generic_type_path(&tr.path, cur_mod, all_scopes, tr.span)?;
+    match tpl {
+        GenericTypeTemplate::Struct(gsid) => {
+            let gen_params = checker.generic_structs[gsid.0].1.generics.clone();
+            if tr.generics.is_empty() {
+                return Err(CompileError::new(
+                    tr.span,
+                    format!(
+                        "generic struct `{}` requires {} generic argument(s)",
+                        tr.path.join("."),
+                        gen_params.len()
+                    ),
+                ));
+            }
+            let args = resolve_mono_args(
+                &gen_params,
+                &tr.generics,
+                cur_mod,
+                all_scopes,
+                checker,
+                subst,
+                finalize_widths,
+                depth,
+                tr.span,
+            )?;
+            let sid = checker.instantiate_struct(
+                gsid,
+                args,
+                all_scopes,
+                depth,
+                finalize_widths,
+                tr.span,
+            )?;
+            Ok(Type::Struct(sid))
+        }
+        GenericTypeTemplate::Enum(geid) => {
+            let gen_params = checker.generic_enums[geid.0].1.generics.clone();
+            if tr.generics.is_empty() {
+                return Err(CompileError::new(
+                    tr.span,
+                    format!(
+                        "generic enum `{}` requires {} generic argument(s)",
+                        tr.path.join("."),
+                        gen_params.len()
+                    ),
+                ));
+            }
+            let args = resolve_mono_args(
+                &gen_params,
+                &tr.generics,
+                cur_mod,
+                all_scopes,
+                checker,
+                subst,
+                finalize_widths,
+                depth,
+                tr.span,
+            )?;
+            let eid = checker.instantiate_enum(
+                geid,
+                args,
+                all_scopes,
+                depth,
+                finalize_widths,
+                tr.span,
+            )?;
+            Ok(Type::Enum(eid))
+        }
+    }
+}
+
+fn try_resolve_type_partial<'ast>(
+    tr: &TypeRef,
+    cur_mod: ModuleId,
+    all_scopes: &[ModScope],
+    checker: &mut Checker<'ast>,
+    subst: &SubstEnv,
+) -> Option<Type> {
+    if tr.generics.is_empty() && tr.path.len() == 1 {
+        if let Some(&ty) = subst.types.get(&tr.path[0]) {
+            return (!tr.is_var_ptr && !tr.nullable).then_some(ty);
+        }
+    }
+    resolve_type(tr, cur_mod, all_scopes, checker, subst, true, 0).ok()
+}
+
+fn build_subst_from_mono(params: &[GenericParam], args: &[MonoArg]) -> SubstEnv {
+    let mut env = SubstEnv::empty();
+    for (p, a) in params.iter().zip(args) {
+        match (p, a) {
+            (GenericParam::Type { name, .. }, MonoArg::Type(t)) => {
+                env.types.insert(name.clone(), *t);
+            }
+            (GenericParam::Const { name, .. }, MonoArg::Const(n)) => {
+                env.consts.insert(name.clone(), *n);
+            }
+            _ => unreachable!("matched mono arg kinds"),
+        }
+    }
+    env
+}
+
+fn unify_const_arg(
+    arg: &TypeArg,
+    actual: u32,
+    template_params: &[GenericParam],
+    subst: &mut SubstEnv,
+    span: Span,
+) -> Result<(), CompileError> {
+    match arg {
+        TypeArg::ConstInt(n, _) => {
+            if *n != actual {
+                return Err(CompileError::new(
+                    span,
+                    format!("const length mismatch: expected {n}, found {actual}"),
+                ));
+            }
+            Ok(())
+        }
+        TypeArg::Type(tr)
+            if tr.generics.is_empty() && !tr.is_var_ptr && !tr.nullable && tr.path.len() == 1 =>
+        {
+            let name = &tr.path[0];
+            if !template_params
+                .iter()
+                .any(|p| matches!(p, GenericParam::Const { name: cn, .. } if cn == name))
+            {
+                return Err(CompileError::new(
+                    tr.span,
+                    format!("expected const generic parameter, found `{name}`"),
+                ));
+            }
+            if let Some(&prev) = subst.consts.get(name) {
+                if prev != actual {
+                    return Err(CompileError::new(
+                        span,
+                        format!(
+                            "conflicting lengths for const generic `{name}`: {prev} vs {actual}"
+                        ),
+                    ));
+                }
+            } else {
+                subst.consts.insert(name.clone(), actual);
+            }
+            Ok(())
+        }
+        _ => Err(CompileError::new(
+            span,
+            "invalid const generic position in pattern",
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unify_type_ref<'ast>(
+    expected: &TypeRef,
+    actual: Type,
+    def_mod: ModuleId,
+    all_scopes: &[ModScope],
+    template_params: &[GenericParam],
+    subst: &mut SubstEnv,
+    expandable: &mut HashSet<String>,
+    checker: &mut Checker<'ast>,
+    allow_implicit_widen: bool,
+    span: Span,
+) -> Result<(), CompileError> {
+    if let Some(name) = expected.single_name() {
+        if template_params
+            .iter()
+            .any(|p| matches!(p, GenericParam::Type { name: pn, .. } if pn == name))
+        {
+            if !expected.generics.is_empty() || expected.is_var_ptr || expected.nullable {
+                return Err(CompileError::new(
+                    expected.span,
+                    format!("invalid modifiers on generic type parameter `{name}`"),
+                ));
+            }
+            if let Some(&prev) = subst.types.get(name) {
+                if prev == actual {
+                    return Ok(());
+                }
+                if allow_implicit_widen {
+                    if checker.types.can_implicit_widen(actual, prev) {
+                        return Ok(());
+                    }
+                    if expandable.contains(name) {
+                        if let Some(wider) = checker.types.unify_branch(prev, actual) {
+                            subst.types.insert(name.to_string(), wider);
+                            return Ok(());
+                        }
+                    }
+                }
+                return Err(CompileError::new(
+                    span,
+                    format!(
+                        "conflicting types inferred for `{name}`: `{}` vs `{}`",
+                        checker.types.type_name(prev),
+                        checker.types.type_name(actual)
+                    ),
+                ));
+            }
+            subst.types.insert(name.to_string(), actual);
+            if allow_implicit_widen {
+                expandable.insert(name.to_string());
+            } else {
+                expandable.remove(name);
+            }
+            return Ok(());
+        }
+        if template_params
+            .iter()
+            .any(|p| matches!(p, GenericParam::Const { name: cn, .. } if cn == name))
+        {
+            return Err(CompileError::new(
+                expected.span,
+                format!("const generic parameter `{name}` cannot be matched as a type"),
+            ));
+        }
+    }
+
+    if expected.single_name() == Some("ptr") && expected.generics.len() == 1 {
+        let Type::Ptr(pid) = actual else {
+            return Err(CompileError::new(
+                span,
+                format!(
+                    "expected pointer type, found `{}`",
+                    checker.types.type_name(actual)
+                ),
+            ));
+        };
+        let pdef = checker.types.ptrs[pid.0].clone();
+        let compat = if allow_implicit_widen {
+            (pdef.is_var || !expected.is_var_ptr) && (!pdef.nullable || expected.nullable)
+        } else {
+            pdef.is_var == expected.is_var_ptr && pdef.nullable == expected.nullable
+        };
+        if !compat {
+            return Err(CompileError::new(
+                span,
+                format!(
+                    "incompatible pointer qualifiers for `{}`",
+                    checker.types.type_name(actual)
+                ),
+            ));
+        }
+        let TypeArg::Type(inner) = &expected.generics[0] else {
+            return Err(CompileError::new(
+                expected.span,
+                "expected type in `ptr<T>`",
+            ));
+        };
+        return unify_type_ref(
+            inner,
+            pdef.elem,
+            def_mod,
+            all_scopes,
+            template_params,
+            subst,
+            expandable,
+            checker,
+            false,
+            span,
+        );
+    }
+
+    if expected.single_name() == Some("vec") && expected.generics.len() == 2 {
+        let Type::Vec(vid) = actual else {
+            return Err(CompileError::new(
+                span,
+                format!(
+                    "expected `vec`, found `{}`",
+                    checker.types.type_name(actual)
+                ),
+            ));
+        };
+        let vdef = checker.types.vecs[vid.0].clone();
+        let TypeArg::Type(inner) = &expected.generics[0] else {
+            return Err(CompileError::new(
+                expected.span,
+                "expected element type in `vec`",
+            ));
+        };
+        unify_type_ref(
+            inner,
+            vdef.elem,
+            def_mod,
+            all_scopes,
+            template_params,
+            subst,
+            expandable,
+            checker,
+            false,
+            span,
+        )?;
+        return unify_const_arg(
+            &expected.generics[1],
+            vdef.len,
+            template_params,
+            subst,
+            span,
+        );
+    }
+
+    if expected.single_name() == Some("list") && expected.generics.len() == 1 {
+        let Type::List(lid) = actual else {
+            return Err(CompileError::new(
+                span,
+                format!(
+                    "expected `list`, found `{}`",
+                    checker.types.type_name(actual)
+                ),
+            ));
+        };
+        let elem = checker.types.lists[lid.0].elem;
+        let TypeArg::Type(inner) = &expected.generics[0] else {
+            return Err(CompileError::new(
+                expected.span,
+                "expected element type in `list`",
+            ));
+        };
+        return unify_type_ref(
+            inner,
+            elem,
+            def_mod,
+            all_scopes,
+            template_params,
+            subst,
+            expandable,
+            checker,
+            false,
+            span,
+        );
+    }
+
+    if expected.single_name() == Some("Result") && expected.generics.len() == 2 {
+        let Type::Enum(eid) = actual else {
+            return Err(CompileError::new(
+                span,
+                format!(
+                    "expected `Result`, found `{}`",
+                    checker.types.type_name(actual)
+                ),
+            ));
+        };
+        let Some((ok_ty, err_ty)) = checker.types.result_types(eid) else {
+            return Err(CompileError::new(
+                span,
+                format!(
+                    "expected `Result`, found `{}`",
+                    checker.types.type_name(actual)
+                ),
+            ));
+        };
+        for (arg, ty) in expected.generics.iter().zip([ok_ty, err_ty]) {
+            let TypeArg::Type(inner) = arg else {
+                return Err(CompileError::new(
+                    expected.span,
+                    "expected type in `Result`",
+                ));
+            };
+            unify_type_ref(
+                inner,
+                ty,
+                def_mod,
+                all_scopes,
+                template_params,
+                subst,
+                expandable,
+                checker,
+                false,
+                span,
+            )?;
+        }
+        return Ok(());
+    }
+
+    if !expected.generics.is_empty() {
+        if let Ok(tpl) =
+            resolve_generic_type_path(&expected.path, def_mod, all_scopes, expected.span)
+        {
+            match (tpl, actual) {
+                (GenericTypeTemplate::Struct(gsid), Type::Struct(sid)) => {
+                    let Some((orig_id, orig_args)) = checker.types.struct_origin(sid) else {
+                        return Err(CompileError::new(
+                            span,
+                            format!(
+                                "expected `{}<...>`, found `{}`",
+                                expected.path.join("."),
+                                checker.types.type_name(actual)
+                            ),
+                        ));
+                    };
+                    if orig_id != gsid.0 || expected.generics.len() != orig_args.len() {
+                        return Err(CompileError::new(
+                            span,
+                            format!(
+                                "type mismatch: expected `{}<...>`, found `{}`",
+                                expected.path.join("."),
+                                checker.types.type_name(actual)
+                            ),
+                        ));
+                    }
+                    let orig_args = orig_args.to_vec();
+                    for (targ, marg) in expected.generics.iter().zip(orig_args) {
+                        match (targ, marg) {
+                            (TypeArg::Type(inner), MonoArg::Type(mty)) => {
+                                unify_type_ref(
+                                    inner,
+                                    mty,
+                                    def_mod,
+                                    all_scopes,
+                                    template_params,
+                                    subst,
+                                    expandable,
+                                    checker,
+                                    false,
+                                    span,
+                                )?;
+                            }
+                            (arg, MonoArg::Const(mc)) => {
+                                unify_const_arg(arg, mc, template_params, subst, span)?;
+                            }
+                            _ => {
+                                return Err(CompileError::new(
+                                    span,
+                                    "mismatched generic argument kind",
+                                ));
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                (GenericTypeTemplate::Enum(geid), Type::Enum(eid)) => {
+                    let Some((orig_id, orig_args)) = checker.types.enum_origin(eid) else {
+                        return Err(CompileError::new(
+                            span,
+                            format!(
+                                "expected `{}<...>`, found `{}`",
+                                expected.path.join("."),
+                                checker.types.type_name(actual)
+                            ),
+                        ));
+                    };
+                    if orig_id != geid.0 || expected.generics.len() != orig_args.len() {
+                        return Err(CompileError::new(
+                            span,
+                            format!(
+                                "type mismatch: expected `{}<...>`, found `{}`",
+                                expected.path.join("."),
+                                checker.types.type_name(actual)
+                            ),
+                        ));
+                    }
+                    let orig_args = orig_args.to_vec();
+                    for (targ, marg) in expected.generics.iter().zip(orig_args) {
+                        match (targ, marg) {
+                            (TypeArg::Type(inner), MonoArg::Type(mty)) => {
+                                unify_type_ref(
+                                    inner,
+                                    mty,
+                                    def_mod,
+                                    all_scopes,
+                                    template_params,
+                                    subst,
+                                    expandable,
+                                    checker,
+                                    false,
+                                    span,
+                                )?;
+                            }
+                            (arg, MonoArg::Const(mc)) => {
+                                unify_const_arg(arg, mc, template_params, subst, span)?;
+                            }
+                            _ => {
+                                return Err(CompileError::new(
+                                    span,
+                                    "mismatched generic argument kind",
+                                ));
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                _ => {
+                    return Err(CompileError::new(
+                        span,
+                        format!(
+                            "type mismatch: expected `{}`, found `{}`",
+                            expected.path.join("."),
+                            checker.types.type_name(actual)
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    let concrete = resolve_type(
+        expected,
+        def_mod,
+        all_scopes,
+        checker,
+        &SubstEnv::empty(),
+        true,
+        0,
+    )?;
+    let ok = if allow_implicit_widen {
+        checker.types.can_implicit_widen(actual, concrete)
+    } else {
+        actual == concrete
+    };
+    if !ok {
         return Err(CompileError::new(
-            tr.span,
-            "user generic types are deferred to P3-B",
+            span,
+            format!(
+                "expected `{}`, found `{}`",
+                checker.types.type_name(concrete),
+                checker.types.type_name(actual)
+            ),
         ));
     }
-    resolve_type_path(&tr.path, cur_mod, all_scopes, true, tr.span)
+    Ok(())
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -1387,189 +2775,637 @@ enum VisitState {
     Done,
 }
 
-fn compute_composite_layouts(
-    types: &mut TypeRegistry,
-    struct_decls: &[(StructId, ModuleId, &StructDecl)],
-    enum_decls: &[(EnumId, ModuleId, &EnumDecl)],
-) -> Result<(), CompileError> {
-    let mut state: HashMap<(bool, usize), VisitState> = HashMap::new();
-
-    fn visit_type(
-        ty: Type,
-        span: Span,
-        types: &mut TypeRegistry,
-        struct_decls: &HashMap<StructId, &StructDecl>,
-        enum_decls: &HashMap<EnumId, &EnumDecl>,
-        state: &mut HashMap<(bool, usize), VisitState>,
-    ) -> Result<u32, CompileError> {
-        match ty {
-            Type::Struct(cs) => visit((false, cs.0), span, types, struct_decls, enum_decls, state),
-            Type::Enum(ce) => visit((true, ce.0), span, types, struct_decls, enum_decls, state),
-            Type::Ptr(_) => Ok(27), // Fixed 27T address breaks recursive value containment!
-            Type::Vec(vid) => {
-                let elem = types.vecs[vid.0].elem;
-                let len = types.vecs[vid.0].len;
-                if i64::from(len) > btvm::core::H {
-                    return Err(CompileError::new(
-                        span,
-                        format!(
-                            "vector length {len} exceeds BTVM H bound ({})",
-                            btvm::core::H
-                        ),
-                    ));
-                }
-                let elem_w = visit_type(elem, span, types, struct_decls, enum_decls, state)?;
-                if len > 0 && elem_w == 0 {
-                    return Err(CompileError::new(
-                        span,
-                        format!(
-                            "non-empty `vec<{}, {len}>` cannot have zero-width element type",
-                            types.type_name(elem)
-                        ),
-                    ));
-                }
-                let total = elem_w.checked_mul(len).ok_or_else(|| {
-                    CompileError::new(span, "vector layout width exceeds u32 capacity")
-                })?;
-                types.vecs[vid.0].elem_width_trits = elem_w;
-                types.vecs[vid.0].width_trits = total;
-                Ok(total)
-            }
-            scalar => Ok(scalar.width_trits()),
-        }
-    }
-
-    fn visit(
-        key: (bool, usize), // (is_enum, idx)
-        span: Span,
-        types: &mut TypeRegistry,
-        struct_decls: &HashMap<StructId, &StructDecl>,
-        enum_decls: &HashMap<EnumId, &EnumDecl>,
-        state: &mut HashMap<(bool, usize), VisitState>,
-    ) -> Result<u32, CompileError> {
-        match state.get(&key) {
-            Some(VisitState::Done) => {
-                let ty = if key.0 {
-                    Type::Enum(EnumId(key.1))
-                } else {
-                    Type::Struct(StructId(key.1))
-                };
-                return Ok(types.width_trits(ty));
-            }
-            Some(VisitState::Visiting) => {
-                return Err(CompileError::new(
-                    span,
-                    "recursive composite type has infinite size",
-                ));
-            }
-            None => {}
-        }
-        state.insert(key, VisitState::Visiting);
-
-        if !key.0 {
-            let sid = key.1;
-            let num_fields = types.structs[sid].fields.len();
-            let mut offset = 0u32;
-            for fidx in 0..num_fields {
-                let fty = types.structs[sid].fields[fidx].ty;
-                let fspan = struct_decls
-                    .get(&StructId(sid))
-                    .map_or(span, |d| d.fields[fidx].span);
-                let fw = visit_type(fty, fspan, types, struct_decls, enum_decls, state)?;
-                let fdef = &mut types.structs[sid].fields[fidx];
-                fdef.offset_trits = offset;
-                fdef.width_trits = fw;
-                offset = offset.checked_add(fw).ok_or_else(|| {
-                    CompileError::new(fspan, "struct layout width exceeds u32 capacity")
-                })?;
-            }
-            types.structs[sid].width_trits = offset;
-            state.insert(key, VisitState::Done);
-            Ok(offset)
-        } else {
-            let eid = key.1;
-            let payload_base = types.enums[eid].payload_offset_trits;
-            let num_vars = types.enums[eid].variants.len();
-            let mut max_payload = 0u32;
-            for vidx in 0..num_vars {
-                let num_fields = types.enums[eid].variants[vidx].fields.len();
-                let mut v_off = 0u32;
-                for fidx in 0..num_fields {
-                    let fty = types.enums[eid].variants[vidx].fields[fidx].ty;
-                    let fspan = enum_decls
-                        .get(&EnumId(eid))
-                        .map_or(span, |d| d.variants[vidx].fields[fidx].span);
-                    let fw = visit_type(fty, fspan, types, struct_decls, enum_decls, state)?;
-                    let fdef = &mut types.enums[eid].variants[vidx].fields[fidx];
-                    fdef.offset_trits = payload_base + v_off;
-                    fdef.width_trits = fw;
-                    v_off = v_off.checked_add(fw).ok_or_else(|| {
-                        CompileError::new(fspan, "enum variant layout width exceeds u32 capacity")
-                    })?;
-                }
-                types.enums[eid].variants[vidx].payload_width_trits = v_off;
-                max_payload = max_payload.max(v_off);
-            }
-            let total = payload_base
-                .checked_add(max_payload)
-                .ok_or_else(|| CompileError::new(span, "enum layout width exceeds u32 capacity"))?;
-            types.enums[eid].max_payload_width_trits = max_payload;
-            types.enums[eid].width_trits = total;
-            state.insert(key, VisitState::Done);
-            Ok(total)
-        }
-    }
-
-    let struct_map = struct_decls
-        .iter()
-        .map(|&(id, _, decl)| (id, decl))
-        .collect();
-    let enum_map: HashMap<_, _> = enum_decls.iter().map(|&(id, _, decl)| (id, decl)).collect();
-    for &(sid, _, decl) in struct_decls {
-        visit(
-            (false, sid.0),
-            decl.span,
-            types,
-            &struct_map,
-            &enum_map,
-            &mut state,
-        )?;
-    }
-    for idx in 0..types.enums.len() {
-        let span = enum_map
-            .get(&EnumId(idx))
-            .map_or(Span::default(), |d| d.span);
-        visit((true, idx), span, types, &struct_map, &enum_map, &mut state)?;
-    }
-    for idx in 0..types.lists.len() {
-        let width = visit_type(
-            types.lists[idx].elem,
-            Span::default(),
-            types,
-            &struct_map,
-            &enum_map,
-            &mut state,
-        )?;
-        if width == 0 {
-            return Err(CompileError::new(
-                Span::default(),
-                "list element type cannot have zero width",
-            ));
-        }
-        types.lists[idx].elem_width_trits = width;
-    }
-    Ok(())
-}
-
-struct Checker {
+struct Checker<'ast> {
     types: TypeRegistry,
     globals: Vec<TypedGlobal>,
     funcs: Vec<Option<TypedFunc>>,
     methods: HashMap<(Type, String), FuncSig>,
     static_methods: HashMap<(Type, String), FuncSig>,
+    concrete_struct_decls: HashMap<StructId, (ModuleId, &'ast StructDecl)>,
+    concrete_generic_methods: HashMap<(StructId, String), usize>,
+    generic_structs: Vec<(ModuleId, &'ast StructDecl)>,
+    generic_enums: Vec<(ModuleId, &'ast EnumDecl)>,
+    generic_funcs: Vec<(ModuleId, &'ast FuncDecl)>,
+    generic_exts: Vec<(ModuleId, &'ast FuncDecl)>,
+    struct_mono_cache: HashMap<(GenericStructId, Vec<MonoArg>), StructId>,
+    enum_mono_cache: HashMap<(GenericEnumId, Vec<MonoArg>), EnumId>,
+    func_mono_cache: HashMap<FuncMonoKey, FuncSig>,
+    mono_worklist: VecDeque<PendingMonoBody<'ast>>,
+    instantiating_types: usize,
+    pending_layout_structs: Vec<(StructId, Span)>,
+    pending_layout_enums: Vec<(EnumId, Span)>,
+    pending_layout_lists: Vec<(ListId, Span)>,
+    pending_layout_vecs: Vec<(VecId, Span)>,
+    layout_state: HashMap<(bool, usize), VisitState>,
 }
 
-impl Checker {
+impl<'ast> Checker<'ast> {
+    fn new() -> Self {
+        Self {
+            types: TypeRegistry::new(),
+            globals: Vec::new(),
+            funcs: Vec::new(),
+            methods: HashMap::new(),
+            static_methods: HashMap::new(),
+            concrete_struct_decls: HashMap::new(),
+            concrete_generic_methods: HashMap::new(),
+            generic_structs: Vec::new(),
+            generic_enums: Vec::new(),
+            generic_funcs: Vec::new(),
+            generic_exts: Vec::new(),
+            struct_mono_cache: HashMap::new(),
+            enum_mono_cache: HashMap::new(),
+            func_mono_cache: HashMap::new(),
+            mono_worklist: VecDeque::new(),
+            instantiating_types: 0,
+            pending_layout_structs: Vec::new(),
+            pending_layout_enums: Vec::new(),
+            pending_layout_lists: Vec::new(),
+            pending_layout_vecs: Vec::new(),
+            layout_state: HashMap::new(),
+        }
+    }
+
+    fn finalize_pending_layouts(&mut self) -> Result<(), CompileError> {
+        fn visit_type(
+            ty: Type,
+            span: Span,
+            types: &mut TypeRegistry,
+            state: &mut HashMap<(bool, usize), VisitState>,
+        ) -> Result<u32, CompileError> {
+            match ty {
+                Type::Struct(cs) => visit((false, cs.0), span, types, state),
+                Type::Enum(ce) => visit((true, ce.0), span, types, state),
+                Type::Ptr(_) => Ok(27),
+                Type::Vec(vid) => {
+                    let elem = types.vecs[vid.0].elem;
+                    let len = types.vecs[vid.0].len;
+                    if i64::from(len) > btvm::core::H {
+                        return Err(CompileError::new(
+                            span,
+                            format!(
+                                "vector length {len} exceeds BTVM H bound ({})",
+                                btvm::core::H
+                            ),
+                        ));
+                    }
+                    let elem_w = visit_type(elem, span, types, state)?;
+                    if len > 0 && elem_w == 0 {
+                        return Err(CompileError::new(
+                            span,
+                            format!(
+                                "non-empty `vec<{}, {len}>` cannot have zero-width element type",
+                                types.type_name(elem)
+                            ),
+                        ));
+                    }
+                    let total = elem_w.checked_mul(len).ok_or_else(|| {
+                        CompileError::new(span, "vector layout width exceeds u32 capacity")
+                    })?;
+                    types.vecs[vid.0].elem_width_trits = elem_w;
+                    types.vecs[vid.0].width_trits = total;
+                    Ok(total)
+                }
+                scalar => Ok(scalar.width_trits()),
+            }
+        }
+
+        fn visit(
+            key: (bool, usize),
+            span: Span,
+            types: &mut TypeRegistry,
+            state: &mut HashMap<(bool, usize), VisitState>,
+        ) -> Result<u32, CompileError> {
+            match state.get(&key) {
+                Some(VisitState::Done) => {
+                    let ty = if key.0 {
+                        Type::Enum(EnumId(key.1))
+                    } else {
+                        Type::Struct(StructId(key.1))
+                    };
+                    return Ok(types.width_trits(ty));
+                }
+                Some(VisitState::Visiting) => {
+                    return Err(CompileError::new(
+                        span,
+                        "recursive composite type has infinite size",
+                    ));
+                }
+                None => {}
+            }
+            state.insert(key, VisitState::Visiting);
+
+            if !key.0 {
+                let sid = key.1;
+                let num_fields = types.structs[sid].fields.len();
+                let mut offset = 0u32;
+                for fidx in 0..num_fields {
+                    let fty = types.structs[sid].fields[fidx].ty;
+                    let fw = visit_type(fty, span, types, state)?;
+                    let fdef = &mut types.structs[sid].fields[fidx];
+                    fdef.offset_trits = offset;
+                    fdef.width_trits = fw;
+                    offset = offset.checked_add(fw).ok_or_else(|| {
+                        CompileError::new(span, "struct layout width exceeds u32 capacity")
+                    })?;
+                }
+                types.structs[sid].width_trits = offset;
+                state.insert(key, VisitState::Done);
+                Ok(offset)
+            } else {
+                let eid = key.1;
+                let payload_base = types.enums[eid].payload_offset_trits;
+                let num_vars = types.enums[eid].variants.len();
+                let mut max_payload = 0u32;
+                for vidx in 0..num_vars {
+                    let num_fields = types.enums[eid].variants[vidx].fields.len();
+                    let mut v_off = 0u32;
+                    for fidx in 0..num_fields {
+                        let fty = types.enums[eid].variants[vidx].fields[fidx].ty;
+                        let fw = visit_type(fty, span, types, state)?;
+                        let fdef = &mut types.enums[eid].variants[vidx].fields[fidx];
+                        fdef.offset_trits = payload_base + v_off;
+                        fdef.width_trits = fw;
+                        v_off = v_off.checked_add(fw).ok_or_else(|| {
+                            CompileError::new(
+                                span,
+                                "enum variant layout width exceeds u32 capacity",
+                            )
+                        })?;
+                    }
+                    types.enums[eid].variants[vidx].payload_width_trits = v_off;
+                    max_payload = max_payload.max(v_off);
+                }
+                let total = payload_base.checked_add(max_payload).ok_or_else(|| {
+                    CompileError::new(span, "enum layout width exceeds u32 capacity")
+                })?;
+                types.enums[eid].max_payload_width_trits = max_payload;
+                types.enums[eid].width_trits = total;
+                state.insert(key, VisitState::Done);
+                Ok(total)
+            }
+        }
+
+        while !self.pending_layout_structs.is_empty()
+            || !self.pending_layout_enums.is_empty()
+            || !self.pending_layout_vecs.is_empty()
+            || !self.pending_layout_lists.is_empty()
+        {
+            let structs_todo = std::mem::take(&mut self.pending_layout_structs);
+            let enums_todo = std::mem::take(&mut self.pending_layout_enums);
+            let vecs_todo = std::mem::take(&mut self.pending_layout_vecs);
+            let lists_todo = std::mem::take(&mut self.pending_layout_lists);
+
+            for (sid, sp) in structs_todo {
+                visit((false, sid.0), sp, &mut self.types, &mut self.layout_state)?;
+            }
+            for (eid, sp) in enums_todo {
+                visit((true, eid.0), sp, &mut self.types, &mut self.layout_state)?;
+            }
+            for idx in 0..self.types.enums.len() {
+                if self.types.result_types(EnumId(idx)).is_some()
+                    && !self.layout_state.contains_key(&(true, idx))
+                {
+                    visit(
+                        (true, idx),
+                        Span::default(),
+                        &mut self.types,
+                        &mut self.layout_state,
+                    )?;
+                }
+            }
+            for (vid, sp) in vecs_todo {
+                visit_type(Type::Vec(vid), sp, &mut self.types, &mut self.layout_state)?;
+            }
+            for (lid, sp) in lists_todo {
+                let elem = self.types.lists[lid.0].elem;
+                let width = visit_type(elem, sp, &mut self.types, &mut self.layout_state)?;
+                if width == 0 {
+                    return Err(CompileError::new(
+                        sp,
+                        "list element type cannot have zero width",
+                    ));
+                }
+                self.types.lists[lid.0].elem_width_trits = width;
+            }
+        }
+        Ok(())
+    }
+
+    fn instantiate_struct(
+        &mut self,
+        gsid: GenericStructId,
+        args: Vec<MonoArg>,
+        all_scopes: &[ModScope],
+        depth: usize,
+        finalize_widths: bool,
+        span: Span,
+    ) -> Result<StructId, CompileError> {
+        if let Some(&sid) = self.struct_mono_cache.get(&(gsid, args.clone())) {
+            return Ok(sid);
+        }
+        if depth >= MAX_MONO_DEPTH {
+            return Err(CompileError::new(
+                span,
+                "generic instantiation depth limit exceeded (possible infinite recursive generic type)",
+            ));
+        }
+        let (def_mod, decl) = self.generic_structs[gsid.0];
+        let child_subst = build_subst_from_mono(&decl.generics, &args);
+        let mono_name = format_mono_name(&decl.name, &args, &self.types);
+        let sid = StructId(self.types.structs.len());
+        self.types.structs.push(StructDef {
+            id: sid,
+            owner_mod: def_mod.0,
+            is_pub: decl.is_pub,
+            name: mono_name,
+            fields: Vec::new(),
+            width_trits: 0,
+            drop_fn: None,
+        });
+        self.types.set_struct_origin(sid, gsid.0, args.clone());
+        self.struct_mono_cache.insert((gsid, args), sid);
+        self.instantiating_types += 1;
+
+        let inner_res: Result<(), CompileError> = (|| {
+            let mut fdefs = Vec::with_capacity(decl.fields.len());
+            for f in &decl.fields {
+                let fty = resolve_type(
+                    &f.ty,
+                    def_mod,
+                    all_scopes,
+                    self,
+                    &child_subst,
+                    false,
+                    depth + 1,
+                )?;
+                if fty == Type::Unit {
+                    return Err(CompileError::new(
+                        f.span,
+                        "struct fields cannot have type `unit`",
+                    ));
+                }
+                fdefs.push(FieldDef {
+                    is_pub: f.is_pub,
+                    name: f.name.clone(),
+                    ty: fty,
+                    is_var: f.mutability == Mutability::Var,
+                    offset_trits: 0,
+                    width_trits: 0,
+                });
+            }
+            self.types.structs[sid.0].fields = fdefs;
+            self.pending_layout_structs.push((sid, decl.span));
+
+            if let Some(m) = decl.methods.iter().find(|m| m.name == "drop") {
+                let sig = self.register_method_sig(
+                    def_mod,
+                    all_scopes,
+                    Type::Struct(sid),
+                    &sanitize_symbol(&self.types.structs[sid.0].name.clone()),
+                    m,
+                    "__m",
+                    &child_subst,
+                    depth + 1,
+                )?;
+                if m.self_param != Some(SelfParam::Var)
+                    || !m.params.is_empty()
+                    || sig.return_type != Type::Unit
+                {
+                    return Err(CompileError::new(
+                        m.span,
+                        "destructor `drop` must have exact signature `func drop(var self) -> unit`",
+                    ));
+                }
+                self.types.structs[sid.0].drop_fn = Some(sig.id.0);
+                self.methods
+                    .insert((Type::Struct(sid), "drop".to_string()), sig.clone());
+                self.mono_worklist.push_back(PendingMonoBody {
+                    mod_id: def_mod,
+                    id: sig.id,
+                    sig,
+                    decl: m,
+                    subst: child_subst,
+                    mono_depth: depth + 1,
+                });
+            }
+            Ok(())
+        })();
+
+        self.instantiating_types -= 1;
+        inner_res?;
+        if finalize_widths && self.instantiating_types == 0 {
+            self.finalize_pending_layouts()?;
+        }
+        Ok(sid)
+    }
+
+    fn instantiate_enum(
+        &mut self,
+        geid: GenericEnumId,
+        args: Vec<MonoArg>,
+        all_scopes: &[ModScope],
+        depth: usize,
+        finalize_widths: bool,
+        span: Span,
+    ) -> Result<EnumId, CompileError> {
+        if let Some(&eid) = self.enum_mono_cache.get(&(geid, args.clone())) {
+            return Ok(eid);
+        }
+        if depth >= MAX_MONO_DEPTH {
+            return Err(CompileError::new(
+                span,
+                "generic instantiation depth limit exceeded (possible infinite recursive generic type)",
+            ));
+        }
+        let (def_mod, decl) = self.generic_enums[geid.0];
+        let child_subst = build_subst_from_mono(&decl.generics, &args);
+        let mono_name = format_mono_name(&decl.name, &args, &self.types);
+        let (tag_ty, tag_base) =
+            TypeRegistry::enum_tag_spec(decl.variants.len()).expect("validated generic enum");
+        let tag_w = tag_ty.width_trits();
+        let mut vdefs = Vec::with_capacity(decl.variants.len());
+        for (vidx, vdecl) in decl.variants.iter().enumerate() {
+            vdefs.push(EnumVariantDef {
+                name: vdecl.name.clone(),
+                tag_value: tag_base + vidx as i64,
+                fields: Vec::new(),
+                payload_width_trits: 0,
+            });
+        }
+        let eid = EnumId(self.types.enums.len());
+        self.types.enums.push(EnumDef {
+            id: eid,
+            owner_mod: def_mod.0,
+            is_pub: decl.is_pub,
+            name: mono_name,
+            tag_ty,
+            payload_offset_trits: tag_w,
+            max_payload_width_trits: 0,
+            width_trits: tag_w,
+            variants: vdefs,
+        });
+        self.types.set_enum_origin(eid, geid.0, args.clone());
+        self.enum_mono_cache.insert((geid, args), eid);
+        self.instantiating_types += 1;
+
+        let inner_res: Result<(), CompileError> = (|| {
+            for (vidx, vdecl) in decl.variants.iter().enumerate() {
+                let mut vfdefs = Vec::with_capacity(vdecl.fields.len());
+                for f in &vdecl.fields {
+                    let fty = resolve_type(
+                        &f.ty,
+                        def_mod,
+                        all_scopes,
+                        self,
+                        &child_subst,
+                        false,
+                        depth + 1,
+                    )?;
+                    if fty == Type::Unit {
+                        return Err(CompileError::new(
+                            f.span,
+                            "enum payload fields cannot have type `unit`",
+                        ));
+                    }
+                    vfdefs.push(FieldDef {
+                        is_pub: true,
+                        name: f.name.clone(),
+                        ty: fty,
+                        is_var: f.mutability == Mutability::Var,
+                        offset_trits: 0,
+                        width_trits: 0,
+                    });
+                }
+                self.types.enums[eid.0].variants[vidx].fields = vfdefs;
+            }
+            self.pending_layout_enums.push((eid, decl.span));
+            Ok(())
+        })();
+
+        self.instantiating_types -= 1;
+        inner_res?;
+        if finalize_widths && self.instantiating_types == 0 {
+            self.finalize_pending_layouts()?;
+        }
+        Ok(eid)
+    }
+
+    fn instantiate_top_func(
+        &mut self,
+        gfid: GenericFuncId,
+        args: Vec<MonoArg>,
+        all_scopes: &[ModScope],
+        depth: usize,
+        span: Span,
+    ) -> Result<FuncSig, CompileError> {
+        let key = FuncMonoKey::TopFunc(gfid, args.clone());
+        if let Some(sig) = self.func_mono_cache.get(&key) {
+            return Ok(sig.clone());
+        }
+        if depth >= MAX_MONO_DEPTH {
+            return Err(CompileError::new(
+                span,
+                "generic instantiation depth limit exceeded (possible infinite recursive generic function)",
+            ));
+        }
+        let (def_mod, decl) = self.generic_funcs[gfid.0];
+        let subst = build_subst_from_mono(&decl.generics, &args);
+        let mut params = Vec::with_capacity(decl.params.len());
+        for p in &decl.params {
+            let ty = resolve_type(&p.ty, def_mod, all_scopes, self, &subst, true, depth + 1)?;
+            params.push((p.mode, p.name.clone(), ty));
+        }
+        let ret_ty = resolve_type(
+            &decl.return_type,
+            def_mod,
+            all_scopes,
+            self,
+            &subst,
+            true,
+            depth + 1,
+        )?;
+        let id = FuncId(self.funcs.len());
+        let symbol = format!(
+            "m{}__{}__mono_{}",
+            def_mod.0,
+            sanitize_symbol(&decl.name),
+            id.0
+        );
+        let sig = FuncSig {
+            id,
+            owner_mod: def_mod.0,
+            is_pub: decl.is_pub,
+            symbol,
+            params,
+            return_type: ret_ty,
+        };
+        self.funcs.push(None);
+        self.func_mono_cache.insert(key, sig.clone());
+        self.mono_worklist.push_back(PendingMonoBody {
+            mod_id: def_mod,
+            id,
+            sig: sig.clone(),
+            decl,
+            subst,
+            mono_depth: depth + 1,
+        });
+        Ok(sig)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn instantiate_struct_method(
+        &mut self,
+        gsid: GenericStructId,
+        method_idx: usize,
+        struct_args: &[MonoArg],
+        method_args: Vec<MonoArg>,
+        recv_sid: StructId,
+        all_scopes: &[ModScope],
+        depth: usize,
+        span: Span,
+    ) -> Result<FuncSig, CompileError> {
+        let mut combined_args = struct_args.to_vec();
+        combined_args.extend(method_args);
+        let key = FuncMonoKey::StructMethod(gsid, method_idx, combined_args.clone());
+        if let Some(sig) = self.func_mono_cache.get(&key) {
+            return Ok(sig.clone());
+        }
+        if depth >= MAX_MONO_DEPTH {
+            return Err(CompileError::new(
+                span,
+                "generic instantiation depth limit exceeded (possible infinite recursive generic method)",
+            ));
+        }
+        let (def_mod, st_decl) = self.generic_structs[gsid.0];
+        let mdecl = &st_decl.methods[method_idx];
+        let mut all_params = st_decl.generics.clone();
+        all_params.extend(mdecl.generics.clone());
+        let subst = build_subst_from_mono(&all_params, &combined_args);
+        let recv_ty = Type::Struct(recv_sid);
+        let recv_disp = sanitize_symbol(&self.types.structs[recv_sid.0].name.clone());
+        let sig = self.register_method_sig(
+            def_mod,
+            all_scopes,
+            recv_ty,
+            &recv_disp,
+            mdecl,
+            "__m",
+            &subst,
+            depth + 1,
+        )?;
+        self.func_mono_cache.insert(key, sig.clone());
+        if mdecl.generics.is_empty() {
+            if mdecl.self_param.is_some() {
+                self.methods
+                    .insert((recv_ty, mdecl.name.clone()), sig.clone());
+            } else {
+                self.static_methods
+                    .insert((recv_ty, mdecl.name.clone()), sig.clone());
+            }
+        }
+        self.mono_worklist.push_back(PendingMonoBody {
+            mod_id: def_mod,
+            id: sig.id,
+            sig: sig.clone(),
+            decl: mdecl,
+            subst,
+            mono_depth: depth + 1,
+        });
+        Ok(sig)
+    }
+
+    fn instantiate_concrete_struct_method(
+        &mut self,
+        recv_sid: StructId,
+        method_idx: usize,
+        method_args: Vec<MonoArg>,
+        all_scopes: &[ModScope],
+        depth: usize,
+        span: Span,
+    ) -> Result<FuncSig, CompileError> {
+        let key = FuncMonoKey::ConcreteStructMethod(recv_sid, method_idx, method_args.clone());
+        if let Some(sig) = self.func_mono_cache.get(&key) {
+            return Ok(sig.clone());
+        }
+        if depth >= MAX_MONO_DEPTH {
+            return Err(CompileError::new(
+                span,
+                "generic instantiation depth limit exceeded (possible infinite recursive generic method)",
+            ));
+        }
+        let (def_mod, st_decl) = self.concrete_struct_decls[&recv_sid];
+        let mdecl = &st_decl.methods[method_idx];
+        let subst = build_subst_from_mono(&mdecl.generics, &method_args);
+        let recv_ty = Type::Struct(recv_sid);
+        let recv_disp = sanitize_symbol(&self.types.structs[recv_sid.0].name.clone());
+        let sig = self.register_method_sig(
+            def_mod,
+            all_scopes,
+            recv_ty,
+            &recv_disp,
+            mdecl,
+            "__m",
+            &subst,
+            depth + 1,
+        )?;
+        self.func_mono_cache.insert(key, sig.clone());
+        self.mono_worklist.push_back(PendingMonoBody {
+            mod_id: def_mod,
+            id: sig.id,
+            sig: sig.clone(),
+            decl: mdecl,
+            subst,
+            mono_depth: depth + 1,
+        });
+        Ok(sig)
+    }
+
+    fn instantiate_ext_method(
+        &mut self,
+        geid: GenericExtId,
+        args: Vec<MonoArg>,
+        recv_ty: Type,
+        all_scopes: &[ModScope],
+        depth: usize,
+        span: Span,
+    ) -> Result<FuncSig, CompileError> {
+        let key = FuncMonoKey::ExtMethod(geid, args.clone());
+        if let Some(sig) = self.func_mono_cache.get(&key) {
+            return Ok(sig.clone());
+        }
+        if depth >= MAX_MONO_DEPTH {
+            return Err(CompileError::new(
+                span,
+                "generic instantiation depth limit exceeded (possible infinite recursive extension method)",
+            ));
+        }
+        let (def_mod, decl) = self.generic_exts[geid.0];
+        let subst = build_subst_from_mono(&decl.generics, &args);
+        let recv_disp = sanitize_symbol(&self.types.type_name(recv_ty));
+        let sig = self.register_method_sig(
+            def_mod,
+            all_scopes,
+            recv_ty,
+            &recv_disp,
+            decl,
+            "__ext",
+            &subst,
+            depth + 1,
+        )?;
+        self.func_mono_cache.insert(key, sig.clone());
+        self.mono_worklist.push_back(PendingMonoBody {
+            mod_id: def_mod,
+            id: sig.id,
+            sig: sig.clone(),
+            decl,
+            subst,
+            mono_depth: depth + 1,
+        });
+        Ok(sig)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn register_method_sig(
         &mut self,
         cur_mod: ModuleId,
@@ -1578,6 +3414,8 @@ impl Checker {
         recv_name: &str,
         decl: &FuncDecl,
         prefix: &str,
+        subst: &SubstEnv,
+        depth: usize,
     ) -> Result<FuncSig, CompileError> {
         let mut params =
             Vec::with_capacity(decl.params.len() + usize::from(decl.self_param.is_some()));
@@ -1596,15 +3434,17 @@ impl Checker {
                     "method receiver `self` must be the first parameter",
                 ));
             }
-            let ty = resolve_type(&p.ty, cur_mod, all_scopes, &mut self.types, true)?;
+            let ty = resolve_type(&p.ty, cur_mod, all_scopes, self, subst, true, depth)?;
             params.push((p.mode, p.name.clone(), ty));
         }
         let ret_ty = resolve_type(
             &decl.return_type,
             cur_mod,
             all_scopes,
-            &mut self.types,
+            self,
+            subst,
             true,
+            depth,
         )?;
         let id = FuncId(self.funcs.len());
         let symbol = format!(
@@ -1630,15 +3470,10 @@ impl Checker {
         expr: &Expr,
         target: Type,
     ) -> Result<TypedExpr, CompileError> {
-        let mut funcs_scratch = Vec::new();
         let mut fn_ctx = FnChecker {
-            types: &mut self.types,
+            checker: self,
             scope,
             all_scopes,
-            all_funcs: &mut funcs_scratch,
-            methods: &self.methods,
-            static_methods: &self.static_methods,
-            globals: &self.globals,
             local_scopes: vec![HashMap::new()],
             func_scopes: vec![HashMap::new()],
             block_owned_stack: vec![Vec::new()],
@@ -1650,13 +3485,17 @@ impl Checker {
             in_global_init: true,
             in_unsafe: false,
             active_borrows: Vec::new(),
-            symbol_prefix: "__global",
+            symbol_prefix: "__global".to_string(),
+            subst: SubstEnv::empty(),
+            mono_depth: 0,
+            local_func_cache: HashMap::new(),
         };
         let checked = fn_ctx.check_expr_ctx(expr, Some(target), true)?;
         debug_assert!(fn_ctx.locals.is_empty());
         fn_ctx.coerce_to(checked, target, expr.span)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_func_body(
         &mut self,
         scope: &ModScope,
@@ -1665,17 +3504,15 @@ impl Checker {
         sig: &FuncSig,
         decl: &FuncDecl,
         outer_funcs: &[HashMap<String, FuncSig>],
+        subst: SubstEnv,
+        mono_depth: usize,
     ) -> Result<(), CompileError> {
         let mut func_scopes = outer_funcs.to_vec();
         func_scopes.push(HashMap::new());
         let mut fn_ctx = FnChecker {
-            types: &mut self.types,
+            checker: self,
             scope,
             all_scopes,
-            all_funcs: &mut self.funcs,
-            methods: &self.methods,
-            static_methods: &self.static_methods,
-            globals: &self.globals,
             local_scopes: vec![HashMap::new()],
             func_scopes,
             block_owned_stack: Vec::new(),
@@ -1687,7 +3524,10 @@ impl Checker {
             in_global_init: false,
             in_unsafe: false,
             active_borrows: Vec::new(),
-            symbol_prefix: &sig.symbol,
+            symbol_prefix: sig.symbol.clone(),
+            subst,
+            mono_depth,
+            local_func_cache: HashMap::new(),
         };
 
         let mut param_ids = Vec::with_capacity(sig.params.len());
@@ -1756,14 +3596,10 @@ impl Checker {
     }
 }
 
-struct FnChecker<'a> {
-    types: &'a mut TypeRegistry,
+struct FnChecker<'a, 'ast> {
+    checker: &'a mut Checker<'ast>,
     scope: &'a ModScope,
     all_scopes: &'a [ModScope],
-    all_funcs: &'a mut Vec<Option<TypedFunc>>,
-    methods: &'a HashMap<(Type, String), FuncSig>,
-    static_methods: &'a HashMap<(Type, String), FuncSig>,
-    globals: &'a [TypedGlobal],
     local_scopes: Vec<HashMap<String, VarEntry>>,
     func_scopes: Vec<HashMap<String, FuncSig>>,
     block_owned_stack: Vec<Vec<VarId>>,
@@ -1775,10 +3611,13 @@ struct FnChecker<'a> {
     in_global_init: bool,
     in_unsafe: bool,
     active_borrows: Vec<ActiveBorrow>,
-    symbol_prefix: &'a str,
+    symbol_prefix: String,
+    subst: SubstEnv,
+    mono_depth: usize,
+    local_func_cache: HashMap<(usize, usize), FuncId>,
 }
 
-impl<'a> FnChecker<'a> {
+impl<'a, 'ast> FnChecker<'a, 'ast> {
     fn check_shared_borrow(&self, path: &PlacePath, span: Span) -> Result<(), CompileError> {
         for b in &self.active_borrows {
             if b.exclusive && paths_overlap(&b.path, path) {
@@ -1898,11 +3737,510 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    fn lookup_generic_func(
+        &self,
+        name: &str,
+        span: Span,
+    ) -> Result<Option<GenericFuncId>, CompileError> {
+        match self.scope.visible_generic_funcs.get(name) {
+            Some(b) => Ok(Some(b.resolve(span)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn collect_generic_ext_candidates(
+        &self,
+        recv_ty: Type,
+        method: &str,
+        span: Span,
+    ) -> Result<Vec<GenericExtId>, CompileError> {
+        let mut keys = Vec::with_capacity(2);
+        keys.push(ExtTargetKey::Concrete(recv_ty));
+        match recv_ty {
+            Type::Struct(sid) => {
+                if let Some((gsid, _)) = self.checker.types.struct_origin(sid) {
+                    keys.push(ExtTargetKey::GenericStruct(GenericStructId(gsid)));
+                }
+            }
+            Type::Enum(eid) => {
+                if self.checker.types.result_types(eid).is_some() {
+                    keys.push(ExtTargetKey::Result);
+                }
+                if let Some((geid, _)) = self.checker.types.enum_origin(eid) {
+                    keys.push(ExtTargetKey::GenericEnum(GenericEnumId(geid)));
+                }
+            }
+            Type::Vec(_) => keys.push(ExtTargetKey::Vec),
+            Type::List(_) => keys.push(ExtTargetKey::List),
+            Type::Ptr(_) => keys.push(ExtTargetKey::Ptr),
+            _ => {}
+        }
+        let mut out = Vec::new();
+        for tk in keys {
+            if let Some(binding) = self
+                .scope
+                .visible_generic_exts
+                .get(&(tk, method.to_string()))
+            {
+                let geid = binding.resolve(span)?;
+                if !out.contains(&geid) {
+                    out.push(geid);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn check_enum_variant_ctor(
+        &mut self,
+        eid: EnumId,
+        tname: &str,
+        member: &str,
+        generics: &[TypeArg],
+        args: &[Expr],
+        span: Span,
+    ) -> Result<TypedExpr, CompileError> {
+        if !generics.is_empty() {
+            return Err(CompileError::new(
+                span,
+                format!(
+                    "enum variant `{tname}.{member}` does not take method-level generic parameters"
+                ),
+            ));
+        }
+        let vdef = self.checker.types.enums[eid.0]
+            .variants
+            .iter()
+            .enumerate()
+            .find(|(_, v)| v.name == member)
+            .map(|(idx, v)| (idx, v.clone()));
+        let Some((vidx, vdef)) = vdef else {
+            return Err(CompileError::new(
+                span,
+                format!("enum '{tname}' has no variant '{member}'"),
+            ));
+        };
+        if args.len() != vdef.fields.len() {
+            return Err(CompileError::new(
+                span,
+                format!(
+                    "variant '{tname}.{member}' expects {} argument(s), found {}",
+                    vdef.fields.len(),
+                    args.len()
+                ),
+            ));
+        }
+        let mut typed_args = Vec::with_capacity(args.len());
+        for (a, fdef) in args.iter().zip(&vdef.fields) {
+            let checked = self.check_expr_consume(a, Some(fdef.ty))?;
+            let coerced = self.coerce_to(checked, fdef.ty, a.span)?;
+            typed_args.push((fdef.offset_trits, coerced));
+        }
+        Ok(TypedExpr {
+            kind: TypedExprKind::EnumConstruct {
+                enum_id: eid,
+                variant_idx: vidx,
+                args: typed_args,
+            },
+            ty: Type::Enum(eid),
+            span,
+        })
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn check_generic_call_inferred<F>(
+        &mut self,
+        display_name: &str,
+        def_mod: ModuleId,
+        generic_params: &[GenericParam],
+        self_param: Option<(SelfParam, &TypeRef)>,
+        params: &[Param],
+        return_type: &TypeRef,
+        pre_subst: SubstEnv,
+        explicit_type_args: &[TypeArg],
+        arg_exprs: &[&Expr],
+        prechecked_recv: Option<(&Expr, TypedExpr)>,
+        hint: Option<Type>,
+        span: Span,
+        instantiate_fn: F,
+    ) -> Result<TypedExpr, CompileError>
+    where
+        F: FnOnce(&mut Checker<'ast>, Vec<MonoArg>, Span) -> Result<FuncSig, CompileError>,
+    {
+        if self.in_global_init {
+            return Err(CompileError::new(
+                span,
+                "function calls are not allowed in global initializers",
+            ));
+        }
+        if params.len() != arg_exprs.len() {
+            return Err(CompileError::new(
+                span,
+                format!(
+                    "callable '{display_name}' expects {} arguments, found {}",
+                    params.len(),
+                    arg_exprs.len()
+                ),
+            ));
+        }
+
+        if !explicit_type_args.is_empty() || generic_params.is_empty() {
+            let mono_args = if explicit_type_args.is_empty() {
+                Vec::new()
+            } else {
+                resolve_mono_args(
+                    generic_params,
+                    explicit_type_args,
+                    ModuleId(self.scope.mod_id),
+                    self.all_scopes,
+                    self.checker,
+                    &self.subst,
+                    true,
+                    self.mono_depth,
+                    span,
+                )?
+            };
+            let sig = instantiate_fn(self.checker, mono_args, span)?;
+            let mut all_args =
+                Vec::with_capacity(arg_exprs.len() + usize::from(prechecked_recv.is_some()));
+            if let Some((re, _)) = prechecked_recv {
+                all_args.push(re);
+            }
+            all_args.extend_from_slice(arg_exprs);
+            return self.check_call_with_args(
+                &sig,
+                display_name,
+                &all_args,
+                prechecked_recv.map(|(_, rt)| rt),
+                span,
+            );
+        }
+
+        let mut infer_subst = pre_subst.clone();
+        let mut expandable: HashSet<String> = HashSet::new();
+        if let (Some((sp, recv_tr)), Some((_, ref recv_typed))) = (self_param, &prechecked_recv) {
+            unify_type_ref(
+                recv_tr,
+                recv_typed.ty,
+                def_mod,
+                self.all_scopes,
+                generic_params,
+                &mut infer_subst,
+                &mut expandable,
+                self.checker,
+                sp != SelfParam::Var,
+                recv_typed.span,
+            )?;
+        }
+
+        let hint_subst_opt = if let Some(h) = hint {
+            let mut trial = infer_subst.clone();
+            let mut trial_exp = HashSet::new();
+            let _ = unify_type_ref(
+                return_type,
+                h,
+                def_mod,
+                self.all_scopes,
+                generic_params,
+                &mut trial,
+                &mut trial_exp,
+                self.checker,
+                false,
+                span,
+            );
+            Some(trial)
+        } else {
+            None
+        };
+
+        let mut arg_paths: Vec<(usize, bool, PlacePath)> = Vec::new();
+        let saved_borrows = self.active_borrows.len();
+        let mut recv_checked_opt: Option<TypedExpr> = None;
+        let mut checked_explicit: Vec<TypedExpr> = Vec::with_capacity(arg_exprs.len());
+        let arg_offset = usize::from(prechecked_recv.is_some());
+
+        let args_res: Result<(), CompileError> = (|| {
+            if let (Some((sp, _)), Some((recv_ast, recv_typed))) = (self_param, prechecked_recv) {
+                match sp {
+                    SelfParam::Var => {
+                        let p_opt = self.validate_mutable_lvalue_from_typed(&recv_typed)?;
+                        if let Some(path) = p_opt {
+                            arg_paths.push((0, true, path.clone()));
+                            self.active_borrows.push(ActiveBorrow {
+                                path,
+                                exclusive: false,
+                                reason: "mutable call argument",
+                            });
+                        }
+                    }
+                    SelfParam::Move => {
+                        if self.checker.types.is_move(recv_typed.ty)
+                            && matches!(
+                                recv_typed.kind,
+                                TypedExprKind::Var { .. }
+                                    | TypedExprKind::FieldAccess { .. }
+                                    | TypedExprKind::Index { .. }
+                                    | TypedExprKind::Deref { .. }
+                            )
+                        {
+                            return Err(CompileError::new(
+                                recv_ast.span,
+                                format!(
+                                    "method consumes `move self` of non-Copy type `{}`; write `(move ...)`",
+                                    self.checker.types.type_name(recv_typed.ty)
+                                ),
+                            ));
+                        }
+                        if let TypedExprKind::Move { id } = recv_typed.kind {
+                            arg_paths.push((
+                                0,
+                                true,
+                                PlacePath {
+                                    root: (id, false),
+                                    steps: Vec::new(),
+                                },
+                            ));
+                        }
+                    }
+                    SelfParam::Val => {
+                        if matches!(unwrap_parens(recv_ast).kind, ExprKind::Move(_)) {
+                            return Err(CompileError::new(
+                                recv_ast.span,
+                                "cannot pass `move` to borrowed `self` parameter",
+                            ));
+                        }
+                        if let Some(path) = self.extract_path_from_typed_expr(&recv_typed) {
+                            if self.checker.types.is_move(recv_typed.ty) {
+                                self.active_borrows.push(ActiveBorrow {
+                                    path: path.clone(),
+                                    exclusive: false,
+                                    reason: "borrowed call argument",
+                                });
+                            }
+                            arg_paths.push((0, false, path));
+                        }
+                    }
+                }
+                recv_checked_opt = Some(recv_typed);
+            }
+
+            for (idx, (p, arg)) in params.iter().zip(arg_exprs).enumerate() {
+                let p_hint = try_resolve_type_partial(
+                    &p.ty,
+                    def_mod,
+                    self.all_scopes,
+                    self.checker,
+                    &infer_subst,
+                )
+                .or_else(|| {
+                    hint_subst_opt.as_ref().and_then(|hs| {
+                        try_resolve_type_partial(&p.ty, def_mod, self.all_scopes, self.checker, hs)
+                    })
+                });
+                match p.mode {
+                    ParamMode::Var => {
+                        let (path_opt, typed) = self.check_mutable_lvalue_arg(arg)?;
+                        unify_type_ref(
+                            &p.ty,
+                            typed.ty,
+                            def_mod,
+                            self.all_scopes,
+                            generic_params,
+                            &mut infer_subst,
+                            &mut expandable,
+                            self.checker,
+                            false,
+                            arg.span,
+                        )?;
+                        if let Some(path) = path_opt {
+                            arg_paths.push((idx + arg_offset, true, path.clone()));
+                            self.active_borrows.push(ActiveBorrow {
+                                path,
+                                exclusive: false,
+                                reason: "mutable call argument",
+                            });
+                        }
+                        checked_explicit.push(typed);
+                    }
+                    ParamMode::Move => {
+                        let checked = self.check_expr_consume(arg, p_hint)?;
+                        unify_type_ref(
+                            &p.ty,
+                            checked.ty,
+                            def_mod,
+                            self.all_scopes,
+                            generic_params,
+                            &mut infer_subst,
+                            &mut expandable,
+                            self.checker,
+                            true,
+                            arg.span,
+                        )?;
+                        if let TypedExprKind::Move { id } = checked.kind {
+                            arg_paths.push((
+                                idx + arg_offset,
+                                true,
+                                PlacePath {
+                                    root: (id, false),
+                                    steps: Vec::new(),
+                                },
+                            ));
+                        }
+                        checked_explicit.push(checked);
+                    }
+                    ParamMode::Val => {
+                        let checked = self.check_expr(arg, p_hint)?;
+                        unify_type_ref(
+                            &p.ty,
+                            checked.ty,
+                            def_mod,
+                            self.all_scopes,
+                            generic_params,
+                            &mut infer_subst,
+                            &mut expandable,
+                            self.checker,
+                            true,
+                            arg.span,
+                        )?;
+                        if let Some(path) = self.extract_path_from_typed_expr(&checked) {
+                            if self.checker.types.is_move(checked.ty) {
+                                self.active_borrows.push(ActiveBorrow {
+                                    path: path.clone(),
+                                    exclusive: false,
+                                    reason: "borrowed call argument",
+                                });
+                            }
+                            arg_paths.push((idx + arg_offset, false, path));
+                        }
+                        checked_explicit.push(checked);
+                    }
+                }
+            }
+            Ok(())
+        })();
+        self.active_borrows.truncate(saved_borrows);
+        args_res?;
+
+        if let Some(h) = hint {
+            let has_unbound = generic_params.iter().any(|gp| match gp {
+                GenericParam::Type { name, .. } => !infer_subst.types.contains_key(name),
+                GenericParam::Const { name, .. } => !infer_subst.consts.contains_key(name),
+            });
+            if has_unbound {
+                let mut ret_subst = pre_subst;
+                let mut ret_exp = HashSet::new();
+                if unify_type_ref(
+                    return_type,
+                    h,
+                    def_mod,
+                    self.all_scopes,
+                    generic_params,
+                    &mut ret_subst,
+                    &mut ret_exp,
+                    self.checker,
+                    false,
+                    span,
+                )
+                .is_ok()
+                {
+                    for (k, v) in ret_subst.types {
+                        infer_subst.types.entry(k).or_insert(v);
+                    }
+                    for (k, v) in ret_subst.consts {
+                        infer_subst.consts.entry(k).or_insert(v);
+                    }
+                }
+            }
+        }
+
+        let mut mono_args = Vec::with_capacity(generic_params.len());
+        for gp in generic_params {
+            match gp {
+                GenericParam::Type { name, .. } => {
+                    let Some(&ty) = infer_subst.types.get(name) else {
+                        return Err(CompileError::new(
+                            span,
+                            format!(
+                                "cannot infer generic type parameter `{name}` for '{display_name}'; specify `<...>` explicitly"
+                            ),
+                        ));
+                    };
+                    mono_args.push(MonoArg::Type(ty));
+                }
+                GenericParam::Const { name, .. } => {
+                    let Some(&val) = infer_subst.consts.get(name) else {
+                        return Err(CompileError::new(
+                            span,
+                            format!(
+                                "cannot infer const generic parameter `{name}` for '{display_name}'; specify `<...>` explicitly"
+                            ),
+                        ));
+                    };
+                    mono_args.push(MonoArg::Const(val));
+                }
+            }
+        }
+
+        let sig = instantiate_fn(self.checker, mono_args, span)?;
+
+        for a in 0..arg_paths.len() {
+            for b in (a + 1)..arg_paths.len() {
+                if (arg_paths[a].1 || arg_paths[b].1)
+                    && paths_overlap(&arg_paths[a].2, &arg_paths[b].2)
+                {
+                    return Err(CompileError::new(
+                        span,
+                        "cannot pass overlapping mutable `var` or `move` arguments to the same call",
+                    ));
+                }
+            }
+        }
+
+        let mut final_args = Vec::with_capacity(sig.params.len());
+        let mut all_checked = Vec::with_capacity(sig.params.len());
+        let mut all_spans = Vec::with_capacity(sig.params.len());
+        if let Some(rc) = recv_checked_opt {
+            all_spans.push(rc.span);
+            all_checked.push(rc);
+        }
+        for (ce, ast_e) in checked_explicit.into_iter().zip(arg_exprs) {
+            all_spans.push(ast_e.span);
+            all_checked.push(ce);
+        }
+
+        for ((checked, arg_span), (pmode, _, pty)) in
+            all_checked.into_iter().zip(all_spans).zip(&sig.params)
+        {
+            if *pmode == ParamMode::Var && checked.ty != *pty {
+                return Err(CompileError::new(
+                    arg_span,
+                    format!(
+                        "`var` parameter prohibits implicit widening: expected `{}`, found `{}`",
+                        self.checker.types.type_name(*pty),
+                        self.checker.types.type_name(checked.ty)
+                    ),
+                ));
+            }
+            final_args.push(self.coerce_to(checked, *pty, arg_span)?);
+        }
+
+        Ok(TypedExpr {
+            kind: TypedExprKind::Call {
+                func: sig.id,
+                args: final_args,
+            },
+            ty: sig.return_type,
+            span,
+        })
+    }
+
     fn has_value(&self, name: &str) -> bool {
         self.lookup_local_only(name).is_some()
             || self.scope.visible_globals.contains_key(name)
             || self.func_scopes.iter().any(|s| s.contains_key(name))
             || self.scope.visible_funcs.contains_key(name)
+            || self.scope.visible_generic_funcs.contains_key(name)
     }
 
     fn name_in_current_scope(&self, name: &str) -> bool {
@@ -1927,6 +4265,12 @@ impl<'a> FnChecker<'a> {
                     return Err(CompileError::new(
                         decl.span,
                         "local functions are not allowed in global initializers",
+                    ));
+                }
+                if !decl.generics.is_empty() {
+                    return Err(CompileError::new(
+                        decl.span,
+                        "generic local functions inside function bodies are not supported",
                     ));
                 }
                 if decl.receiver.is_some() || decl.self_param.is_some() {
@@ -1956,8 +4300,10 @@ impl<'a> FnChecker<'a> {
                             &p.ty,
                             ModuleId(self.scope.mod_id),
                             self.all_scopes,
-                            self.types,
+                            self.checker,
+                            &self.subst,
                             true,
+                            self.mono_depth,
                         )?,
                     ));
                 }
@@ -1965,11 +4311,20 @@ impl<'a> FnChecker<'a> {
                     &decl.return_type,
                     ModuleId(self.scope.mod_id),
                     self.all_scopes,
-                    self.types,
+                    self.checker,
+                    &self.subst,
                     true,
+                    self.mono_depth,
                 )?;
-                let fid = FuncId(self.all_funcs.len());
-                self.all_funcs.push(None);
+                let cache_key = (decl.span.start, decl.span.end);
+                let fid = if let Some(&existing) = self.local_func_cache.get(&cache_key) {
+                    existing
+                } else {
+                    let id = FuncId(self.checker.funcs.len());
+                    self.checker.funcs.push(None);
+                    self.local_func_cache.insert(cache_key, id);
+                    id
+                };
                 let symbol = format!("{}__{}__{}", self.symbol_prefix, decl.name, fid.0);
                 let sig = FuncSig {
                     id: fid,
@@ -1996,13 +4351,9 @@ impl<'a> FnChecker<'a> {
                     .unwrap()
                     .clone();
                 let mut nested = FnChecker {
-                    types: self.types,
+                    checker: self.checker,
                     scope: self.scope,
                     all_scopes: self.all_scopes,
-                    all_funcs: self.all_funcs,
-                    methods: self.methods,
-                    static_methods: self.static_methods,
-                    globals: self.globals,
                     local_scopes: vec![HashMap::new()],
                     func_scopes: self.func_scopes.clone(),
                     block_owned_stack: Vec::new(),
@@ -2014,7 +4365,10 @@ impl<'a> FnChecker<'a> {
                     in_global_init: false,
                     in_unsafe: false,
                     active_borrows: Vec::new(),
-                    symbol_prefix: &sig.symbol.clone(),
+                    symbol_prefix: sig.symbol.clone(),
+                    subst: self.subst.clone(),
+                    mono_depth: self.mono_depth,
+                    local_func_cache: HashMap::new(),
                 };
                 let mut param_ids = Vec::new();
                 for (pmode, pname, pty) in &sig.params {
@@ -2066,7 +4420,7 @@ impl<'a> FnChecker<'a> {
                         ),
                     ));
                 }
-                self.all_funcs[sig.id.0] = Some(TypedFunc {
+                self.checker.funcs[sig.id.0] = Some(TypedFunc {
                     id: sig.id,
                     symbol: sig.symbol,
                     params: param_ids,
@@ -2153,11 +4507,11 @@ impl<'a> FnChecker<'a> {
                         ptr_expr.span,
                         format!(
                             "cannot dereference non-pointer type `{}`",
-                            self.types.type_name(ptr_typed.ty)
+                            self.checker.types.type_name(ptr_typed.ty)
                         ),
                     ));
                 };
-                let pdef = self.types.ptr_def(pid).clone();
+                let pdef = self.checker.types.ptr_def(pid).clone();
                 if pdef.nullable {
                     return Err(CompileError::new(
                         ptr_expr.span,
@@ -2195,11 +4549,11 @@ impl<'a> FnChecker<'a> {
                             *fspan,
                             format!(
                                 "cannot access field '{fname}' on non-struct type `{}`",
-                                self.types.type_name(cur_ty)
+                                self.checker.types.type_name(cur_ty)
                             ),
                         ));
                     };
-                    let sdef = &self.types.structs[sid.0];
+                    let sdef = &self.checker.types.structs[sid.0];
                     let Some((fidx, fdef)) = sdef
                         .fields
                         .iter()
@@ -2224,7 +4578,7 @@ impl<'a> FnChecker<'a> {
                 }
                 AssignStep::Index(idx_expr, ispan) => {
                     let guard_path =
-                        if matches!(cur_ty, Type::List(_)) || self.types.is_move(cur_ty) {
+                        if matches!(cur_ty, Type::List(_)) || self.checker.types.is_move(cur_ty) {
                             var_root_pair.map(|root| PlacePath {
                                 root,
                                 steps: path_steps.clone(),
@@ -2244,14 +4598,14 @@ impl<'a> FnChecker<'a> {
                             idx_expr.span,
                             format!(
                                 "index must be a balanced integer, found `{}`",
-                                self.types.type_name(idx_checked.ty)
+                                self.checker.types.type_name(idx_checked.ty)
                             ),
                         ));
                     }
                     let idx_i27 = self.coerce_to(idx_checked, Type::I27, idx_expr.span)?;
                     match cur_ty {
                         Type::Vec(vid) => {
-                            let vdef = self.types.vecs[vid.0].clone();
+                            let vdef = self.checker.types.vecs[vid.0].clone();
                             if let Some(k) = extract_const_vec_index(&idx_i27, vdef.len) {
                                 path_steps.push(PathStep::ConstIndex(k));
                                 place_steps
@@ -2267,7 +4621,7 @@ impl<'a> FnChecker<'a> {
                             cur_ty = vdef.elem;
                         }
                         Type::List(lid) => {
-                            let ldef = self.types.lists[lid.0].clone();
+                            let ldef = self.checker.types.lists[lid.0].clone();
                             path_steps.push(PathStep::DynIndex);
                             place_steps.push(TypedPlaceStep::ListDynamicIndex {
                                 index: Box::new(idx_i27),
@@ -2280,7 +4634,7 @@ impl<'a> FnChecker<'a> {
                                 *ispan,
                                 format!(
                                     "cannot index into non-vector/non-list type `{}`",
-                                    self.types.type_name(cur_ty)
+                                    self.checker.types.type_name(cur_ty)
                                 ),
                             ));
                         }
@@ -2344,8 +4698,10 @@ impl<'a> FnChecker<'a> {
                         tr,
                         ModuleId(self.scope.mod_id),
                         self.all_scopes,
-                        self.types,
+                        self.checker,
+                        &self.subst,
                         true,
+                        self.mono_depth,
                     )?),
                     None => None,
                 };
@@ -2545,7 +4901,7 @@ impl<'a> FnChecker<'a> {
                         AssignOp::Assign => unreachable!(),
                     };
                     let valid_compound = if let Type::Vec(vid) = place.ty {
-                        let elem = self.types.vecs[vid.0].elem;
+                        let elem = self.checker.types.vecs[vid.0].elem;
                         elem.is_numeric() && !(bin_op == BinaryOp::Mod && elem.is_float())
                     } else {
                         place.ty.is_numeric() && !(bin_op == BinaryOp::Mod && place.ty.is_float())
@@ -2555,7 +4911,7 @@ impl<'a> FnChecker<'a> {
                             *span,
                             format!(
                                 "invalid compound assignment on type '{}'",
-                                self.types.type_name(place.ty)
+                                self.checker.types.type_name(place.ty)
                             ),
                         ));
                     }
@@ -2591,7 +4947,7 @@ impl<'a> FnChecker<'a> {
                         *span,
                         format!(
                             "`if` condition must be `bool`, found `{}`",
-                            self.types.type_name(c.ty)
+                            self.checker.types.type_name(c.ty)
                         ),
                     ));
                 }
@@ -2654,14 +5010,14 @@ impl<'a> FnChecker<'a> {
             } => {
                 let iter_typed = self.check_expr(iter, None)?;
                 let elem_ty = match iter_typed.ty {
-                    Type::Vec(vid) => self.types.vecs[vid.0].elem,
-                    Type::List(lid) => self.types.lists[lid.0].elem,
+                    Type::Vec(vid) => self.checker.types.vecs[vid.0].elem,
+                    Type::List(lid) => self.checker.types.lists[lid.0].elem,
                     _ => {
                         return Err(CompileError::new(
                             iter.span,
                             format!(
                                 "`for` expects a `vec<T, N>` or `list<T>`, found `{}`",
-                                self.types.type_name(iter_typed.ty)
+                                self.checker.types.type_name(iter_typed.ty)
                             ),
                         ));
                     }
@@ -2698,7 +5054,6 @@ impl<'a> FnChecker<'a> {
                 let mut entry_init = self.init.clone();
                 let entry_reach = self.reachable;
                 let saved_locals = self.locals.len();
-                let saved_funcs = self.all_funcs.len();
                 entry_init.retain_below(saved_locals);
                 let mut header_init = entry_init.clone();
                 header_init.mark_init(var_id);
@@ -2720,7 +5075,6 @@ impl<'a> FnChecker<'a> {
 
                     let res: Result<(), CompileError> = (|| loop {
                         this.locals.truncate(saved_locals);
-                        this.all_funcs.truncate(saved_funcs);
                         this.init = header_init.clone();
                         this.reachable = entry_reach;
 
@@ -2784,13 +5138,11 @@ impl<'a> FnChecker<'a> {
                 let mut entry_init = self.init.clone();
                 let entry_reach = self.reachable;
                 let saved_locals = self.locals.len();
-                let saved_funcs = self.all_funcs.len();
                 entry_init.retain_below(saved_locals);
                 let mut header_init = entry_init.clone();
 
                 loop {
                     self.locals.truncate(saved_locals);
-                    self.all_funcs.truncate(saved_funcs);
                     self.init = header_init.clone();
                     self.reachable = entry_reach;
 
@@ -2800,7 +5152,7 @@ impl<'a> FnChecker<'a> {
                             *span,
                             format!(
                                 "`while` condition must be `bool`, found `{}`",
-                                self.types.type_name(c.ty)
+                                self.checker.types.type_name(c.ty)
                             ),
                         ));
                     }
@@ -2853,13 +5205,11 @@ impl<'a> FnChecker<'a> {
                 let mut entry_init = self.init.clone();
                 let entry_reach = self.reachable;
                 let saved_locals = self.locals.len();
-                let saved_funcs = self.all_funcs.len();
                 entry_init.retain_below(saved_locals);
                 let mut header_init = entry_init.clone();
 
                 loop {
                     self.locals.truncate(saved_locals);
-                    self.all_funcs.truncate(saved_funcs);
                     self.init = header_init.clone();
                     self.reachable = entry_reach;
 
@@ -2938,13 +5288,13 @@ impl<'a> FnChecker<'a> {
                         // §5.1: `return a` on a local owned var or `move` param implicitly moves out.
                         let checked = if let ExprKind::Ident(name) = &e.kind {
                             if let Some(entry) = self.lookup_local_only(name).cloned() {
-                                if self.types.is_move(entry.ty) {
+                                if self.checker.types.is_move(entry.ty) {
                                     if self.locals[entry.id.0].is_param && !entry.is_move_param {
                                         return Err(CompileError::new(
                                             e.span,
                                             format!(
                                                 "cannot return borrowed parameter '{name}' of non-Copy type `{}`",
-                                                self.types.type_name(entry.ty)
+                                                self.checker.types.type_name(entry.ty)
                                             ),
                                         ));
                                     }
@@ -2986,7 +5336,7 @@ impl<'a> FnChecker<'a> {
                             *span,
                             format!(
                                 "expected return value of type `{}`",
-                                self.types.type_name(ty)
+                                self.checker.types.type_name(ty)
                             ),
                         ));
                     }
@@ -3183,11 +5533,11 @@ impl<'a> FnChecker<'a> {
                     span,
                     format!(
                         "cannot access field '{fname}' on non-struct `{}` in `asm`",
-                        self.types.type_name(cur_ty)
+                        self.checker.types.type_name(cur_ty)
                     ),
                 ));
             };
-            let sdef = &self.types.structs[sid.0];
+            let sdef = &self.checker.types.structs[sid.0];
             let Some(fdef) = sdef.fields.iter().find(|f| f.name == fname) else {
                 return Err(CompileError::new(
                     span,
@@ -3242,7 +5592,7 @@ impl<'a> FnChecker<'a> {
                 is_move_param: false,
             },
         );
-        if self.types.needs_drop(ty) {
+        if self.checker.types.needs_drop(ty) {
             if let Some(scope_vec) = self.block_owned_stack.last_mut() {
                 scope_vec.push(id);
             }
@@ -3316,7 +5666,7 @@ impl<'a> FnChecker<'a> {
         let mut seen_bool = [false; 2];
         let mut seen_ints: HashSet<i64> = HashSet::new();
         let mut seen_variants: Vec<bool> = match scr.ty {
-            Type::Enum(eid) => vec![false; self.types.enums[eid.0].variants.len()],
+            Type::Enum(eid) => vec![false; self.checker.types.enums[eid.0].variants.len()],
             _ => Vec::new(),
         };
         let mut saw_wildcard = false;
@@ -3346,10 +5696,11 @@ impl<'a> FnChecker<'a> {
             let pattern = match &arm.pattern {
                 Pattern::Name { name, span }
                     if matches!(name.as_str(), "Ok" | "Err")
-                        && matches!(scr.ty,Type::Enum(id) if self.types.result_types(id).is_some()) =>
+                        && matches!(scr.ty,Type::Enum(id) if self.checker.types.result_types(id).is_some()) =>
                 {
                     normalized = Pattern::Path {
                         path: vec![name.clone()],
+                        generics: Vec::new(),
                         bindings: vec![],
                         has_parens: false,
                         span: *span,
@@ -3369,7 +5720,7 @@ impl<'a> FnChecker<'a> {
                             *span,
                             format!(
                                 "bool pattern incompatible with scrutinee type `{}`",
-                                self.types.type_name(scr.ty)
+                                self.checker.types.type_name(scr.ty)
                             ),
                         ));
                     }
@@ -3408,7 +5759,7 @@ impl<'a> FnChecker<'a> {
                                 *span,
                                 format!(
                                     "pattern `0t{raw}` out of range for `{}`",
-                                    self.types.type_name(scr.ty)
+                                    self.checker.types.type_name(scr.ty)
                                 ),
                             ));
                         }
@@ -3425,7 +5776,7 @@ impl<'a> FnChecker<'a> {
                             *span,
                             format!(
                                 "balanced ternary pattern incompatible with `{}`",
-                                self.types.type_name(scr.ty)
+                                self.checker.types.type_name(scr.ty)
                             ),
                         ))
                     }
@@ -3440,7 +5791,7 @@ impl<'a> FnChecker<'a> {
                             *span,
                             format!(
                                 "integer pattern incompatible with scrutinee type `{}`",
-                                self.types.type_name(scr.ty)
+                                self.checker.types.type_name(scr.ty)
                             ),
                         ));
                     }
@@ -3454,7 +5805,7 @@ impl<'a> FnChecker<'a> {
                             *span,
                             format!(
                                 "integer pattern {val} out of range for `{}`",
-                                self.types.type_name(scr.ty)
+                                self.checker.types.type_name(scr.ty)
                             ),
                         ));
                     }
@@ -3489,13 +5840,16 @@ impl<'a> FnChecker<'a> {
                         if sig.params.len() != 1
                             || sig.params[0].0 != ParamMode::Val
                             || sig.return_type != Type::Bool
-                            || !self.types.can_implicit_widen(scr.ty, sig.params[0].2)
+                            || !self
+                                .checker
+                                .types
+                                .can_implicit_widen(scr.ty, sig.params[0].2)
                         {
                             return Err(CompileError::new(
                                     *span,
                                     format!(
                                         "predicate function '{name}' must take 1 `val` parameter compatible with `{}` and return `bool`",
-                                        self.types.type_name(scr.ty)
+                                        self.checker.types.type_name(scr.ty)
                                     ),
                                 ));
                         }
@@ -3525,7 +5879,7 @@ impl<'a> FnChecker<'a> {
                         }
                         let eq_ok = if entry.ty == scr.ty {
                             match scr.ty {
-                                Type::Enum(eid) => self.types.is_unit_only_enum(eid),
+                                Type::Enum(eid) => self.checker.types.is_unit_only_enum(eid),
                                 Type::Struct(_) => false,
                                 _ => true,
                             }
@@ -3539,8 +5893,8 @@ impl<'a> FnChecker<'a> {
                                 *span,
                                 format!(
                                     "constant '{name}' of type `{}` cannot match `{}`",
-                                    self.types.type_name(entry.ty),
-                                    self.types.type_name(scr.ty)
+                                    self.checker.types.type_name(entry.ty),
+                                    self.checker.types.type_name(scr.ty)
                                 ),
                             ));
                         }
@@ -3557,6 +5911,7 @@ impl<'a> FnChecker<'a> {
                 }
                 Pattern::Path {
                     path,
+                    generics,
                     bindings,
                     has_parens,
                     span,
@@ -3568,7 +5923,7 @@ impl<'a> FnChecker<'a> {
                         ));
                     }
                     // Could be qualified constant/predicate (no parens) or enum variant path!
-                    if !*has_parens && path.len() >= 2 {
+                    if !*has_parens && generics.is_empty() && path.len() >= 2 {
                         if let Ok(mod_id) = resolve_module_path(
                             self.scope,
                             self.all_scopes,
@@ -3607,14 +5962,17 @@ impl<'a> FnChecker<'a> {
                                 if sig.params.len() != 1
                                     || sig.params[0].0 != ParamMode::Val
                                     || sig.return_type != Type::Bool
-                                    || !self.types.can_implicit_widen(scr.ty, sig.params[0].2)
+                                    || !self
+                                        .checker
+                                        .types
+                                        .can_implicit_widen(scr.ty, sig.params[0].2)
                                 {
                                     return Err(CompileError::new(
                                         *span,
                                         format!(
                                             "predicate function '{}' must take 1 `val` parameter compatible with `{}` and return `bool`",
                                             path.join("."),
-                                            self.types.type_name(scr.ty)
+                                            self.checker.types.type_name(scr.ty)
                                         ),
                                     ));
                                 }
@@ -3628,9 +5986,31 @@ impl<'a> FnChecker<'a> {
 
                     let enum_path = &path[..path.len() - 1];
                     let variant = path.last().unwrap();
-                    let enum_ty = if (enum_path.is_empty()
+                    let enum_ty = if !generics.is_empty() {
+                        if enum_path.is_empty() {
+                            return Err(CompileError::new(
+                                *span,
+                                "generic arguments on enum pattern require enum type name",
+                            ));
+                        }
+                        resolve_type(
+                            &TypeRef {
+                                is_var_ptr: false,
+                                nullable: false,
+                                path: enum_path.to_vec(),
+                                generics: generics.clone(),
+                                span: *span,
+                            },
+                            ModuleId(self.scope.mod_id),
+                            self.all_scopes,
+                            self.checker,
+                            &self.subst,
+                            true,
+                            self.mono_depth,
+                        )?
+                    } else if (enum_path.is_empty()
                         || (enum_path.len() == 1 && enum_path[0] == "Result"))
-                        && matches!(scr.ty,Type::Enum(id) if self.types.result_types(id).is_some())
+                        && matches!(scr.ty,Type::Enum(id) if self.checker.types.result_types(id).is_some())
                     {
                         scr.ty
                     } else if enum_path.is_empty() {
@@ -3638,6 +6018,48 @@ impl<'a> FnChecker<'a> {
                             *span,
                             "unqualified variant requires a Result scrutinee",
                         ));
+                    } else if let Ok(ty) = resolve_type_path(
+                        enum_path,
+                        ModuleId(self.scope.mod_id),
+                        self.all_scopes,
+                        false,
+                        *span,
+                    ) {
+                        ty
+                    } else if let Ok(GenericTypeTemplate::Enum(geid)) = resolve_generic_type_path(
+                        enum_path,
+                        ModuleId(self.scope.mod_id),
+                        self.all_scopes,
+                        *span,
+                    ) {
+                        if let Type::Enum(scr_eid) = scr.ty {
+                            if self
+                                .checker
+                                .types
+                                .enum_origin(scr_eid)
+                                .is_some_and(|(id, _)| id == geid.0)
+                            {
+                                scr.ty
+                            } else {
+                                return Err(CompileError::new(
+                                    *span,
+                                    format!(
+                                        "enum pattern `{}.{variant}` does not match scrutinee type `{}`",
+                                        enum_path.join("."),
+                                        self.checker.types.type_name(scr.ty)
+                                    ),
+                                ));
+                            }
+                        } else {
+                            return Err(CompileError::new(
+                                *span,
+                                format!(
+                                    "enum pattern `{}.{variant}` does not match scrutinee type `{}`",
+                                    enum_path.join("."),
+                                    self.checker.types.type_name(scr.ty)
+                                ),
+                            ));
+                        }
                     } else {
                         resolve_type_path(
                             enum_path,
@@ -3660,11 +6082,11 @@ impl<'a> FnChecker<'a> {
                                 "enum pattern `{}.{}` does not match scrutinee type `{}`",
                                 enum_path.join("."),
                                 variant,
-                                self.types.type_name(scr.ty)
+                                self.checker.types.type_name(scr.ty)
                             ),
                         ));
                     }
-                    let vdef = self.types.enums[eid.0]
+                    let vdef = self.checker.types.enums[eid.0]
                         .variants
                         .iter()
                         .enumerate()
@@ -3710,7 +6132,7 @@ impl<'a> FnChecker<'a> {
                                         "enum pattern bindings are not allowed in global initializers",
                                     ));
                                 }
-                                if self.types.is_move(fdef.ty) && !consumes_scrutinee {
+                                if self.checker.types.is_move(fdef.ty) && !consumes_scrutinee {
                                     return Err(CompileError::new(
                                         *bspan,
                                         format!(
@@ -3719,7 +6141,7 @@ impl<'a> FnChecker<'a> {
                                     ));
                                 }
                                 let bid = self.alloc_pattern_binding(bname, fdef.ty, *bspan)?;
-                                if self.types.needs_drop(fdef.ty) {
+                                if self.checker.types.needs_drop(fdef.ty) {
                                     pat_owned_locals.push(bid);
                                 }
                                 typed_bindings.push((fdef.offset_trits, Some(bid), fdef.ty));
@@ -3791,16 +6213,20 @@ impl<'a> FnChecker<'a> {
                 let checked = arm_res.as_ref().unwrap();
                 result_ty = Some(match result_ty {
                     None => checked.ty,
-                    Some(prev) => self.types.unify_branch(prev, checked.ty).ok_or_else(|| {
-                        CompileError::new(
-                            arm_span,
-                            format!(
-                                "match arm type `{}` incompatible with `{}`",
-                                self.types.type_name(checked.ty),
-                                self.types.type_name(prev)
-                            ),
-                        )
-                    })?,
+                    Some(prev) => self
+                        .checker
+                        .types
+                        .unify_branch(prev, checked.ty)
+                        .ok_or_else(|| {
+                            CompileError::new(
+                                arm_span,
+                                format!(
+                                    "match arm type `{}` incompatible with `{}`",
+                                    self.checker.types.type_name(checked.ty),
+                                    self.checker.types.type_name(prev)
+                                ),
+                            )
+                        })?,
                 });
             }
             if self.reachable {
@@ -3826,7 +6252,7 @@ impl<'a> FnChecker<'a> {
                 m.span,
                 format!(
                     "non-exhaustive `match` on `{}` (cover all values or include `_`)",
-                    self.types.type_name(scr.ty)
+                    self.checker.types.type_name(scr.ty)
                 ),
             ));
         }
@@ -3919,7 +6345,7 @@ impl<'a> FnChecker<'a> {
                     ));
                 }
                 let base_ty = if *is_global {
-                    self.globals[id.0].ty
+                    self.checker.globals[id.0].ty
                 } else {
                     self.locals[id.0].ty
                 };
@@ -3936,7 +6362,7 @@ impl<'a> FnChecker<'a> {
                 let Type::Ptr(pid) = ptr_typed.ty else {
                     unreachable!("checked ptr deref")
                 };
-                let elem_ty = self.types.ptrs[pid.0].elem;
+                let elem_ty = self.checker.types.ptrs[pid.0].elem;
                 TypedExpr {
                     kind: TypedExprKind::Deref {
                         ptr: ptr_typed.clone(),
@@ -3973,7 +6399,7 @@ impl<'a> FnChecker<'a> {
             match step {
                 TypedPlaceStep::StaticOffset(off) => {
                     if let Type::Struct(sid) = typed.ty {
-                        let (fidx, fdef) = self.types.structs[sid.0]
+                        let (fidx, fdef) = self.checker.types.structs[sid.0]
                             .fields
                             .iter()
                             .enumerate()
@@ -3989,7 +6415,7 @@ impl<'a> FnChecker<'a> {
                             span: expr.span,
                         };
                     } else if let Type::Vec(vid) = typed.ty {
-                        let vdef = self.types.vecs[vid.0].clone();
+                        let vdef = self.checker.types.vecs[vid.0].clone();
                         let k = *off / vdef.elem_width_trits.max(1);
                         typed = TypedExpr {
                             kind: TypedExprKind::Index {
@@ -4016,7 +6442,7 @@ impl<'a> FnChecker<'a> {
                     let Type::Vec(vid) = typed.ty else {
                         unreachable!("checked vec dyn index step")
                     };
-                    let elem_ty = self.types.vecs[vid.0].elem;
+                    let elem_ty = self.checker.types.vecs[vid.0].elem;
                     typed = TypedExpr {
                         kind: TypedExprKind::Index {
                             target: Box::new(typed),
@@ -4036,7 +6462,7 @@ impl<'a> FnChecker<'a> {
                     let Type::List(lid) = typed.ty else {
                         unreachable!("checked list dyn index step")
                     };
-                    let elem_ty = self.types.lists[lid.0].elem;
+                    let elem_ty = self.checker.types.lists[lid.0].elem;
                     typed = TypedExpr {
                         kind: TypedExprKind::ListIndex {
                             target: Box::new(typed),
@@ -4101,7 +6527,7 @@ impl<'a> FnChecker<'a> {
             match &cur.kind {
                 TypedExprKind::Var { id, is_global } => {
                     let root_is_var = if *is_global {
-                        self.globals[id.0].is_var
+                        self.checker.globals[id.0].is_var
                     } else {
                         self.locals[id.0].is_var
                     };
@@ -4123,7 +6549,7 @@ impl<'a> FnChecker<'a> {
                     let Type::Ptr(pid) = ptr.ty else {
                         unreachable!();
                     };
-                    let pdef = self.types.ptr_def(pid);
+                    let pdef = self.checker.types.ptr_def(pid);
                     if !pdef.is_var || pdef.nullable {
                         return Err(CompileError::new(
                             expr.span,
@@ -4141,7 +6567,7 @@ impl<'a> FnChecker<'a> {
                             "`var` argument must be an addressable mutable variable, field, or vector element",
                         ));
                     };
-                    let fdef = &self.types.structs[sid.0].fields[*field_idx];
+                    let fdef = &self.checker.types.structs[sid.0].fields[*field_idx];
                     if !fdef.is_var {
                         return Err(CompileError::new(
                             expr.span,
@@ -4177,6 +6603,7 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    #[inline(never)]
     fn check_call_with_args(
         &mut self,
         sig: &FuncSig,
@@ -4226,8 +6653,8 @@ impl<'a> FnChecker<'a> {
                                 arg.span,
                                 format!(
                                     "`var` parameter prohibits implicit widening: expected `{}`, found `{}`",
-                                    self.types.type_name(*pty),
-                                    self.types.type_name(typed.ty)
+                                    self.checker.types.type_name(*pty),
+                                    self.checker.types.type_name(typed.ty)
                                 ),
                             ));
                         }
@@ -4244,7 +6671,7 @@ impl<'a> FnChecker<'a> {
                     ParamMode::Move => {
                         let checked = if idx == 0 {
                             if let Some(pf) = pre_first.take() {
-                                if self.types.is_move(pf.ty)
+                                if self.checker.types.is_move(pf.ty)
                                     && matches!(
                                         pf.kind,
                                         TypedExprKind::Var { .. }
@@ -4257,7 +6684,7 @@ impl<'a> FnChecker<'a> {
                                         arg.span,
                                         format!(
                                             "method consumes `move self` of non-Copy type `{}`; write `(move ...)`",
-                                            self.types.type_name(pf.ty)
+                                            self.checker.types.type_name(pf.ty)
                                         ),
                                     ));
                                 }
@@ -4298,7 +6725,7 @@ impl<'a> FnChecker<'a> {
                             self.check_expr(arg, Some(*pty))?
                         };
                         if let Some(path) = self.extract_path_from_typed_expr(&checked) {
-                            if self.types.is_move(*pty) {
+                            if self.checker.types.is_move(*pty) {
                                 self.active_borrows.push(ActiveBorrow {
                                     path: path.clone(),
                                     exclusive: false,
@@ -4351,8 +6778,8 @@ impl<'a> FnChecker<'a> {
                 span,
                 format!(
                     "`cmp` requires balanced integer operands, found `{}` and `{}`",
-                    self.types.type_name(lt.ty),
-                    self.types.type_name(rt.ty)
+                    self.checker.types.type_name(lt.ty),
+                    self.checker.types.type_name(rt.ty)
                 ),
             ));
         }
@@ -4361,8 +6788,8 @@ impl<'a> FnChecker<'a> {
                 span,
                 format!(
                     "incompatible operand types `{}` and `{}` for `cmp`",
-                    self.types.type_name(lt.ty),
-                    self.types.type_name(rt.ty)
+                    self.checker.types.type_name(lt.ty),
+                    self.checker.types.type_name(rt.ty)
                 ),
             )
         })?;
@@ -4417,15 +6844,23 @@ impl<'a> FnChecker<'a> {
         self.finish_cmp3(lt, rt, span)
     }
 
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn check_method_call(
         &mut self,
         recv_expr: &Expr,
         method: &str,
         explicit_args: &[Expr],
+        generics: &[TypeArg],
+        hint: Option<Type>,
         span: Span,
         is_infix: bool,
     ) -> Result<TypedExpr, CompileError> {
-        if method == "cmp" && explicit_args.len() == 1 && Self::is_untyped_literal(recv_expr) {
+        if method == "cmp"
+            && generics.is_empty()
+            && explicit_args.len() == 1
+            && Self::is_untyped_literal(recv_expr)
+        {
             return self.check_cmp3(recv_expr, &explicit_args[0], span);
         }
         let recv_is_move = matches!(unwrap_parens(recv_expr).kind, ExprKind::Move(_));
@@ -4446,6 +6881,14 @@ impl<'a> FnChecker<'a> {
                 _ => None,
             };
             if let Some((op, ty, arg_ty)) = builtin {
+                if !generics.is_empty() {
+                    return Err(CompileError::new(
+                        span,
+                        format!(
+                            "built-in method `string.{method}` does not take generic parameters"
+                        ),
+                    ));
+                }
                 if is_infix || explicit_args.len() != usize::from(arg_ty.is_some()) {
                     return Err(CompileError::new(
                         span,
@@ -4465,15 +6908,20 @@ impl<'a> FnChecker<'a> {
             }
         }
         if method == "cmp"
+            && generics.is_empty()
             && recv_typed.ty.is_int()
             && explicit_args.len() == 1
             && !self
+                .checker
                 .methods
                 .contains_key(&(recv_typed.ty, "cmp".to_string()))
             && !self
                 .scope
                 .visible_ext_methods
                 .contains_key(&(recv_typed.ty, "cmp".to_string()))
+            && self
+                .collect_generic_ext_candidates(recv_typed.ty, "cmp", span)?
+                .is_empty()
         {
             return self.check_cmp3_from_lhs(recv_typed, &explicit_args[0], span);
         }
@@ -4486,6 +6934,12 @@ impl<'a> FnChecker<'a> {
                 span,
                 is_infix,
             )? {
+                if !generics.is_empty() {
+                    return Err(CompileError::new(
+                        span,
+                        format!("built-in method `vec.{method}` does not take generic parameters"),
+                    ));
+                }
                 return Ok(builtin);
             }
         }
@@ -4498,6 +6952,12 @@ impl<'a> FnChecker<'a> {
                 span,
                 is_infix,
             )? {
+                if !generics.is_empty() {
+                    return Err(CompileError::new(
+                        span,
+                        format!("built-in method `list.{method}` does not take generic parameters"),
+                    ));
+                }
                 return Ok(builtin);
             }
         }
@@ -4510,24 +6970,44 @@ impl<'a> FnChecker<'a> {
                 span,
                 is_infix,
             )? {
+                if !generics.is_empty() {
+                    return Err(CompileError::new(
+                        span,
+                        format!("built-in method `ptr.{method}` does not take generic parameters"),
+                    ));
+                }
                 return Ok(builtin);
             }
         }
 
-        let sig = if let Some(inherent) = self.methods.get(&(recv_typed.ty, method.to_string())) {
+        if let Some(inherent) = self
+            .checker
+            .methods
+            .get(&(recv_typed.ty, method.to_string()))
+            .cloned()
+        {
+            if !generics.is_empty() {
+                return Err(CompileError::new(
+                    span,
+                    format!(
+                        "method `{}.{method}` does not declare method-level generic parameters",
+                        self.checker.types.type_name(recv_typed.ty)
+                    ),
+                ));
+            }
             if inherent.owner_mod != self.scope.mod_id && !inherent.is_pub {
                 return Err(CompileError::new(
                     span,
                     format!(
                         "method '{method}' on `{}` is private (requires `pub`)",
-                        self.types.type_name(recv_typed.ty)
+                        self.checker.types.type_name(recv_typed.ty)
                     ),
                 ));
             }
             if method == "drop"
                 && matches!(
                     recv_typed.ty,
-                    Type::Struct(sid) if self.types.structs[sid.0].drop_fn.is_some()
+                    Type::Struct(sid) if self.checker.types.structs[sid.0].drop_fn.is_some()
                 )
             {
                 return Err(CompileError::new(
@@ -4535,38 +7015,302 @@ impl<'a> FnChecker<'a> {
                     "explicit call to destructor `drop` is forbidden",
                 ));
             }
-            inherent.clone()
-        } else if let Some(binding) = self
-            .scope
-            .visible_ext_methods
-            .get(&(recv_typed.ty, method.to_string()))
-        {
-            binding.resolve(span)?
-        } else {
-            return Err(CompileError::new(
-                span,
-                format!(
-                    "type `{}` has no method '{method}'",
-                    self.types.type_name(recv_typed.ty)
-                ),
-            ));
-        };
+            if is_infix && inherent.params.len() != 2 {
+                return Err(CompileError::new(
+                    span,
+                    format!(
+                        "infix method '{method}' must accept exactly 1 explicit argument (found {})",
+                        inherent.params.len().saturating_sub(1)
+                    ),
+                ));
+            }
+            let mut all_args = Vec::with_capacity(1 + explicit_args.len());
+            all_args.push(recv_expr);
+            for a in explicit_args {
+                all_args.push(a);
+            }
+            return self.check_call_with_args(&inherent, method, &all_args, Some(recv_typed), span);
+        }
 
-        if is_infix && sig.params.len() != 2 {
+        if let Type::Struct(sid) = recv_typed.ty {
+            if let Some(&m_idx) = self
+                .checker
+                .concrete_generic_methods
+                .get(&(sid, method.to_string()))
+            {
+                let (def_mod, st_decl) = self.checker.concrete_struct_decls[&sid];
+                let mdecl = &st_decl.methods[m_idx];
+                if let Some(sp) = mdecl.self_param {
+                    if def_mod.0 != self.scope.mod_id && !mdecl.is_pub {
+                        return Err(CompileError::new(
+                            span,
+                            format!(
+                                "method '{method}' on `{}` is private (requires `pub`)",
+                                self.checker.types.type_name(recv_typed.ty)
+                            ),
+                        ));
+                    }
+                    if is_infix && mdecl.params.len() != 1 {
+                        return Err(CompileError::new(
+                            span,
+                            format!(
+                                "infix method '{method}' must accept exactly 1 explicit argument (found {})",
+                                mdecl.params.len()
+                            ),
+                        ));
+                    }
+                    let all_scopes = self.all_scopes;
+                    let mono_depth = self.mono_depth;
+                    let arg_refs: Vec<&Expr> = explicit_args.iter().collect();
+                    let dummy_recv_tr = TypeRef {
+                        is_var_ptr: false,
+                        nullable: false,
+                        path: vec![st_decl.name.clone()],
+                        generics: Vec::new(),
+                        span: mdecl.span,
+                    };
+                    return self.check_generic_call_inferred(
+                        method,
+                        def_mod,
+                        &mdecl.generics,
+                        Some((sp, &dummy_recv_tr)),
+                        &mdecl.params,
+                        &mdecl.return_type,
+                        SubstEnv::empty(),
+                        generics,
+                        &arg_refs,
+                        Some((recv_expr, recv_typed)),
+                        hint,
+                        span,
+                        |checker, method_args, sp| {
+                            checker.instantiate_concrete_struct_method(
+                                sid,
+                                m_idx,
+                                method_args,
+                                all_scopes,
+                                mono_depth,
+                                sp,
+                            )
+                        },
+                    );
+                }
+            }
+            if let Some((gsid_idx, struct_args_ref)) = self.checker.types.struct_origin(sid) {
+                let gsid = GenericStructId(gsid_idx);
+                let struct_args = struct_args_ref.to_vec();
+                let (def_mod, st_decl) = self.checker.generic_structs[gsid.0];
+                if let Some((m_idx, mdecl)) = st_decl
+                    .methods
+                    .iter()
+                    .enumerate()
+                    .find(|(_, m)| m.name == method && m.self_param.is_some())
+                {
+                    if def_mod.0 != self.scope.mod_id && !mdecl.is_pub {
+                        return Err(CompileError::new(
+                            span,
+                            format!(
+                                "method '{method}' on `{}` is private (requires `pub`)",
+                                self.checker.types.type_name(recv_typed.ty)
+                            ),
+                        ));
+                    }
+                    if method == "drop" && self.checker.types.structs[sid.0].drop_fn.is_some() {
+                        return Err(CompileError::new(
+                            span,
+                            "explicit call to destructor `drop` is forbidden",
+                        ));
+                    }
+                    if is_infix && mdecl.params.len() != 1 {
+                        return Err(CompileError::new(
+                            span,
+                            format!(
+                                "infix method '{method}' must accept exactly 1 explicit argument (found {})",
+                                mdecl.params.len()
+                            ),
+                        ));
+                    }
+                    let pre_subst = build_subst_from_mono(&st_decl.generics, &struct_args);
+                    let all_scopes = self.all_scopes;
+                    let mono_depth = self.mono_depth;
+                    let arg_refs: Vec<&Expr> = explicit_args.iter().collect();
+                    let dummy_recv_tr = TypeRef {
+                        is_var_ptr: false,
+                        nullable: false,
+                        path: vec![st_decl.name.clone()],
+                        generics: st_decl
+                            .generics
+                            .iter()
+                            .map(|gp| {
+                                let (gn, gs) = generic_param_name(gp);
+                                TypeArg::Type(TypeRef {
+                                    is_var_ptr: false,
+                                    nullable: false,
+                                    path: vec![gn.to_string()],
+                                    generics: Vec::new(),
+                                    span: gs,
+                                })
+                            })
+                            .collect(),
+                        span: mdecl.span,
+                    };
+                    return self.check_generic_call_inferred(
+                        method,
+                        def_mod,
+                        &mdecl.generics,
+                        Some((mdecl.self_param.unwrap(), &dummy_recv_tr)),
+                        &mdecl.params,
+                        &mdecl.return_type,
+                        pre_subst,
+                        generics,
+                        &arg_refs,
+                        Some((recv_expr, recv_typed)),
+                        hint,
+                        span,
+                        |checker, method_args, sp| {
+                            checker.instantiate_struct_method(
+                                gsid,
+                                m_idx,
+                                &struct_args,
+                                method_args,
+                                sid,
+                                all_scopes,
+                                mono_depth,
+                                sp,
+                            )
+                        },
+                    );
+                }
+            }
+        }
+
+        if generics.is_empty() {
+            if let Some(binding) = self
+                .scope
+                .visible_ext_methods
+                .get(&(recv_typed.ty, method.to_string()))
+            {
+                let sig = binding.resolve(span)?;
+                if is_infix && sig.params.len() != 2 {
+                    return Err(CompileError::new(
+                        span,
+                        format!(
+                            "infix method '{method}' must accept exactly 1 explicit argument (found {})",
+                            sig.params.len().saturating_sub(1)
+                        ),
+                    ));
+                }
+                let mut all_args = Vec::with_capacity(1 + explicit_args.len());
+                all_args.push(recv_expr);
+                for a in explicit_args {
+                    all_args.push(a);
+                }
+                return self.check_call_with_args(&sig, method, &all_args, Some(recv_typed), span);
+            }
+        }
+
+        let ext_candidates = self.collect_generic_ext_candidates(recv_typed.ty, method, span)?;
+        if !ext_candidates.is_empty() {
+            let mut matching: Vec<GenericExtId> = Vec::new();
+            for geid in ext_candidates {
+                let (def_mod, decl) = self.checker.generic_exts[geid.0];
+                let Some(sp) = decl.self_param else {
+                    continue;
+                };
+                let Some(recv_tr) = &decl.receiver else {
+                    continue;
+                };
+                let mut trial_subst = SubstEnv::empty();
+                let mut trial_exp = HashSet::new();
+                if unify_type_ref(
+                    recv_tr,
+                    recv_typed.ty,
+                    def_mod,
+                    self.all_scopes,
+                    &decl.generics,
+                    &mut trial_subst,
+                    &mut trial_exp,
+                    self.checker,
+                    sp != SelfParam::Var,
+                    recv_typed.span,
+                )
+                .is_ok()
+                {
+                    matching.push(geid);
+                }
+            }
+            if matching.len() > 1 {
+                return Err(CompileError::new(
+                    span,
+                    format!(
+                        "ambiguous generic extension method '{method}' on `{}`",
+                        self.checker.types.type_name(recv_typed.ty)
+                    ),
+                ));
+            }
+            if let Some(&geid) = matching.first() {
+                let (def_mod, decl) = self.checker.generic_exts[geid.0];
+                let sp = decl.self_param.unwrap();
+                let recv_tr = decl.receiver.as_ref().unwrap();
+                if is_infix && decl.params.len() != 1 {
+                    return Err(CompileError::new(
+                        span,
+                        format!(
+                            "infix method '{method}' must accept exactly 1 explicit argument (found {})",
+                            decl.params.len()
+                        ),
+                    ));
+                }
+                let all_scopes = self.all_scopes;
+                let mono_depth = self.mono_depth;
+                let recv_ty = recv_typed.ty;
+                let arg_refs: Vec<&Expr> = explicit_args.iter().collect();
+                return self.check_generic_call_inferred(
+                    method,
+                    def_mod,
+                    &decl.generics,
+                    Some((sp, recv_tr)),
+                    &decl.params,
+                    &decl.return_type,
+                    SubstEnv::empty(),
+                    generics,
+                    &arg_refs,
+                    Some((recv_expr, recv_typed)),
+                    hint,
+                    span,
+                    |checker, method_args, sp| {
+                        checker.instantiate_ext_method(
+                            geid,
+                            method_args,
+                            recv_ty,
+                            all_scopes,
+                            mono_depth,
+                            sp,
+                        )
+                    },
+                );
+            }
+        } else if !generics.is_empty()
+            && self
+                .scope
+                .visible_ext_methods
+                .contains_key(&(recv_typed.ty, method.to_string()))
+        {
             return Err(CompileError::new(
                 span,
                 format!(
-                    "infix method '{method}' must accept exactly 1 explicit argument (found {})",
-                    sig.params.len().saturating_sub(1)
+                    "extension method `{}.{method}` does not declare generic parameters",
+                    self.checker.types.type_name(recv_typed.ty)
                 ),
             ));
         }
-        let mut all_args = Vec::with_capacity(1 + explicit_args.len());
-        all_args.push(recv_expr);
-        for a in explicit_args {
-            all_args.push(a);
-        }
-        self.check_call_with_args(&sig, method, &all_args, Some(recv_typed), span)
+
+        Err(CompileError::new(
+            span,
+            format!(
+                "type `{}` has no method '{method}'",
+                self.checker.types.type_name(recv_typed.ty)
+            ),
+        ))
     }
 
     fn check_ptr_builtin_method(
@@ -4578,7 +7322,7 @@ impl<'a> FnChecker<'a> {
         span: Span,
         is_infix: bool,
     ) -> Result<Option<TypedExpr>, CompileError> {
-        let pdef = self.types.ptrs[pid.0].clone();
+        let pdef = self.checker.types.ptrs[pid.0].clone();
         match method {
             "is_null" => {
                 if is_infix || !explicit_args.is_empty() {
@@ -4635,12 +7379,12 @@ impl<'a> FnChecker<'a> {
                         explicit_args[0].span,
                         format!(
                             "`ptr.offset` expects balanced integer count, found `{}`",
-                            self.types.type_name(cnt.ty)
+                            self.checker.types.type_name(cnt.ty)
                         ),
                     ));
                 }
                 let cnt_i27 = self.coerce_to(cnt, Type::I27, explicit_args[0].span)?;
-                let stride = self.types.width_trits(pdef.elem);
+                let stride = self.checker.types.width_trits(pdef.elem);
                 Ok(Some(TypedExpr {
                     kind: TypedExprKind::PtrOffset {
                         ptr: Box::new(recv_typed),
@@ -4667,8 +7411,8 @@ impl<'a> FnChecker<'a> {
         let Type::List(lid) = recv_typed.ty else {
             unreachable!("check_list_builtin_method requires Type::List receiver");
         };
-        let ldef = self.types.lists[lid.0].clone();
-        let err_struct = Type::Struct(self.types.error_struct);
+        let ldef = self.checker.types.lists[lid.0].clone();
+        let err_struct = Type::Struct(self.checker.types.error_struct);
         let require_var_recv = |this: &Self| -> Result<Option<PlacePath>, CompileError> {
             if recv_is_move {
                 return Err(CompileError::new(
@@ -4733,7 +7477,7 @@ impl<'a> FnChecker<'a> {
                         span,
                         format!(
                             "`list.sum()` requires balanced integer elements, found `{}`",
-                            self.types.type_name(recv_typed.ty)
+                            self.checker.types.type_name(recv_typed.ty)
                         ),
                     ));
                 }
@@ -4782,7 +7526,7 @@ impl<'a> FnChecker<'a> {
                 let (op, ret_ty) = if method == "push" {
                     (ListOp::Push, Type::Unit)
                 } else {
-                    let res_id = self.types.intern_result(Type::Unit, err_struct);
+                    let res_id = self.checker.types.intern_result(Type::Unit, err_struct);
                     (ListOp::TryPush, Type::Enum(res_id))
                 };
                 Ok(Some(TypedExpr {
@@ -4800,7 +7544,7 @@ impl<'a> FnChecker<'a> {
                 if is_infix || !explicit_args.is_empty() {
                     return Err(CompileError::new(span, "`list.pop()` takes 0 arguments"));
                 }
-                let res_id = self.types.intern_result(ldef.elem, err_struct);
+                let res_id = self.checker.types.intern_result(ldef.elem, err_struct);
                 Ok(Some(TypedExpr {
                     kind: TypedExprKind::ListOp {
                         op: ListOp::Pop,
@@ -4839,7 +7583,7 @@ impl<'a> FnChecker<'a> {
         span: Span,
         is_infix: bool,
     ) -> Result<Option<TypedExpr>, CompileError> {
-        let vdef = self.types.vecs[vid.0].clone();
+        let vdef = self.checker.types.vecs[vid.0].clone();
         match method {
             "len" => {
                 if is_infix || !explicit_args.is_empty() {
@@ -4881,7 +7625,7 @@ impl<'a> FnChecker<'a> {
                         span,
                         format!(
                             "`sum()` requires balanced integer vector elements, found `{}`",
-                            self.types.type_name(recv_typed.ty)
+                            self.checker.types.type_name(recv_typed.ty)
                         ),
                     ));
                 }
@@ -4915,7 +7659,7 @@ impl<'a> FnChecker<'a> {
                         span,
                         format!(
                             "`dot` requires balanced integer vectors, found `{}`",
-                            self.types.type_name(recv_typed.ty)
+                            self.checker.types.type_name(recv_typed.ty)
                         ),
                     ));
                 }
@@ -4925,8 +7669,8 @@ impl<'a> FnChecker<'a> {
                         span,
                         format!(
                             "`dot` operand type mismatch: expected `{}`, found `{}`",
-                            self.types.type_name(Type::Vec(vid)),
-                            self.types.type_name(rhs.ty)
+                            self.checker.types.type_name(Type::Vec(vid)),
+                            self.checker.types.type_name(rhs.ty)
                         ),
                     ));
                 }
@@ -4964,18 +7708,18 @@ impl<'a> FnChecker<'a> {
                             format!(
                                 "`tdot` requires an integer vector matching length {}, found `{}`",
                                 vdef.len,
-                                self.types.type_name(rhs.ty)
+                                self.checker.types.type_name(rhs.ty)
                             ),
                         ));
                     };
-                    let rv = self.types.vecs[rvid.0].clone();
+                    let rv = self.checker.types.vecs[rvid.0].clone();
                     if rv.len != vdef.len || !rv.elem.is_int() {
                         return Err(CompileError::new(
                             span,
                             format!(
                                 "`tdot` incompatible operands `{}` and `{}`",
-                                self.types.type_name(Type::Vec(vid)),
-                                self.types.type_name(rhs.ty)
+                                self.checker.types.type_name(Type::Vec(vid)),
+                                self.checker.types.type_name(rhs.ty)
                             ),
                         ));
                     }
@@ -4996,6 +7740,7 @@ impl<'a> FnChecker<'a> {
                     }))
                 } else if vdef.elem.is_int() {
                     let trit_vid = self
+                        .checker
                         .types
                         .intern_vec_checked(Type::Trit, vdef.len)
                         .map_err(|m| CompileError::new(span, m))?;
@@ -5006,9 +7751,9 @@ impl<'a> FnChecker<'a> {
                             span,
                             format!(
                                 "`tdot` with `{}` expects `{}`, found `{}`",
-                                self.types.type_name(Type::Vec(vid)),
-                                self.types.type_name(expected_trit_ty),
-                                self.types.type_name(rhs.ty)
+                                self.checker.types.type_name(Type::Vec(vid)),
+                                self.checker.types.type_name(expected_trit_ty),
+                                self.checker.types.type_name(rhs.ty)
                             ),
                         ));
                     }
@@ -5027,7 +7772,7 @@ impl<'a> FnChecker<'a> {
                         span,
                         format!(
                             "`tdot` requires integer and `trit` vectors, found `{}`",
-                            self.types.type_name(Type::Vec(vid))
+                            self.checker.types.type_name(Type::Vec(vid))
                         ),
                     ))
                 }
@@ -5077,8 +7822,10 @@ impl<'a> FnChecker<'a> {
                     },
                     ModuleId(self.scope.mod_id),
                     self.all_scopes,
-                    self.types,
+                    self.checker,
+                    &self.subst,
                     true,
+                    self.mono_depth,
                 )?
             }
             Some(ExprKind::Ident(n)) if n == "Result" => hint.ok_or_else(|| {
@@ -5093,10 +7840,10 @@ impl<'a> FnChecker<'a> {
         let Type::Enum(eid) = ty else {
             return Ok(None);
         };
-        if self.types.result_types(eid).is_none() {
+        if self.checker.types.result_types(eid).is_none() {
             return Ok(None);
         }
-        let fields = self.types.enums[eid.0].variants[idx].fields.clone();
+        let fields = self.checker.types.enums[eid.0].variants[idx].fields.clone();
         if args.len() != fields.len() {
             return Err(CompileError::new(
                 expr.span,
@@ -5136,7 +7883,7 @@ impl<'a> FnChecker<'a> {
                     return Err(err("cannot propagate errors in global initializers"));
                 }
                 let fn_err = match self.return_type {
-                    Type::Enum(eid) => self.types.result_types(eid),
+                    Type::Enum(eid) => self.checker.types.result_types(eid),
                     _ => None,
                 }
                 .ok_or_else(|| err("error propagation requires a function returning Result"))?
@@ -5146,6 +7893,7 @@ impl<'a> FnChecker<'a> {
                     return Err(err("expected Result operand for '?'"));
                 };
                 let (ok_ty, err_ty) = self
+                    .checker
                     .types
                     .result_types(result_enum)
                     .ok_or_else(|| err("expected Result operand for '?'"))?;
@@ -5206,7 +7954,7 @@ impl<'a> FnChecker<'a> {
                         expr.span,
                         format!(
                             "literal `0t{raw}` out of range for `{}`",
-                            self.types.type_name(ty)
+                            self.checker.types.type_name(ty)
                         ),
                     ));
                 }
@@ -5243,13 +7991,13 @@ impl<'a> FnChecker<'a> {
                         "`null` requires a nullable pointer type context (e.g. `ptr<T>?`)",
                     ));
                 };
-                let pdef = self.types.ptr_def(pid);
+                let pdef = self.checker.types.ptr_def(pid);
                 if !pdef.nullable {
                     return Err(CompileError::new(
                         expr.span,
                         format!(
                             "cannot assign `null` to non-nullable pointer `{}`",
-                            self.types.type_name(Type::Ptr(pid))
+                            self.checker.types.type_name(Type::Ptr(pid))
                         ),
                     ));
                 }
@@ -5282,12 +8030,12 @@ impl<'a> FnChecker<'a> {
                             expr.span,
                         )?;
                     }
-                    if consume && self.types.is_move(entry.ty) {
+                    if consume && self.checker.types.is_move(entry.ty) {
                         return Err(CompileError::new(
                             expr.span,
                             format!(
                                 "cannot implicitly copy non-Copy type `{}`; use `move {name}`",
-                                self.types.type_name(entry.ty)
+                                self.checker.types.type_name(entry.ty)
                             ),
                         ));
                     }
@@ -5297,6 +8045,25 @@ impl<'a> FnChecker<'a> {
                             is_global: false,
                         },
                         ty: entry.ty,
+                        span: expr.span,
+                    });
+                }
+                if let Some(&cval) = self.subst.consts.get(name) {
+                    let ty = match hint {
+                        Some(h) if h.is_int() => {
+                            let (lo, hi) = h.int_bounds().unwrap();
+                            let v = i128::from(cval);
+                            if v >= lo && v <= hi {
+                                h
+                            } else {
+                                Type::I27
+                            }
+                        }
+                        _ => Type::I27,
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::IntConst(i64::from(cval)),
+                        ty,
                         span: expr.span,
                     });
                 }
@@ -5312,12 +8079,12 @@ impl<'a> FnChecker<'a> {
                         expr.span,
                     )?;
                 }
-                if consume && self.types.is_move(entry.ty) {
+                if consume && self.checker.types.is_move(entry.ty) {
                     return Err(CompileError::new(
                         expr.span,
                         format!(
                             "cannot move out of global variable '{name}' of non-Copy type `{}`",
-                            self.types.type_name(entry.ty)
+                            self.checker.types.type_name(entry.ty)
                         ),
                     ));
                 }
@@ -5381,7 +8148,7 @@ impl<'a> FnChecker<'a> {
                         format!("use of moved variable '{name}'"),
                     ));
                 }
-                if self.types.is_move(entry.ty) {
+                if self.checker.types.is_move(entry.ty) {
                     if self.reachable {
                         self.init.mark_moved(entry.id);
                     }
@@ -5461,77 +8228,54 @@ impl<'a> FnChecker<'a> {
                     span: expr.span,
                 })
             }
-            ExprKind::StructLit { type_path, fields } => {
-                let st_ty = resolve_type_path(
-                    type_path,
-                    ModuleId(self.scope.mod_id),
-                    self.all_scopes,
-                    false,
-                    expr.span,
-                )?;
-                let Type::Struct(sid) = st_ty else {
-                    return Err(CompileError::new(
-                        expr.span,
-                        format!("`{}` is not a struct type", type_path.join(".")),
-                    ));
-                };
-                let sdef = self.types.structs[sid.0].clone();
-                if sdef.owner_mod != self.scope.mod_id {
-                    if let Some(priv_field) = sdef.fields.iter().find(|f| !f.is_pub) {
-                        return Err(CompileError::new(
-                            expr.span,
-                            format!(
-                                "cannot construct struct `{}` directly because field '{}' is private (use a public constructor)",
-                                sdef.name, priv_field.name
-                            ),
-                        ));
-                    }
-                }
-                let mut provided = HashMap::with_capacity(fields.len());
-                let mut typed_fields = Vec::with_capacity(fields.len());
-                for (fname, fexpr, fspan) in fields {
-                    if provided.contains_key(fname.as_str()) {
-                        return Err(CompileError::new(
-                            *fspan,
-                            format!(
-                                "duplicate field '{fname}' in '{}' literal",
-                                type_path.join(".")
-                            ),
-                        ));
-                    }
-                    let Some(fdef) = sdef.fields.iter().find(|f| &f.name == fname) else {
-                        return Err(CompileError::new(
-                            *fspan,
-                            format!("struct '{}' has no field '{fname}'", type_path.join(".")),
-                        ));
-                    };
-                    let checked = self.check_expr_consume(fexpr, Some(fdef.ty))?;
-                    let coerced = self.coerce_to(checked, fdef.ty, fexpr.span)?;
-                    provided.insert(fname.as_str(), fdef.offset_trits);
-                    typed_fields.push((fdef.offset_trits, coerced));
-                }
-                for fdef in &sdef.fields {
-                    if !provided.contains_key(fdef.name.as_str()) {
-                        return Err(CompileError::new(
-                            expr.span,
-                            format!(
-                                "missing field '{}' in '{}' literal",
-                                fdef.name,
-                                type_path.join(".")
-                            ),
-                        ));
-                    }
-                }
-                Ok(TypedExpr {
-                    kind: TypedExprKind::StructLit {
-                        struct_id: sid,
-                        fields: typed_fields,
-                    },
-                    ty: Type::Struct(sid),
-                    span: expr.span,
-                })
-            }
+            ExprKind::StructLit {
+                type_path,
+                generics,
+                fields,
+            } => self.check_struct_lit_expr(type_path, generics, fields, hint, expr.span),
             ExprKind::MemberAccess { target, member } => {
+                if let ExprKind::GenericInst {
+                    target: gen_target,
+                    generics: gen_args,
+                } = &target.kind
+                {
+                    if let Some(tpath) = extract_ast_path(gen_target) {
+                        if !self.has_value(&tpath[0]) {
+                            let recv_ty = resolve_type(
+                                &TypeRef {
+                                    is_var_ptr: false,
+                                    nullable: false,
+                                    path: tpath.clone(),
+                                    generics: gen_args.clone(),
+                                    span: target.span,
+                                },
+                                ModuleId(self.scope.mod_id),
+                                self.all_scopes,
+                                self.checker,
+                                &self.subst,
+                                true,
+                                self.mono_depth,
+                            )?;
+                            if let Type::Enum(eid) = recv_ty {
+                                return self.check_enum_variant_ctor(
+                                    eid,
+                                    &tpath.join("."),
+                                    member,
+                                    &[],
+                                    &[],
+                                    expr.span,
+                                );
+                            }
+                            return Err(CompileError::new(
+                                expr.span,
+                                format!(
+                                    "type `{}` has no associated constant '{member}'",
+                                    self.checker.types.type_name(recv_ty)
+                                ),
+                            ));
+                        }
+                    }
+                }
                 if let Some(tpath) = extract_ast_path(target) {
                     if !self.has_value(&tpath[0]) {
                         if let Ok(Type::Enum(eid)) = resolve_type_path(
@@ -5541,37 +8285,45 @@ impl<'a> FnChecker<'a> {
                             false,
                             expr.span,
                         ) {
-                            let vdef = self.types.enums[eid.0]
-                                .variants
-                                .iter()
-                                .enumerate()
-                                .find(|(_, v)| &v.name == member)
-                                .map(|(idx, v)| (idx, v.clone()));
-                            let Some((vidx, vdef)) = vdef else {
-                                return Err(CompileError::new(
-                                    expr.span,
-                                    format!("enum '{}' has no variant '{member}'", tpath.join(".")),
-                                ));
-                            };
-                            if !vdef.fields.is_empty() {
-                                return Err(CompileError::new(
-                                    expr.span,
-                                    format!(
-                                        "variant '{}.{member}' requires {} argument(s)",
-                                        tpath.join("."),
-                                        vdef.fields.len()
-                                    ),
-                                ));
+                            return self.check_enum_variant_ctor(
+                                eid,
+                                &tpath.join("."),
+                                member,
+                                &[],
+                                &[],
+                                expr.span,
+                            );
+                        }
+                        if let Ok(GenericTypeTemplate::Enum(geid)) = resolve_generic_type_path(
+                            &tpath,
+                            ModuleId(self.scope.mod_id),
+                            self.all_scopes,
+                            target.span,
+                        ) {
+                            if let Some(Type::Enum(heid)) = hint {
+                                if self
+                                    .checker
+                                    .types
+                                    .enum_origin(heid)
+                                    .is_some_and(|(id, _)| id == geid.0)
+                                {
+                                    return self.check_enum_variant_ctor(
+                                        heid,
+                                        &tpath.join("."),
+                                        member,
+                                        &[],
+                                        &[],
+                                        expr.span,
+                                    );
+                                }
                             }
-                            return Ok(TypedExpr {
-                                kind: TypedExprKind::EnumConstruct {
-                                    enum_id: eid,
-                                    variant_idx: vidx,
-                                    args: Vec::new(),
-                                },
-                                ty: Type::Enum(eid),
-                                span: expr.span,
-                            });
+                            return Err(CompileError::new(
+                                expr.span,
+                                format!(
+                                    "cannot infer generic arguments for enum `{}.{member}`; specify `<...>` or provide type context",
+                                    tpath.join(".")
+                                ),
+                            ));
                         }
                         if let Ok(mid) =
                             resolve_module_path(self.scope, self.all_scopes, &tpath, expr.span)
@@ -5588,7 +8340,7 @@ impl<'a> FnChecker<'a> {
                                         expr.span,
                                     )?;
                                 }
-                                if consume && self.types.is_move(entry.ty) {
+                                if consume && self.checker.types.is_move(entry.ty) {
                                     return Err(CompileError::new(
                                         expr.span,
                                         format!(
@@ -5627,11 +8379,11 @@ impl<'a> FnChecker<'a> {
                         expr.span,
                         format!(
                             "cannot access field '{member}' on non-struct type `{}`",
-                            self.types.type_name(base.ty)
+                            self.checker.types.type_name(base.ty)
                         ),
                     ));
                 };
-                let sdef = &self.types.structs[sid.0];
+                let sdef = &self.checker.types.structs[sid.0];
                 let Some((fidx, fdef)) = sdef
                     .fields
                     .iter()
@@ -5649,7 +8401,7 @@ impl<'a> FnChecker<'a> {
                         format!("field '{member}' of struct `{}` is private", sdef.name),
                     ));
                 }
-                if consume && self.types.is_move(fdef.ty) {
+                if consume && self.checker.types.is_move(fdef.ty) {
                     return Err(CompileError::new(
                         expr.span,
                         format!(
@@ -5679,209 +8431,13 @@ impl<'a> FnChecker<'a> {
                 member,
                 generics,
                 args,
-            } => {
-                if !generics.is_empty() {
-                    return Err(CompileError::new(
-                        expr.span,
-                        "generic calls are deferred to P3-B",
-                    ));
-                }
-                if let ExprKind::GenericInst {
-                    target: gen_target,
-                    generics: gen_args,
-                } = &target.kind
-                {
-                    if matches!(&gen_target.kind, ExprKind::Ident(n) if n == "list") {
-                        let list_ty = resolve_type(
-                            &TypeRef {
-                                is_var_ptr: false,
-                                nullable: false,
-                                path: vec!["list".into()],
-                                generics: gen_args.clone(),
-                                span: target.span,
-                            },
-                            ModuleId(self.scope.mod_id),
-                            self.all_scopes,
-                            self.types,
-                            true,
-                        )?;
-                        let Type::List(lid) = list_ty else {
-                            unreachable!("checked list<T> type")
-                        };
-                        return match member.as_str() {
-                            "new" => {
-                                if !args.is_empty() {
-                                    return Err(CompileError::new(
-                                        expr.span,
-                                        "`list<T>.new()` expects 0 arguments",
-                                    ));
-                                }
-                                Ok(TypedExpr {
-                                    kind: TypedExprKind::ListOp {
-                                        op: ListOp::New,
-                                        list_id: lid,
-                                        args: Vec::new(),
-                                    },
-                                    ty: Type::List(lid),
-                                    span: expr.span,
-                                })
-                            }
-                            "with_capacity" => {
-                                if args.len() != 1 {
-                                    return Err(CompileError::new(
-                                        expr.span,
-                                        "`list<T>.with_capacity(cap)` expects 1 argument",
-                                    ));
-                                }
-                                let cap_checked = self.check_expr(&args[0], Some(Type::I27))?;
-                                let cap_i27 =
-                                    self.coerce_to(cap_checked, Type::I27, args[0].span)?;
-                                let err_ty = Type::Struct(self.types.error_struct);
-                                let res_eid = self.types.intern_result(Type::List(lid), err_ty);
-                                Ok(TypedExpr {
-                                    kind: TypedExprKind::ListOp {
-                                        op: ListOp::WithCapacity,
-                                        list_id: lid,
-                                        args: vec![cap_i27],
-                                    },
-                                    ty: Type::Enum(res_eid),
-                                    span: expr.span,
-                                })
-                            }
-                            _ => Err(CompileError::new(
-                                expr.span,
-                                format!("`list<T>` has no static constructor '{member}'"),
-                            )),
-                        };
-                    }
-                }
-                if let Some(tpath) = extract_ast_path(target) {
-                    if !self.has_value(&tpath[0]) {
-                        if tpath == ["string"] && member == "from_raw_parts" {
-                            if !self.in_unsafe || args.len() != 3 {
-                                return Err(CompileError::new(expr.span, "string.from_raw_parts requires three i27 arguments inside unsafe"));
-                            }
-                            let mut parts = Vec::new();
-                            for arg in args {
-                                let v = self.check_expr(arg, Some(Type::I27))?;
-                                parts.push(self.coerce_to(v, Type::I27, arg.span)?);
-                            }
-                            return Ok(TypedExpr {
-                                kind: TypedExprKind::StringOp {
-                                    op: StringOp::FromRawParts,
-                                    args: parts,
-                                },
-                                ty: Type::String,
-                                span: expr.span,
-                            });
-                        }
-
-                        if let Ok(recv_ty) = resolve_type_path(
-                            &tpath,
-                            ModuleId(self.scope.mod_id),
-                            self.all_scopes,
-                            true,
-                            expr.span,
-                        ) {
-                            let tname = tpath.join(".");
-                            if let Some(sig) =
-                                self.static_methods.get(&(recv_ty, member.clone())).cloned()
-                            {
-                                if sig.owner_mod != self.scope.mod_id && !sig.is_pub {
-                                    return Err(CompileError::new(
-                                        expr.span,
-                                        format!("associated function `{tname}.{member}` is private (requires `pub`)"),
-                                    ));
-                                }
-                                let arg_refs: Vec<&Expr> = args.iter().collect();
-                                return self.check_call_with_args(
-                                    &sig,
-                                    &format!("{tname}.{member}"),
-                                    &arg_refs,
-                                    None,
-                                    expr.span,
-                                );
-                            }
-                            if let Type::Enum(eid) = recv_ty {
-                                let vdef = self.types.enums[eid.0]
-                                    .variants
-                                    .iter()
-                                    .enumerate()
-                                    .find(|(_, v)| &v.name == member)
-                                    .map(|(idx, v)| (idx, v.clone()));
-                                let Some((vidx, vdef)) = vdef else {
-                                    return Err(CompileError::new(
-                                        expr.span,
-                                        format!("enum '{tname}' has no variant '{member}'"),
-                                    ));
-                                };
-                                if args.len() != vdef.fields.len() {
-                                    return Err(CompileError::new(
-                                        expr.span,
-                                        format!(
-                                            "variant '{tname}.{member}' expects {} argument(s), found {}",
-                                            vdef.fields.len(),
-                                            args.len()
-                                        ),
-                                    ));
-                                }
-                                let mut typed_args = Vec::with_capacity(args.len());
-                                for (a, fdef) in args.iter().zip(&vdef.fields) {
-                                    let checked = self.check_expr_consume(a, Some(fdef.ty))?;
-                                    let coerced = self.coerce_to(checked, fdef.ty, a.span)?;
-                                    typed_args.push((fdef.offset_trits, coerced));
-                                }
-                                return Ok(TypedExpr {
-                                    kind: TypedExprKind::EnumConstruct {
-                                        enum_id: eid,
-                                        variant_idx: vidx,
-                                        args: typed_args,
-                                    },
-                                    ty: Type::Enum(eid),
-                                    span: expr.span,
-                                });
-                            }
-                            return Err(CompileError::new(
-                                expr.span,
-                                format!("type `{tname}` has no associated function '{member}'"),
-                            ));
-                        }
-                        if let Ok(mid) =
-                            resolve_module_path(self.scope, self.all_scopes, &tpath, expr.span)
-                        {
-                            let tscope = &self.all_scopes[mid.0];
-                            if let Some(fb) = tscope.export_funcs.get(member) {
-                                let sig = fb.resolve(expr.span)?;
-                                let arg_refs: Vec<&Expr> = args.iter().collect();
-                                return self.check_call_with_args(
-                                    &sig,
-                                    &format!("{}.{member}", tpath.join(".")),
-                                    &arg_refs,
-                                    None,
-                                    expr.span,
-                                );
-                            }
-                            let msg = if tscope.own_funcs.contains_key(member) {
-                                format!(
-                                    "function '{member}' in module '{}' is private (requires `pub`)",
-                                    tpath.join(".")
-                                )
-                            } else {
-                                format!(
-                                    "module '{}' has no exported function '{member}'",
-                                    tpath.join(".")
-                                )
-                            };
-                            return Err(CompileError::new(expr.span, msg));
-                        }
-                    }
-                }
-                self.check_method_call(target, member, args, expr.span, false)
-            }
+            } => self.check_member_call_expr(target, member, generics, args, hint, expr.span),
             ExprKind::InfixCall { lhs, method, rhs } => self.check_method_call(
                 lhs,
                 method,
                 std::slice::from_ref(rhs.as_ref()),
+                &[],
+                hint,
                 expr.span,
                 true,
             ),
@@ -5899,11 +8455,11 @@ impl<'a> FnChecker<'a> {
                             expr.span,
                             format!(
                                 "cannot dereference non-pointer type `{}`",
-                                self.types.type_name(inner_typed.ty)
+                                self.checker.types.type_name(inner_typed.ty)
                             ),
                         ));
                     };
-                    let pdef = self.types.ptr_def(pid).clone();
+                    let pdef = self.checker.types.ptr_def(pid).clone();
                     if pdef.nullable {
                         return Err(CompileError::new(
                             expr.span,
@@ -5916,12 +8472,12 @@ impl<'a> FnChecker<'a> {
                             "cannot dereference `ptr<unit>`",
                         ));
                     }
-                    if self.types.is_move(pdef.elem) {
+                    if self.checker.types.is_move(pdef.elem) {
                         return Err(CompileError::new(
                             expr.span,
                             format!(
                                 "cannot bitwise-copy non-Copy type `{}` through `*ptr`",
-                                self.types.type_name(pdef.elem)
+                                self.checker.types.type_name(pdef.elem)
                             ),
                         ));
                     }
@@ -5936,11 +8492,14 @@ impl<'a> FnChecker<'a> {
                 UnaryOp::Neg => {
                     let inner_typed = self.check_expr(inner, hint)?;
                     let ok = inner_typed.ty.is_numeric()
-                        || matches!(inner_typed.ty, Type::Vec(vid) if self.types.vecs[vid.0].elem.is_numeric());
+                        || matches!(inner_typed.ty, Type::Vec(vid) if self.checker.types.vecs[vid.0].elem.is_numeric());
                     if !ok {
                         return Err(CompileError::new(
                             expr.span,
-                            format!("cannot negate `{}`", self.types.type_name(inner_typed.ty)),
+                            format!(
+                                "cannot negate `{}`",
+                                self.checker.types.type_name(inner_typed.ty)
+                            ),
                         ));
                     }
                     let ty = inner_typed.ty;
@@ -5960,7 +8519,7 @@ impl<'a> FnChecker<'a> {
                             expr.span,
                             format!(
                                 "`!` / `not` requires `bool` (use `~` for `trit`, found `{}`)",
-                                self.types.type_name(inner_typed.ty)
+                                self.checker.types.type_name(inner_typed.ty)
                             ),
                         ));
                     }
@@ -5976,13 +8535,13 @@ impl<'a> FnChecker<'a> {
                 UnaryOp::NotTrit => {
                     let inner_typed = self.check_expr(inner, hint)?;
                     let ok = inner_typed.ty == Type::Trit
-                        || matches!(inner_typed.ty, Type::Vec(vid) if self.types.vecs[vid.0].elem == Type::Trit);
+                        || matches!(inner_typed.ty, Type::Vec(vid) if self.checker.types.vecs[vid.0].elem == Type::Trit);
                     if !ok {
                         return Err(CompileError::new(
                             expr.span,
                             format!(
                                 "`~` requires `trit` or `vec<trit, N>`, found `{}`",
-                                self.types.type_name(inner_typed.ty)
+                                self.checker.types.type_name(inner_typed.ty)
                             ),
                         ));
                     }
@@ -6007,8 +8566,10 @@ impl<'a> FnChecker<'a> {
                     target,
                     ModuleId(self.scope.mod_id),
                     self.all_scopes,
-                    self.types,
+                    self.checker,
+                    &self.subst,
                     true,
+                    self.mono_depth,
                 )?;
                 let inner_typed = self.check_expr(inner, None)?;
                 let from_ty = inner_typed.ty;
@@ -6033,7 +8594,7 @@ impl<'a> FnChecker<'a> {
                                 "`bool as trit` is forbidden; use `b to trit`",
                             ));
                         }
-                        let safe_widen = self.types.can_implicit_widen(from_ty, tgt);
+                        let safe_widen = self.checker.types.can_implicit_widen(from_ty, tgt);
                         if !safe_widen {
                             let is_ptr_cast = matches!(from_ty, Type::Ptr(_))
                                 && (tgt == Type::I27 || matches!(tgt, Type::Ptr(_)))
@@ -6044,8 +8605,8 @@ impl<'a> FnChecker<'a> {
                                         expr.span,
                                         format!(
                                             "pointer cast `{} as {}` requires an `unsafe {{ ... }}` block",
-                                            self.types.type_name(from_ty),
-                                            self.types.type_name(tgt)
+                                            self.checker.types.type_name(from_ty),
+                                            self.checker.types.type_name(tgt)
                                         ),
                                     ));
                                 }
@@ -6054,8 +8615,8 @@ impl<'a> FnChecker<'a> {
                                     expr.span,
                                     format!(
                                         "`as` requires lossless conversion (`{} as {}` changes value or precision; use `to`)",
-                                        self.types.type_name(from_ty),
-                                        self.types.type_name(tgt)
+                                        self.checker.types.type_name(from_ty),
+                                        self.checker.types.type_name(tgt)
                                     ),
                                 ));
                             }
@@ -6075,8 +8636,8 @@ impl<'a> FnChecker<'a> {
                                 expr.span,
                                 format!(
                                     "invalid conversion `{} to {}`",
-                                    self.types.type_name(from_ty),
-                                    self.types.type_name(tgt)
+                                    self.checker.types.type_name(from_ty),
+                                    self.checker.types.type_name(tgt)
                                 ),
                             ));
                         }
@@ -6097,23 +8658,21 @@ impl<'a> FnChecker<'a> {
                 generics,
                 args,
             } => {
-                if !generics.is_empty() {
-                    return Err(CompileError::new(
-                        expr.span,
-                        "generic calls are deferred to P3-B",
-                    ));
-                }
                 let ExprKind::Ident(name) = &callee.kind else {
                     return Err(CompileError::new(
                         callee.span,
-                        "indirect function values are not supported in P3-A",
+                        "indirect function values are not supported",
                     ));
                 };
-                self.check_call(name, args, hint, expr.span)
+                self.check_call(name, generics, args, hint, expr.span)
             }
-            ExprKind::PrefixCall { callee, arg } => {
-                self.check_call(callee, std::slice::from_ref(arg.as_ref()), hint, expr.span)
-            }
+            ExprKind::PrefixCall { callee, arg } => self.check_call(
+                callee,
+                &[],
+                std::slice::from_ref(arg.as_ref()),
+                hint,
+                expr.span,
+            ),
             ExprKind::VecLit(elems) => {
                 if elems.is_empty() {
                     let Some(Type::Vec(hvid)) = hint else {
@@ -6122,13 +8681,13 @@ impl<'a> FnChecker<'a> {
                             "cannot infer element type for empty vector literal `[]`",
                         ));
                     };
-                    let hlen = self.types.vecs[hvid.0].len;
+                    let hlen = self.checker.types.vecs[hvid.0].len;
                     if hlen != 0 {
                         return Err(CompileError::new(
                             expr.span,
                             format!(
                                 "expected `{}`, found empty vector literal `[]`",
-                                self.types.type_name(Type::Vec(hvid))
+                                self.checker.types.type_name(Type::Vec(hvid))
                             ),
                         ));
                     }
@@ -6142,7 +8701,7 @@ impl<'a> FnChecker<'a> {
                     });
                 }
                 let elem_hint = match hint {
-                    Some(Type::Vec(hvid)) => Some(self.types.vecs[hvid.0].elem),
+                    Some(Type::Vec(hvid)) => Some(self.checker.types.vecs[hvid.0].elem),
                     _ => None,
                 };
                 let mut checked = Vec::with_capacity(elems.len());
@@ -6156,24 +8715,27 @@ impl<'a> FnChecker<'a> {
                     }
                     checked.push(ce);
                 }
-                let target_elem = if let Some(eh) = elem_hint {
-                    eh
-                } else {
-                    let mut common = checked[0].ty;
-                    for ce in &checked[1..] {
-                        common = self.types.unify_branch(common, ce.ty).ok_or_else(|| {
-                            CompileError::new(
-                                ce.span,
-                                format!(
-                                    "vector element type `{}` incompatible with `{}`",
-                                    self.types.type_name(ce.ty),
-                                    self.types.type_name(common)
-                                ),
-                            )
-                        })?;
-                    }
-                    common
-                };
+                let target_elem =
+                    if let Some(eh) = elem_hint {
+                        eh
+                    } else {
+                        let mut common = checked[0].ty;
+                        for ce in &checked[1..] {
+                            common = self.checker.types.unify_branch(common, ce.ty).ok_or_else(
+                                || {
+                                    CompileError::new(
+                                        ce.span,
+                                        format!(
+                                            "vector element type `{}` incompatible with `{}`",
+                                            self.checker.types.type_name(ce.ty),
+                                            self.checker.types.type_name(common)
+                                        ),
+                                    )
+                                },
+                            )?;
+                        }
+                        common
+                    };
                 let mut coerced = Vec::with_capacity(checked.len());
                 for (ce, ast_e) in checked.into_iter().zip(elems) {
                     coerced.push(self.coerce_to(ce, target_elem, ast_e.span)?);
@@ -6182,6 +8744,7 @@ impl<'a> FnChecker<'a> {
                     CompileError::new(expr.span, "vector literal length exceeds u32")
                 })?;
                 let vid = self
+                    .checker
                     .types
                     .intern_vec_checked(target_elem, len)
                     .map_err(|m| CompileError::new(expr.span, m))?;
@@ -6199,11 +8762,20 @@ impl<'a> FnChecker<'a> {
                 len,
                 len_span,
             } => {
+                let resolved_len = match len {
+                    ConstLenExpr::Literal(n) => *n,
+                    ConstLenExpr::Param(name) => *self.subst.consts.get(name).ok_or_else(|| {
+                        CompileError::new(
+                            *len_span,
+                            format!("unknown const generic length parameter '{name}'"),
+                        )
+                    })?,
+                };
                 let elem_hint = match hint {
-                    Some(Type::Vec(hvid)) => Some(self.types.vecs[hvid.0].elem),
+                    Some(Type::Vec(hvid)) => Some(self.checker.types.vecs[hvid.0].elem),
                     _ => None,
                 };
-                let val_checked = self.check_expr_ctx(value, elem_hint, *len == 1)?;
+                let val_checked = self.check_expr_ctx(value, elem_hint, resolved_len == 1)?;
                 if val_checked.ty == Type::Unit {
                     return Err(CompileError::new(
                         value.span,
@@ -6215,24 +8787,25 @@ impl<'a> FnChecker<'a> {
                 } else {
                     val_checked
                 };
-                if *len > 1 && self.types.is_move(val_final.ty) {
+                if resolved_len > 1 && self.checker.types.is_move(val_final.ty) {
                     return Err(CompileError::new(
                         expr.span,
                         format!(
-                            "cannot repeat non-Copy type `{}` in `[val; {len}]`",
-                            self.types.type_name(val_final.ty)
+                            "cannot repeat non-Copy type `{}` in `[val; {resolved_len}]`",
+                            self.checker.types.type_name(val_final.ty)
                         ),
                     ));
                 }
                 let vid = self
+                    .checker
                     .types
-                    .intern_vec_checked(val_final.ty, *len)
+                    .intern_vec_checked(val_final.ty, resolved_len)
                     .map_err(|m| CompileError::new(*len_span, m))?;
                 Ok(TypedExpr {
                     kind: TypedExprKind::VecRepeat {
                         vec_id: vid,
                         value: Box::new(val_final),
-                        len: *len,
+                        len: resolved_len,
                     },
                     ty: Type::Vec(vid),
                     span: expr.span,
@@ -6240,11 +8813,12 @@ impl<'a> FnChecker<'a> {
             }
             ExprKind::Index { target, index } => {
                 let tgt = self.check_expr_base(target, None)?;
-                let guard_path = if matches!(tgt.ty, Type::List(_)) || self.types.is_move(tgt.ty) {
-                    self.extract_path_from_typed_expr(&tgt)
-                } else {
-                    None
-                };
+                let guard_path =
+                    if matches!(tgt.ty, Type::List(_)) || self.checker.types.is_move(tgt.ty) {
+                        self.extract_path_from_typed_expr(&tgt)
+                    } else {
+                        None
+                    };
                 let idx = self.with_borrow_guard(
                     guard_path,
                     false,
@@ -6257,20 +8831,20 @@ impl<'a> FnChecker<'a> {
                         index.span,
                         format!(
                             "index must be a balanced integer, found `{}`",
-                            self.types.type_name(idx.ty)
+                            self.checker.types.type_name(idx.ty)
                         ),
                     ));
                 }
                 let idx_i27 = self.coerce_to(idx, Type::I27, index.span)?;
                 let out = match tgt.ty {
                     Type::Vec(vid) => {
-                        let vdef = self.types.vecs[vid.0].clone();
-                        if consume && self.types.is_move(vdef.elem) {
+                        let vdef = self.checker.types.vecs[vid.0].clone();
+                        if consume && self.checker.types.is_move(vdef.elem) {
                             return Err(CompileError::new(
                                 expr.span,
                                 format!(
                                     "cannot move non-Copy element `{}` out of fixed vector",
-                                    self.types.type_name(vdef.elem)
+                                    self.checker.types.type_name(vdef.elem)
                                 ),
                             ));
                         }
@@ -6288,13 +8862,13 @@ impl<'a> FnChecker<'a> {
                         }
                     }
                     Type::List(lid) => {
-                        let ldef = self.types.lists[lid.0].clone();
-                        if consume && self.types.is_move(ldef.elem) {
+                        let ldef = self.checker.types.lists[lid.0].clone();
+                        if consume && self.checker.types.is_move(ldef.elem) {
                             return Err(CompileError::new(
                                 expr.span,
                                 format!(
                                     "cannot move non-Copy element `{}` out of `list`",
-                                    self.types.type_name(ldef.elem)
+                                    self.checker.types.type_name(ldef.elem)
                                 ),
                             ));
                         }
@@ -6313,7 +8887,7 @@ impl<'a> FnChecker<'a> {
                             expr.span,
                             format!(
                                 "cannot index into non-vector/non-list type `{}`",
-                                self.types.type_name(tgt.ty)
+                                self.checker.types.type_name(tgt.ty)
                             ),
                         ));
                     }
@@ -6341,7 +8915,7 @@ impl<'a> FnChecker<'a> {
                         cond.span,
                         format!(
                             "`if` condition must be `bool`, found `{}`",
-                            self.types.type_name(c.ty)
+                            self.checker.types.type_name(c.ty)
                         ),
                     ));
                 }
@@ -6376,6 +8950,7 @@ impl<'a> FnChecker<'a> {
                     }
                 }
                 let ty = self
+                    .checker
                     .types
                     .unify_branch(then_val.ty, else_val.ty)
                     .ok_or_else(|| {
@@ -6383,8 +8958,8 @@ impl<'a> FnChecker<'a> {
                             expr.span,
                             format!(
                                 "`if` branch types `{}` and `{}` do not match",
-                                self.types.type_name(then_val.ty),
-                                self.types.type_name(else_val.ty)
+                                self.checker.types.type_name(then_val.ty),
+                                self.checker.types.type_name(else_val.ty)
                             ),
                         )
                     })?;
@@ -6492,9 +9067,958 @@ impl<'a> FnChecker<'a> {
         ))
     }
 
+    #[inline(never)]
+    fn check_struct_lit_expr(
+        &mut self,
+        type_path: &[String],
+        generics: &[TypeArg],
+        fields: &[(String, Expr, Span)],
+        hint: Option<Type>,
+        span: Span,
+    ) -> Result<TypedExpr, CompileError> {
+        if generics.is_empty() {
+            if let Ok(st_ty) = resolve_type_path(
+                type_path,
+                ModuleId(self.scope.mod_id),
+                self.all_scopes,
+                false,
+                span,
+            ) {
+                let Type::Struct(sid) = st_ty else {
+                    return Err(CompileError::new(
+                        span,
+                        format!("`{}` is not a struct type", type_path.join(".")),
+                    ));
+                };
+                let sdef = self.checker.types.structs[sid.0].clone();
+                if sdef.owner_mod != self.scope.mod_id {
+                    if let Some(priv_field) = sdef.fields.iter().find(|f| !f.is_pub) {
+                        return Err(CompileError::new(
+                            span,
+                            format!(
+                                "cannot construct struct `{}` directly because field '{}' is private (use a public constructor)",
+                                sdef.name, priv_field.name
+                            ),
+                        ));
+                    }
+                }
+                let mut provided = HashMap::with_capacity(fields.len());
+                let mut typed_fields = Vec::with_capacity(fields.len());
+                for (fname, fexpr, fspan) in fields {
+                    if provided.contains_key(fname.as_str()) {
+                        return Err(CompileError::new(
+                            *fspan,
+                            format!(
+                                "duplicate field '{fname}' in '{}' literal",
+                                type_path.join(".")
+                            ),
+                        ));
+                    }
+                    let Some(fdef) = sdef.fields.iter().find(|f| &f.name == fname) else {
+                        return Err(CompileError::new(
+                            *fspan,
+                            format!("struct '{}' has no field '{fname}'", type_path.join(".")),
+                        ));
+                    };
+                    let checked = self.check_expr_consume(fexpr, Some(fdef.ty))?;
+                    let coerced = self.coerce_to(checked, fdef.ty, fexpr.span)?;
+                    provided.insert(fname.as_str(), fdef.offset_trits);
+                    typed_fields.push((fdef.offset_trits, coerced));
+                }
+                for fdef in &sdef.fields {
+                    if !provided.contains_key(fdef.name.as_str()) {
+                        return Err(CompileError::new(
+                            span,
+                            format!(
+                                "missing field '{}' in '{}' literal",
+                                fdef.name,
+                                type_path.join(".")
+                            ),
+                        ));
+                    }
+                }
+                return Ok(TypedExpr {
+                    kind: TypedExprKind::StructLit {
+                        struct_id: sid,
+                        fields: typed_fields,
+                    },
+                    ty: Type::Struct(sid),
+                    span,
+                });
+            }
+
+            let tpl = resolve_generic_type_path(
+                type_path,
+                ModuleId(self.scope.mod_id),
+                self.all_scopes,
+                span,
+            )?;
+            let GenericTypeTemplate::Struct(gsid) = tpl else {
+                return Err(CompileError::new(
+                    span,
+                    format!("`{}` is not a struct type", type_path.join(".")),
+                ));
+            };
+            let (def_mod, st_decl) = self.checker.generic_structs[gsid.0];
+            if def_mod.0 != self.scope.mod_id {
+                if let Some(priv_field) = st_decl.fields.iter().find(|f| !f.is_pub) {
+                    return Err(CompileError::new(
+                        span,
+                        format!(
+                            "cannot construct struct `{}` directly because field '{}' is private (use a public constructor)",
+                            st_decl.name, priv_field.name
+                        ),
+                    ));
+                }
+            }
+
+            let trial_subst = match hint {
+                Some(Type::Struct(hsid)) => match self.checker.types.struct_origin(hsid) {
+                    Some((orig_id, orig_args)) if orig_id == gsid.0 => {
+                        build_subst_from_mono(&st_decl.generics, orig_args)
+                    }
+                    _ => SubstEnv::empty(),
+                },
+                _ => SubstEnv::empty(),
+            };
+
+            let mut seen_names: HashSet<&str> = HashSet::with_capacity(fields.len());
+            let mut infer_subst = SubstEnv::empty();
+            let mut expandable: HashSet<String> = HashSet::new();
+            let mut raw_checked: Vec<(&str, TypedExpr, Span)> = Vec::with_capacity(fields.len());
+            for (fname, fexpr, fspan) in fields {
+                if !seen_names.insert(fname.as_str()) {
+                    return Err(CompileError::new(
+                        *fspan,
+                        format!(
+                            "duplicate field '{fname}' in '{}' literal",
+                            type_path.join(".")
+                        ),
+                    ));
+                }
+                let Some(fdecl) = st_decl.fields.iter().find(|f| &f.name == fname) else {
+                    return Err(CompileError::new(
+                        *fspan,
+                        format!("struct '{}' has no field '{fname}'", type_path.join(".")),
+                    ));
+                };
+                let f_hint = try_resolve_type_partial(
+                    &fdecl.ty,
+                    def_mod,
+                    self.all_scopes,
+                    self.checker,
+                    &infer_subst,
+                )
+                .or_else(|| {
+                    try_resolve_type_partial(
+                        &fdecl.ty,
+                        def_mod,
+                        self.all_scopes,
+                        self.checker,
+                        &trial_subst,
+                    )
+                });
+                let checked = self.check_expr_consume(fexpr, f_hint)?;
+                unify_type_ref(
+                    &fdecl.ty,
+                    checked.ty,
+                    def_mod,
+                    self.all_scopes,
+                    &st_decl.generics,
+                    &mut infer_subst,
+                    &mut expandable,
+                    self.checker,
+                    true,
+                    *fspan,
+                )?;
+                raw_checked.push((fname.as_str(), checked, fexpr.span));
+            }
+            for fdecl in &st_decl.fields {
+                if !seen_names.contains(fdecl.name.as_str()) {
+                    return Err(CompileError::new(
+                        span,
+                        format!(
+                            "missing field '{}' in '{}' literal",
+                            fdecl.name,
+                            type_path.join(".")
+                        ),
+                    ));
+                }
+            }
+            for (k, v) in trial_subst.types {
+                infer_subst.types.entry(k).or_insert(v);
+            }
+            for (k, v) in trial_subst.consts {
+                infer_subst.consts.entry(k).or_insert(v);
+            }
+            let mut mono_args = Vec::with_capacity(st_decl.generics.len());
+            for gp in &st_decl.generics {
+                match gp {
+                    GenericParam::Type { name, .. } => {
+                        let Some(&ty) = infer_subst.types.get(name) else {
+                            return Err(CompileError::new(
+                                span,
+                                format!(
+                                    "cannot infer generic type parameter `{name}` for struct '{}'; specify `<...>` explicitly",
+                                    type_path.join(".")
+                                ),
+                            ));
+                        };
+                        mono_args.push(MonoArg::Type(ty));
+                    }
+                    GenericParam::Const { name, .. } => {
+                        let Some(&val) = infer_subst.consts.get(name) else {
+                            return Err(CompileError::new(
+                                span,
+                                format!(
+                                    "cannot infer const generic parameter `{name}` for struct '{}'; specify `<...>` explicitly",
+                                    type_path.join(".")
+                                ),
+                            ));
+                        };
+                        mono_args.push(MonoArg::Const(val));
+                    }
+                }
+            }
+            let sid = self.checker.instantiate_struct(
+                gsid,
+                mono_args,
+                self.all_scopes,
+                self.mono_depth,
+                true,
+                span,
+            )?;
+            let sdef = self.checker.types.structs[sid.0].clone();
+            let mut typed_fields = Vec::with_capacity(raw_checked.len());
+            for (fname, checked, fspan) in raw_checked {
+                let fdef = sdef
+                    .fields
+                    .iter()
+                    .find(|f| f.name == fname)
+                    .expect("checked field");
+                let coerced = self.coerce_to(checked, fdef.ty, fspan)?;
+                typed_fields.push((fdef.offset_trits, coerced));
+            }
+            return Ok(TypedExpr {
+                kind: TypedExprKind::StructLit {
+                    struct_id: sid,
+                    fields: typed_fields,
+                },
+                ty: Type::Struct(sid),
+                span,
+            });
+        }
+
+        let st_ty = resolve_type(
+            &TypeRef {
+                is_var_ptr: false,
+                nullable: false,
+                path: type_path.to_vec(),
+                generics: generics.to_vec(),
+                span,
+            },
+            ModuleId(self.scope.mod_id),
+            self.all_scopes,
+            self.checker,
+            &self.subst,
+            true,
+            self.mono_depth,
+        )?;
+        let Type::Struct(sid) = st_ty else {
+            return Err(CompileError::new(
+                span,
+                format!("`{}` is not a struct type", type_path.join(".")),
+            ));
+        };
+        let sdef = self.checker.types.structs[sid.0].clone();
+        if sdef.owner_mod != self.scope.mod_id {
+            if let Some(priv_field) = sdef.fields.iter().find(|f| !f.is_pub) {
+                return Err(CompileError::new(
+                    span,
+                    format!(
+                        "cannot construct struct `{}` directly because field '{}' is private (use a public constructor)",
+                        sdef.name, priv_field.name
+                    ),
+                ));
+            }
+        }
+        let mut provided = HashMap::with_capacity(fields.len());
+        let mut typed_fields = Vec::with_capacity(fields.len());
+        for (fname, fexpr, fspan) in fields {
+            if provided.contains_key(fname.as_str()) {
+                return Err(CompileError::new(
+                    *fspan,
+                    format!(
+                        "duplicate field '{fname}' in '{}' literal",
+                        type_path.join(".")
+                    ),
+                ));
+            }
+            let Some(fdef) = sdef.fields.iter().find(|f| &f.name == fname) else {
+                return Err(CompileError::new(
+                    *fspan,
+                    format!("struct '{}' has no field '{fname}'", type_path.join(".")),
+                ));
+            };
+            let checked = self.check_expr_consume(fexpr, Some(fdef.ty))?;
+            let coerced = self.coerce_to(checked, fdef.ty, fexpr.span)?;
+            provided.insert(fname.as_str(), fdef.offset_trits);
+            typed_fields.push((fdef.offset_trits, coerced));
+        }
+        for fdef in &sdef.fields {
+            if !provided.contains_key(fdef.name.as_str()) {
+                return Err(CompileError::new(
+                    span,
+                    format!(
+                        "missing field '{}' in '{}' literal",
+                        fdef.name,
+                        type_path.join(".")
+                    ),
+                ));
+            }
+        }
+        Ok(TypedExpr {
+            kind: TypedExprKind::StructLit {
+                struct_id: sid,
+                fields: typed_fields,
+            },
+            ty: Type::Struct(sid),
+            span,
+        })
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn check_member_call_expr(
+        &mut self,
+        target: &Expr,
+        member: &str,
+        generics: &[TypeArg],
+        args: &[Expr],
+        hint: Option<Type>,
+        span: Span,
+    ) -> Result<TypedExpr, CompileError> {
+        if let ExprKind::GenericInst {
+            target: gen_target,
+            generics: gen_args,
+        } = &target.kind
+        {
+            if matches!(&gen_target.kind, ExprKind::Ident(n) if n == "list") {
+                if !generics.is_empty() {
+                    return Err(CompileError::new(
+                        span,
+                        format!("built-in `list<T>.{member}` does not take method-level generic parameters"),
+                    ));
+                }
+                let list_ty = resolve_type(
+                    &TypeRef {
+                        is_var_ptr: false,
+                        nullable: false,
+                        path: vec!["list".into()],
+                        generics: gen_args.clone(),
+                        span: target.span,
+                    },
+                    ModuleId(self.scope.mod_id),
+                    self.all_scopes,
+                    self.checker,
+                    &self.subst,
+                    true,
+                    self.mono_depth,
+                )?;
+                let Type::List(lid) = list_ty else {
+                    unreachable!("checked list<T> type")
+                };
+                return match member {
+                    "new" => {
+                        if !args.is_empty() {
+                            return Err(CompileError::new(
+                                span,
+                                "`list<T>.new()` expects 0 arguments",
+                            ));
+                        }
+                        Ok(TypedExpr {
+                            kind: TypedExprKind::ListOp {
+                                op: ListOp::New,
+                                list_id: lid,
+                                args: Vec::new(),
+                            },
+                            ty: Type::List(lid),
+                            span,
+                        })
+                    }
+                    "with_capacity" => {
+                        if args.len() != 1 {
+                            return Err(CompileError::new(
+                                span,
+                                "`list<T>.with_capacity(cap)` expects 1 argument",
+                            ));
+                        }
+                        let cap_checked = self.check_expr(&args[0], Some(Type::I27))?;
+                        let cap_i27 = self.coerce_to(cap_checked, Type::I27, args[0].span)?;
+                        let err_ty = Type::Struct(self.checker.types.error_struct);
+                        let res_eid = self.checker.types.intern_result(Type::List(lid), err_ty);
+                        Ok(TypedExpr {
+                            kind: TypedExprKind::ListOp {
+                                op: ListOp::WithCapacity,
+                                list_id: lid,
+                                args: vec![cap_i27],
+                            },
+                            ty: Type::Enum(res_eid),
+                            span,
+                        })
+                    }
+                    _ => Err(CompileError::new(
+                        span,
+                        format!("`list<T>` has no static constructor '{member}'"),
+                    )),
+                };
+            }
+
+            if let Some(tpath) = extract_ast_path(gen_target) {
+                if !self.has_value(&tpath[0]) {
+                    let recv_ty = resolve_type(
+                        &TypeRef {
+                            is_var_ptr: false,
+                            nullable: false,
+                            path: tpath.clone(),
+                            generics: gen_args.clone(),
+                            span: target.span,
+                        },
+                        ModuleId(self.scope.mod_id),
+                        self.all_scopes,
+                        self.checker,
+                        &self.subst,
+                        true,
+                        self.mono_depth,
+                    )?;
+                    let tname = tpath.join(".");
+                    if let Type::Struct(sid) = recv_ty {
+                        if let Some((gsid_idx, struct_args_ref)) =
+                            self.checker.types.struct_origin(sid)
+                        {
+                            let gsid = GenericStructId(gsid_idx);
+                            let struct_args = struct_args_ref.to_vec();
+                            let (def_mod, st_decl) = self.checker.generic_structs[gsid.0];
+                            if let Some((m_idx, mdecl)) = st_decl
+                                .methods
+                                .iter()
+                                .enumerate()
+                                .find(|(_, m)| m.name == member)
+                            {
+                                if mdecl.self_param.is_some() {
+                                    return Err(CompileError::new(
+                                        span,
+                                        format!(
+                                            "method `{tname}.{member}` expects a receiver value (`self`)"
+                                        ),
+                                    ));
+                                }
+                                if def_mod.0 != self.scope.mod_id && !mdecl.is_pub {
+                                    return Err(CompileError::new(
+                                        span,
+                                        format!(
+                                            "associated function `{tname}.{member}` is private (requires `pub`)"
+                                        ),
+                                    ));
+                                }
+                                let pre_subst =
+                                    build_subst_from_mono(&st_decl.generics, &struct_args);
+                                let all_scopes = self.all_scopes;
+                                let mono_depth = self.mono_depth;
+                                let arg_refs: Vec<&Expr> = args.iter().collect();
+                                return self.check_generic_call_inferred(
+                                    &format!("{tname}.{member}"),
+                                    def_mod,
+                                    &mdecl.generics,
+                                    None,
+                                    &mdecl.params,
+                                    &mdecl.return_type,
+                                    pre_subst,
+                                    generics,
+                                    &arg_refs,
+                                    None,
+                                    hint,
+                                    span,
+                                    |checker, method_args, sp| {
+                                        checker.instantiate_struct_method(
+                                            gsid,
+                                            m_idx,
+                                            &struct_args,
+                                            method_args,
+                                            sid,
+                                            all_scopes,
+                                            mono_depth,
+                                            sp,
+                                        )
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    if let Some(sig) = self
+                        .checker
+                        .static_methods
+                        .get(&(recv_ty, member.to_string()))
+                        .cloned()
+                    {
+                        if !generics.is_empty() {
+                            return Err(CompileError::new(
+                                span,
+                                format!("associated function `{tname}.{member}` is not generic"),
+                            ));
+                        }
+                        if sig.owner_mod != self.scope.mod_id && !sig.is_pub {
+                            return Err(CompileError::new(
+                                span,
+                                format!(
+                                    "associated function `{tname}.{member}` is private (requires `pub`)"
+                                ),
+                            ));
+                        }
+                        let arg_refs: Vec<&Expr> = args.iter().collect();
+                        return self.check_call_with_args(
+                            &sig,
+                            &format!("{tname}.{member}"),
+                            &arg_refs,
+                            None,
+                            span,
+                        );
+                    }
+                    if let Type::Enum(eid) = recv_ty {
+                        return self
+                            .check_enum_variant_ctor(eid, &tname, member, generics, args, span);
+                    }
+                    return Err(CompileError::new(
+                        span,
+                        format!("type `{tname}` has no associated function '{member}'"),
+                    ));
+                }
+            }
+        }
+        if let Some(tpath) = extract_ast_path(target) {
+            if !self.has_value(&tpath[0]) {
+                if tpath == ["string"] && member == "from_raw_parts" {
+                    if !generics.is_empty() {
+                        return Err(CompileError::new(
+                            span,
+                            "`string.from_raw_parts` is not generic",
+                        ));
+                    }
+                    if !self.in_unsafe || args.len() != 3 {
+                        return Err(CompileError::new(
+                            span,
+                            "string.from_raw_parts requires three i27 arguments inside unsafe",
+                        ));
+                    }
+                    let mut parts = Vec::new();
+                    for arg in args {
+                        let v = self.check_expr(arg, Some(Type::I27))?;
+                        parts.push(self.coerce_to(v, Type::I27, arg.span)?);
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::StringOp {
+                            op: StringOp::FromRawParts,
+                            args: parts,
+                        },
+                        ty: Type::String,
+                        span,
+                    });
+                }
+
+                if let Ok(recv_ty) = resolve_type_path(
+                    &tpath,
+                    ModuleId(self.scope.mod_id),
+                    self.all_scopes,
+                    true,
+                    span,
+                ) {
+                    let tname = tpath.join(".");
+                    if let Some(sig) = self
+                        .checker
+                        .static_methods
+                        .get(&(recv_ty, member.to_string()))
+                        .cloned()
+                    {
+                        if !generics.is_empty() {
+                            return Err(CompileError::new(
+                                span,
+                                format!("associated function `{tname}.{member}` is not generic"),
+                            ));
+                        }
+                        if sig.owner_mod != self.scope.mod_id && !sig.is_pub {
+                            return Err(CompileError::new(
+                                span,
+                                format!(
+                                    "associated function `{tname}.{member}` is private (requires `pub`)"
+                                ),
+                            ));
+                        }
+                        let arg_refs: Vec<&Expr> = args.iter().collect();
+                        return self.check_call_with_args(
+                            &sig,
+                            &format!("{tname}.{member}"),
+                            &arg_refs,
+                            None,
+                            span,
+                        );
+                    }
+                    if let Type::Struct(sid) = recv_ty {
+                        if let Some(&m_idx) = self
+                            .checker
+                            .concrete_generic_methods
+                            .get(&(sid, member.to_string()))
+                        {
+                            let (def_mod, st_decl) = self.checker.concrete_struct_decls[&sid];
+                            let mdecl = &st_decl.methods[m_idx];
+                            if mdecl.self_param.is_some() {
+                                return Err(CompileError::new(
+                                    span,
+                                    format!(
+                                        "method `{tname}.{member}` expects a receiver value (`self`)"
+                                    ),
+                                ));
+                            }
+                            if def_mod.0 != self.scope.mod_id && !mdecl.is_pub {
+                                return Err(CompileError::new(
+                                    span,
+                                    format!(
+                                        "associated function `{tname}.{member}` is private (requires `pub`)"
+                                    ),
+                                ));
+                            }
+                            let all_scopes = self.all_scopes;
+                            let mono_depth = self.mono_depth;
+                            let arg_refs: Vec<&Expr> = args.iter().collect();
+                            return self.check_generic_call_inferred(
+                                &format!("{tname}.{member}"),
+                                def_mod,
+                                &mdecl.generics,
+                                None,
+                                &mdecl.params,
+                                &mdecl.return_type,
+                                SubstEnv::empty(),
+                                generics,
+                                &arg_refs,
+                                None,
+                                hint,
+                                span,
+                                |checker, method_args, sp| {
+                                    checker.instantiate_concrete_struct_method(
+                                        sid,
+                                        m_idx,
+                                        method_args,
+                                        all_scopes,
+                                        mono_depth,
+                                        sp,
+                                    )
+                                },
+                            );
+                        }
+                    }
+                    if let Type::Enum(eid) = recv_ty {
+                        return self
+                            .check_enum_variant_ctor(eid, &tname, member, generics, args, span);
+                    }
+                    return Err(CompileError::new(
+                        span,
+                        format!("type `{tname}` has no associated function '{member}'"),
+                    ));
+                }
+
+                if let Ok(tpl) = resolve_generic_type_path(
+                    &tpath,
+                    ModuleId(self.scope.mod_id),
+                    self.all_scopes,
+                    target.span,
+                ) {
+                    let tname = tpath.join(".");
+                    match tpl {
+                        GenericTypeTemplate::Struct(gsid) => {
+                            let (def_mod, st_decl) = self.checker.generic_structs[gsid.0];
+                            let Some((m_idx, mdecl)) = st_decl
+                                .methods
+                                .iter()
+                                .enumerate()
+                                .find(|(_, m)| m.name == member)
+                            else {
+                                return Err(CompileError::new(
+                                    span,
+                                    format!("type `{tname}` has no associated function '{member}'"),
+                                ));
+                            };
+                            if mdecl.self_param.is_some() {
+                                return Err(CompileError::new(
+                                    span,
+                                    format!(
+                                        "method `{tname}.{member}` expects a receiver value (`self`)"
+                                    ),
+                                ));
+                            }
+                            if def_mod.0 != self.scope.mod_id && !mdecl.is_pub {
+                                return Err(CompileError::new(
+                                    span,
+                                    format!(
+                                        "associated function `{tname}.{member}` is private (requires `pub`)"
+                                    ),
+                                ));
+                            }
+                            if !generics.is_empty() {
+                                return Err(CompileError::new(
+                                    span,
+                                    format!("specify generic arguments on `{tname}<...>.{member}`"),
+                                ));
+                            }
+                            let mut all_params = st_decl.generics.clone();
+                            all_params.extend(mdecl.generics.clone());
+                            let split_at = st_decl.generics.len();
+                            let all_scopes = self.all_scopes;
+                            let mono_depth = self.mono_depth;
+                            let arg_refs: Vec<&Expr> = args.iter().collect();
+                            return self.check_generic_call_inferred(
+                                &format!("{tname}.{member}"),
+                                def_mod,
+                                &all_params,
+                                None,
+                                &mdecl.params,
+                                &mdecl.return_type,
+                                SubstEnv::empty(),
+                                &[],
+                                &arg_refs,
+                                None,
+                                hint,
+                                span,
+                                |checker, combined_args, sp| {
+                                    let s_args = combined_args[..split_at].to_vec();
+                                    let m_args = &combined_args[split_at..];
+                                    let sid = checker.instantiate_struct(
+                                        gsid,
+                                        s_args.clone(),
+                                        all_scopes,
+                                        mono_depth,
+                                        true,
+                                        sp,
+                                    )?;
+                                    checker.instantiate_struct_method(
+                                        gsid,
+                                        m_idx,
+                                        &s_args,
+                                        m_args.to_vec(),
+                                        sid,
+                                        all_scopes,
+                                        mono_depth,
+                                        sp,
+                                    )
+                                },
+                            );
+                        }
+                        GenericTypeTemplate::Enum(geid) => {
+                            if !generics.is_empty() {
+                                return Err(CompileError::new(
+                                    span,
+                                    format!("specify generic arguments on `{tname}<...>.{member}`"),
+                                ));
+                            }
+                            let (def_mod, edecl) = self.checker.generic_enums[geid.0];
+                            let Some((vidx, vdecl)) = edecl
+                                .variants
+                                .iter()
+                                .enumerate()
+                                .find(|(_, v)| v.name == member)
+                            else {
+                                return Err(CompileError::new(
+                                    span,
+                                    format!("enum '{tname}' has no variant '{member}'"),
+                                ));
+                            };
+                            if args.len() != vdecl.fields.len() {
+                                return Err(CompileError::new(
+                                    span,
+                                    format!(
+                                        "variant '{tname}.{member}' expects {} argument(s), found {}",
+                                        vdecl.fields.len(),
+                                        args.len()
+                                    ),
+                                ));
+                            }
+                            let trial_subst = match hint {
+                                Some(Type::Enum(heid)) => {
+                                    match self.checker.types.enum_origin(heid) {
+                                        Some((orig_id, orig_args)) if orig_id == geid.0 => {
+                                            build_subst_from_mono(&edecl.generics, orig_args)
+                                        }
+                                        _ => SubstEnv::empty(),
+                                    }
+                                }
+                                _ => SubstEnv::empty(),
+                            };
+                            let mut infer_subst = SubstEnv::empty();
+                            let mut expandable = HashSet::new();
+                            let mut raw_checked = Vec::with_capacity(args.len());
+                            for (a, fdecl) in args.iter().zip(&vdecl.fields) {
+                                let f_hint = try_resolve_type_partial(
+                                    &fdecl.ty,
+                                    def_mod,
+                                    self.all_scopes,
+                                    self.checker,
+                                    &infer_subst,
+                                )
+                                .or_else(|| {
+                                    try_resolve_type_partial(
+                                        &fdecl.ty,
+                                        def_mod,
+                                        self.all_scopes,
+                                        self.checker,
+                                        &trial_subst,
+                                    )
+                                });
+                                let checked = self.check_expr_consume(a, f_hint)?;
+                                unify_type_ref(
+                                    &fdecl.ty,
+                                    checked.ty,
+                                    def_mod,
+                                    self.all_scopes,
+                                    &edecl.generics,
+                                    &mut infer_subst,
+                                    &mut expandable,
+                                    self.checker,
+                                    true,
+                                    a.span,
+                                )?;
+                                raw_checked.push((checked, a.span));
+                            }
+                            for (k, v) in trial_subst.types {
+                                infer_subst.types.entry(k).or_insert(v);
+                            }
+                            for (k, v) in trial_subst.consts {
+                                infer_subst.consts.entry(k).or_insert(v);
+                            }
+                            let mut mono_args = Vec::with_capacity(edecl.generics.len());
+                            for gp in &edecl.generics {
+                                match gp {
+                                    GenericParam::Type { name, .. } => {
+                                        let Some(&ty) = infer_subst.types.get(name) else {
+                                            return Err(CompileError::new(
+                                                span,
+                                                format!(
+                                                    "cannot infer generic type parameter `{name}` for `{tname}.{member}`; specify `{tname}<...>.{member}` explicitly"
+                                                ),
+                                            ));
+                                        };
+                                        mono_args.push(MonoArg::Type(ty));
+                                    }
+                                    GenericParam::Const { name, .. } => {
+                                        let Some(&val) = infer_subst.consts.get(name) else {
+                                            return Err(CompileError::new(
+                                                span,
+                                                format!(
+                                                    "cannot infer const generic parameter `{name}` for `{tname}.{member}`; specify `{tname}<...>.{member}` explicitly"
+                                                ),
+                                            ));
+                                        };
+                                        mono_args.push(MonoArg::Const(val));
+                                    }
+                                }
+                            }
+                            let eid = self.checker.instantiate_enum(
+                                geid,
+                                mono_args,
+                                self.all_scopes,
+                                self.mono_depth,
+                                true,
+                                span,
+                            )?;
+                            let vdef = self.checker.types.enums[eid.0].variants[vidx].clone();
+                            let mut typed_args = Vec::with_capacity(raw_checked.len());
+                            for ((checked, aspan), fdef) in
+                                raw_checked.into_iter().zip(&vdef.fields)
+                            {
+                                let coerced = self.coerce_to(checked, fdef.ty, aspan)?;
+                                typed_args.push((fdef.offset_trits, coerced));
+                            }
+                            return Ok(TypedExpr {
+                                kind: TypedExprKind::EnumConstruct {
+                                    enum_id: eid,
+                                    variant_idx: vidx,
+                                    args: typed_args,
+                                },
+                                ty: Type::Enum(eid),
+                                span,
+                            });
+                        }
+                    }
+                }
+
+                if let Ok(mid) = resolve_module_path(self.scope, self.all_scopes, &tpath, span) {
+                    let tscope = &self.all_scopes[mid.0];
+                    if generics.is_empty() {
+                        if let Some(fb) = tscope.export_funcs.get(member) {
+                            let sig = fb.resolve(span)?;
+                            let arg_refs: Vec<&Expr> = args.iter().collect();
+                            return self.check_call_with_args(
+                                &sig,
+                                &format!("{}.{member}", tpath.join(".")),
+                                &arg_refs,
+                                None,
+                                span,
+                            );
+                        }
+                    } else if tscope.export_funcs.contains_key(member) {
+                        return Err(CompileError::new(
+                            span,
+                            format!("function `{}.{member}` is not generic", tpath.join(".")),
+                        ));
+                    }
+                    if let Some(gfb) = tscope.export_generic_funcs.get(member) {
+                        let gfid = gfb.resolve(span)?;
+                        let (def_mod, fdecl) = self.checker.generic_funcs[gfid.0];
+                        let all_scopes = self.all_scopes;
+                        let mono_depth = self.mono_depth;
+                        let arg_refs: Vec<&Expr> = args.iter().collect();
+                        return self.check_generic_call_inferred(
+                            &format!("{}.{member}", tpath.join(".")),
+                            def_mod,
+                            &fdecl.generics,
+                            None,
+                            &fdecl.params,
+                            &fdecl.return_type,
+                            SubstEnv::empty(),
+                            generics,
+                            &arg_refs,
+                            None,
+                            hint,
+                            span,
+                            |checker, mono_args, sp| {
+                                checker.instantiate_top_func(
+                                    gfid, mono_args, all_scopes, mono_depth, sp,
+                                )
+                            },
+                        );
+                    }
+                    let msg = if tscope.own_funcs.contains_key(member)
+                        || tscope.own_generic_funcs.contains_key(member)
+                    {
+                        format!(
+                            "function '{member}' in module '{}' is private (requires `pub`)",
+                            tpath.join(".")
+                        )
+                    } else {
+                        format!(
+                            "module '{}' has no exported function '{member}'",
+                            tpath.join(".")
+                        )
+                    };
+                    return Err(CompileError::new(span, msg));
+                }
+            }
+        }
+        self.check_method_call(target, member, args, generics, hint, span, false)
+    }
+
+    #[inline(never)]
     fn check_call(
         &mut self,
         name: &str,
+        generics: &[TypeArg],
         args: &[Expr],
         hint: Option<Type>,
         span: Span,
@@ -6506,13 +10030,48 @@ impl<'a> FnChecker<'a> {
             ));
         }
         if let Some(sig) = self.lookup_func(name, span)? {
+            if !generics.is_empty() {
+                return Err(CompileError::new(
+                    span,
+                    format!("function '{name}' is not generic"),
+                ));
+            }
             let arg_refs: Vec<&Expr> = args.iter().collect();
             return self.check_call_with_args(&sig, name, &arg_refs, None, span);
         }
+        if let Some(gfid) = self.lookup_generic_func(name, span)? {
+            let (def_mod, fdecl) = self.checker.generic_funcs[gfid.0];
+            let all_scopes = self.all_scopes;
+            let mono_depth = self.mono_depth;
+            let arg_refs: Vec<&Expr> = args.iter().collect();
+            return self.check_generic_call_inferred(
+                name,
+                def_mod,
+                &fdecl.generics,
+                None,
+                &fdecl.params,
+                &fdecl.return_type,
+                SubstEnv::empty(),
+                generics,
+                &arg_refs,
+                None,
+                hint,
+                span,
+                |checker, mono_args, sp| {
+                    checker.instantiate_top_func(gfid, mono_args, all_scopes, mono_depth, sp)
+                },
+            );
+        }
         if name == "select3" {
+            if !generics.is_empty() {
+                return Err(CompileError::new(span, "`select3` is not generic"));
+            }
             return self.check_select3_builtin(args, hint, span);
         }
         if name == "ptr_of" || name == "var_ptr_of" {
+            if !generics.is_empty() {
+                return Err(CompileError::new(span, format!("`{name}` is not generic")));
+            }
             let is_var = name == "var_ptr_of";
             if !self.in_unsafe {
                 return Err(CompileError::new(
@@ -6597,7 +10156,7 @@ impl<'a> FnChecker<'a> {
                 "cannot take mutable `var_ptr_of` to immutable `val` variable or field",
             ));
         }
-        let pid = self.types.intern_ptr(place.ty, is_var, false);
+        let pid = self.checker.types.intern_ptr(place.ty, is_var, false);
         Ok(TypedExpr {
             kind: TypedExprKind::PtrOf { place },
             ty: Type::Ptr(pid),
@@ -6626,22 +10185,22 @@ impl<'a> FnChecker<'a> {
                 args[0].span,
                 format!(
                     "`select3` mask must be `vec<trit, N>`, found `{}`",
-                    self.types.type_name(mask.ty)
+                    self.checker.types.type_name(mask.ty)
                 ),
             ));
         };
-        let mdef = self.types.vecs[mvid.0].clone();
+        let mdef = self.checker.types.vecs[mvid.0].clone();
         if mdef.elem != Type::Trit {
             return Err(CompileError::new(
                 args[0].span,
                 format!(
                     "`select3` mask must have element type `trit`, found `{}`",
-                    self.types.type_name(mask.ty)
+                    self.checker.types.type_name(mask.ty)
                 ),
             ));
         }
         let cand_hint = match hint {
-            Some(Type::Vec(hvid)) if self.types.vecs[hvid.0].len == mdef.len => {
+            Some(Type::Vec(hvid)) if self.checker.types.vecs[hvid.0].len == mdef.len => {
                 Some(Type::Vec(hvid))
             }
             _ => None,
@@ -6653,17 +10212,17 @@ impl<'a> FnChecker<'a> {
                 format!(
                     "`select3` candidates must be vectors matching length {}, found `{}`",
                     mdef.len,
-                    self.types.type_name(neg.ty)
+                    self.checker.types.type_name(neg.ty)
                 ),
             ));
         };
-        if self.types.vecs[vid.0].len != mdef.len {
+        if self.checker.types.vecs[vid.0].len != mdef.len {
             return Err(CompileError::new(
                 args[1].span,
                 format!(
                     "`select3` length mismatch: mask has length {}, found `{}`",
                     mdef.len,
-                    self.types.type_name(neg.ty)
+                    self.checker.types.type_name(neg.ty)
                 ),
             ));
         }
@@ -6674,8 +10233,8 @@ impl<'a> FnChecker<'a> {
                 args[2].span,
                 format!(
                     "`select3` third candidate type mismatch: expected `{}`, found `{}`",
-                    self.types.type_name(neg.ty),
-                    self.types.type_name(zero.ty)
+                    self.checker.types.type_name(neg.ty),
+                    self.checker.types.type_name(zero.ty)
                 ),
             ));
         }
@@ -6684,8 +10243,8 @@ impl<'a> FnChecker<'a> {
                 args[3].span,
                 format!(
                     "`select3` fourth candidate type mismatch: expected `{}`, found `{}`",
-                    self.types.type_name(neg.ty),
-                    self.types.type_name(pos.ty)
+                    self.checker.types.type_name(neg.ty),
+                    self.checker.types.type_name(pos.ty)
                 ),
             ));
         }
@@ -6719,8 +10278,8 @@ impl<'a> FnChecker<'a> {
                     span,
                     format!(
                         "`and` / `&&` / `or` / `||` require `bool` operands, found `{}` and `{}`",
-                        self.types.type_name(lt.ty),
-                        self.types.type_name(rt.ty)
+                        self.checker.types.type_name(lt.ty),
+                        self.checker.types.type_name(rt.ty)
                     ),
                 ));
             }
@@ -6748,8 +10307,10 @@ impl<'a> FnChecker<'a> {
             let r = self.check_expr(rhs, None)?;
             let null_hint = match r.ty {
                 Type::Ptr(pid) => {
-                    let pd = self.types.ptrs[pid.0].clone();
-                    Some(Type::Ptr(self.types.intern_ptr(pd.elem, pd.is_var, true)))
+                    let pd = self.checker.types.ptrs[pid.0].clone();
+                    Some(Type::Ptr(
+                        self.checker.types.intern_ptr(pd.elem, pd.is_var, true),
+                    ))
                 }
                 other => Some(other),
             };
@@ -6759,8 +10320,10 @@ impl<'a> FnChecker<'a> {
             let l = self.check_expr(lhs, None)?;
             let null_hint = match l.ty {
                 Type::Ptr(pid) => {
-                    let pd = self.types.ptrs[pid.0].clone();
-                    Some(Type::Ptr(self.types.intern_ptr(pd.elem, pd.is_var, true)))
+                    let pd = self.checker.types.ptrs[pid.0].clone();
+                    Some(Type::Ptr(
+                        self.checker.types.intern_ptr(pd.elem, pd.is_var, true),
+                    ))
                 }
                 other => Some(other),
             };
@@ -6806,18 +10369,18 @@ impl<'a> FnChecker<'a> {
                             span,
                             format!(
                                 "incompatible vector operand types `{}` and `{}`",
-                                self.types.type_name(lt.ty),
-                                self.types.type_name(rt.ty)
+                                self.checker.types.type_name(lt.ty),
+                                self.checker.types.type_name(rt.ty)
                             ),
                         ));
                     }
-                    let elem = self.types.vecs[lv.0].elem;
+                    let elem = self.checker.types.vecs[lv.0].elem;
                     if !elem.is_numeric() {
                         return Err(CompileError::new(
                             span,
                             format!(
                                 "arithmetic operator requires numeric vector elements, found `{}`",
-                                self.types.type_name(lt.ty)
+                                self.checker.types.type_name(lt.ty)
                             ),
                         ));
                     }
@@ -6842,8 +10405,8 @@ impl<'a> FnChecker<'a> {
                         span,
                         format!(
                             "incompatible operand types `{}` and `{}`",
-                            self.types.type_name(lt.ty),
-                            self.types.type_name(rt.ty)
+                            self.checker.types.type_name(lt.ty),
+                            self.checker.types.type_name(rt.ty)
                         ),
                     )
                 })?;
@@ -6871,8 +10434,8 @@ impl<'a> FnChecker<'a> {
                         span,
                         format!(
                             "cannot order `{}` and `{}`",
-                            self.types.type_name(lt.ty),
-                            self.types.type_name(rt.ty)
+                            self.checker.types.type_name(lt.ty),
+                            self.checker.types.type_name(rt.ty)
                         ),
                     )
                 })?;
@@ -6901,15 +10464,15 @@ impl<'a> FnChecker<'a> {
                     });
                 }
                 if let (Type::Ptr(p1), Type::Ptr(p2)) = (lt.ty, rt.ty) {
-                    let pd1 = &self.types.ptrs[p1.0];
-                    let pd2 = &self.types.ptrs[p2.0];
+                    let pd1 = &self.checker.types.ptrs[p1.0];
+                    let pd2 = &self.checker.types.ptrs[p2.0];
                     if pd1.elem != pd2.elem {
                         return Err(CompileError::new(
                             span,
                             format!(
                                 "cannot compare pointers of different pointee types `{}` and `{}`",
-                                self.types.type_name(lt.ty),
-                                self.types.type_name(rt.ty)
+                                self.checker.types.type_name(lt.ty),
+                                self.checker.types.type_name(rt.ty)
                             ),
                         ));
                     }
@@ -6924,7 +10487,7 @@ impl<'a> FnChecker<'a> {
                     });
                 }
                 if let (Type::Enum(e1), Type::Enum(e2)) = (lt.ty, rt.ty) {
-                    if e1 == e2 && self.types.is_unit_only_enum(e1) {
+                    if e1 == e2 && self.checker.types.is_unit_only_enum(e1) {
                         return Ok(TypedExpr {
                             kind: TypedExprKind::Binary {
                                 op,
@@ -6939,8 +10502,8 @@ impl<'a> FnChecker<'a> {
                         span,
                         format!(
                             "cannot compare `{}` and `{}` with `==`/`is`/`!=`/`is_not` (use `match` for payload enums)",
-                            self.types.type_name(lt.ty),
-                            self.types.type_name(rt.ty)
+                            self.checker.types.type_name(lt.ty),
+                            self.checker.types.type_name(rt.ty)
                         ),
                     ));
                 }
@@ -6950,9 +10513,9 @@ impl<'a> FnChecker<'a> {
                         format!(
                             "`bool` cannot be compared with `{}` (strict `bool != trit` isolation)",
                             if lt.ty == Type::Bool {
-                                self.types.type_name(rt.ty)
+                                self.checker.types.type_name(rt.ty)
                             } else {
-                                self.types.type_name(lt.ty)
+                                self.checker.types.type_name(lt.ty)
                             }
                         ),
                     ));
@@ -6962,8 +10525,8 @@ impl<'a> FnChecker<'a> {
                         span,
                         format!(
                             "cannot compare `{}` and `{}`",
-                            self.types.type_name(lt.ty),
-                            self.types.type_name(rt.ty)
+                            self.checker.types.type_name(lt.ty),
+                            self.checker.types.type_name(rt.ty)
                         ),
                     )
                 })?;
@@ -6981,7 +10544,7 @@ impl<'a> FnChecker<'a> {
             }
             BinaryOp::TritAnd | BinaryOp::TritXor | BinaryOp::TritOr => {
                 if let (Type::Vec(lv), Type::Vec(rv)) = (lt.ty, rt.ty) {
-                    if lv == rv && self.types.vecs[lv.0].elem == Type::Trit {
+                    if lv == rv && self.checker.types.vecs[lv.0].elem == Type::Trit {
                         return Ok(TypedExpr {
                             kind: TypedExprKind::Binary {
                                 op,
@@ -6998,8 +10561,8 @@ impl<'a> FnChecker<'a> {
                         span,
                         format!(
                             "`&` / `|` / `xor` / `^` require `trit` or matching `vec<trit, N>` operands, found `{}` and `{}`",
-                            self.types.type_name(lt.ty),
-                            self.types.type_name(rt.ty)
+                            self.checker.types.type_name(lt.ty),
+                            self.checker.types.type_name(rt.ty)
                         ),
                     ));
                 }
@@ -7028,7 +10591,7 @@ impl<'a> FnChecker<'a> {
         if expr.ty == target {
             return Ok(expr);
         }
-        if self.types.can_implicit_widen(expr.ty, target) {
+        if self.checker.types.can_implicit_widen(expr.ty, target) {
             let from_ty = expr.ty;
             return Ok(TypedExpr {
                 kind: TypedExprKind::Cast {
@@ -7044,8 +10607,8 @@ impl<'a> FnChecker<'a> {
             span,
             format!(
                 "expected type `{}`, found `{}`",
-                self.types.type_name(target),
-                self.types.type_name(expr.ty)
+                self.checker.types.type_name(target),
+                self.checker.types.type_name(expr.ty)
             ),
         ))
     }
@@ -7089,7 +10652,7 @@ impl<'a> FnChecker<'a> {
                 span,
                 format!(
                     "integer literal {val} out of range for `{}`",
-                    self.types.type_name(ty)
+                    self.checker.types.type_name(ty)
                 ),
             ));
         }
