@@ -234,7 +234,9 @@ pub fn lower_program(prog: &TypedProgram) -> MirProgram {
 
 fn expr_has_addr_place(expr: &TypedExpr) -> bool {
     match &expr.kind {
-        TypedExprKind::Var { .. } | TypedExprKind::Deref { .. } => true,
+        TypedExprKind::Var { .. }
+        | TypedExprKind::Deref { .. }
+        | TypedExprKind::SliceIndex { .. } => true,
         TypedExprKind::FieldAccess { base, .. }
         | TypedExprKind::Index { target: base, .. }
         | TypedExprKind::ListIndex { target: base, .. } => expr_has_addr_place(base),
@@ -793,6 +795,11 @@ impl<'a> LowerCtx<'a> {
             }
             TypedExprKind::ListIndex {
                 target,
+                index,
+                elem_width_trits,
+            }
+            | TypedExprKind::SliceIndex {
+                slice: target,
                 index,
                 elem_width_trits,
             } => {
@@ -1499,12 +1506,21 @@ impl<'a> LowerCtx<'a> {
                         self.addr_taken_temps.insert(lid);
                     }
                 }
-                let zero = self.word(0);
                 let one = self.word(1);
                 let idx_p = self.word(0);
-                let len_p = match iter.ty {
-                    Type::Vec(vid) => self.word(i64::from(self.types.vec_def(vid).len)),
-                    Type::List(_) => iter_p.project(27, Type::I27),
+                let (len_p, stride) = match iter.ty {
+                    Type::Vec(vid) => {
+                        let def = self.types.vec_def(vid);
+                        (self.word(i64::from(def.len)), def.elem_width_trits)
+                    }
+                    Type::List(lid) => (
+                        iter_p.project(27, Type::I27),
+                        self.types.lists[lid.0].elem_width_trits,
+                    ),
+                    Type::Slice(sid) => (
+                        iter_p.project(27, Type::I27),
+                        self.types.slice_def(sid).elem_width_trits,
+                    ),
                     _ => unreachable!("checked for iterator"),
                 };
                 let ptr_lid = self.borrowed_ptr_locals[var_id];
@@ -1525,26 +1541,20 @@ impl<'a> LowerCtx<'a> {
                 });
 
                 self.switch_to(body_bb);
-                match iter.ty {
-                    Type::Vec(vid) => {
-                        let stride = self.types.vec_def(vid).elem_width_trits;
-                        self.emit(MirStmt::IndexAddr {
-                            dst_ptr: ptr_place,
-                            base: iter_p,
-                            index: idx_p,
-                            stride_trits: stride,
-                        });
-                    }
-                    Type::List(lid) => {
-                        let stride = self.types.lists[lid.0].elem_width_trits;
-                        self.emit(MirStmt::DynamicIndexAddr {
-                            dst_ptr: ptr_place,
-                            data_addr: iter_p.project(0, Type::I27),
-                            index: idx_p,
-                            stride_trits: stride,
-                        });
-                    }
-                    _ => unreachable!(),
+                if matches!(iter.ty, Type::Vec(_)) {
+                    self.emit(MirStmt::IndexAddr {
+                        dst_ptr: ptr_place,
+                        base: iter_p,
+                        index: idx_p,
+                        stride_trits: stride,
+                    });
+                } else {
+                    self.emit(MirStmt::DynamicIndexAddr {
+                        dst_ptr: ptr_place,
+                        data_addr: iter_p.project(0, Type::I27),
+                        index: idx_p,
+                        stride_trits: stride,
+                    });
                 }
                 let loop_depth = self.cleanup_stack.len();
                 self.loop_stack.push((step_bb, exit_bb, loop_depth));
@@ -1561,7 +1571,6 @@ impl<'a> LowerCtx<'a> {
                     lhs: idx_p,
                     rhs: one,
                 });
-                let _ = zero;
                 self.set_term(MirTerm::Goto(cond_bb));
 
                 self.switch_to(exit_bb);
@@ -2070,14 +2079,21 @@ impl<'a> LowerCtx<'a> {
             TypedExprKind::FieldAccess { base, .. }
             | TypedExprKind::VecRepeat { value: base, .. }
             | TypedExprKind::VecSum { vec: base, .. }
+            | TypedExprKind::SpreadSlice { source: base, .. }
+            | TypedExprKind::SliceLen { slice: base }
             | TypedExprKind::VecLen { vec: base, .. } => self.expr_may_read_place(base, place),
-            TypedExprKind::VecLit { elems, .. } => {
+            TypedExprKind::MakeSlice { elems, .. } | TypedExprKind::VecLit { elems, .. } => {
                 elems.iter().any(|e| self.expr_may_read_place(e, place))
             }
             TypedExprKind::Index { target, index, .. } => {
                 self.expr_may_read_place(target, place) || self.expr_may_read_place(index, place)
             }
-            TypedExprKind::ListIndex { target, index, .. } => {
+            TypedExprKind::SliceIndex {
+                slice: target,
+                index,
+                ..
+            }
+            | TypedExprKind::ListIndex { target, index, .. } => {
                 matches!(
                     place.root,
                     PlaceRoot::Global(_)
@@ -2235,11 +2251,18 @@ impl<'a> LowerCtx<'a> {
             | TypedExprKind::MakeIfaceView { expr: inner, .. }
             | TypedExprKind::VecRepeat { value: inner, .. }
             | TypedExprKind::VecSum { vec: inner, .. }
+            | TypedExprKind::SpreadSlice { source: inner, .. }
+            | TypedExprKind::SliceLen { slice: inner }
             | TypedExprKind::VecLen { vec: inner, .. } => self.expr_may_mutate_place(inner, place),
-            TypedExprKind::VecLit { elems, .. } => {
+            TypedExprKind::MakeSlice { elems, .. } | TypedExprKind::VecLit { elems, .. } => {
                 elems.iter().any(|e| self.expr_may_mutate_place(e, place))
             }
             TypedExprKind::Index { target, index, .. }
+            | TypedExprKind::SliceIndex {
+                slice: target,
+                index,
+                ..
+            }
             | TypedExprKind::ListIndex { target, index, .. } => {
                 self.expr_may_mutate_place(target, place)
                     || self.expr_may_mutate_place(index, place)
@@ -2344,6 +2367,7 @@ impl<'a> LowerCtx<'a> {
             TypedExprKind::StringLit(_) => false,
             TypedExprKind::StringOp { .. }
             | TypedExprKind::ListOp { .. }
+            | TypedExprKind::SliceIndex { .. }
             | TypedExprKind::ListIndex { .. } => true,
             TypedExprKind::IntConst(_)
             | TypedExprKind::TritConst(_)
@@ -2373,6 +2397,8 @@ impl<'a> LowerCtx<'a> {
             | TypedExprKind::MakeIfaceView { expr: base, .. }
             | TypedExprKind::VecRepeat { value: base, .. }
             | TypedExprKind::VecSum { vec: base, .. }
+            | TypedExprKind::SpreadSlice { source: base, .. }
+            | TypedExprKind::SliceLen { slice: base }
             | TypedExprKind::VecLen { vec: base, .. } => {
                 self.expr_has_control_or_side_effects(base)
             }
@@ -2384,7 +2410,7 @@ impl<'a> LowerCtx<'a> {
                 (from_ty.is_float() && expr.ty.is_int())
                     || self.expr_has_control_or_side_effects(base)
             }
-            TypedExprKind::VecLit { elems, .. } => elems
+            TypedExprKind::MakeSlice { elems, .. } | TypedExprKind::VecLit { elems, .. } => elems
                 .iter()
                 .any(|e| self.expr_has_control_or_side_effects(e)),
             TypedExprKind::Index {
@@ -2576,38 +2602,116 @@ impl<'a> LowerCtx<'a> {
             TypedExprKind::ListOp { op, list_id, args } => {
                 self.lower_list_op(*op, *list_id, args, dst, expr.ty)
             }
-            TypedExprKind::ListIndex {
-                target,
-                index,
-                elem_width_trits,
-            } => {
-                let base_p = if let Some(tp) = self.try_expr_place(target) {
-                    tp
+            TypedExprKind::MakeSlice { elems, slice_id } => {
+                let out = self.alloc_dst(dst, expr.ty);
+                let elem = self.types.slice_def(*slice_id).elem;
+                let len = elems.len() as u32;
+                if len == 0 {
+                    self.emit(MirStmt::ConstInt {
+                        dst: out.project(0, Type::I27),
+                        value: -btvm::core::H,
+                    });
                 } else {
-                    self.lower_expr(target, None)
+                    let stride = self.types.width_trits(elem);
+                    let storage_ty = if stride == 0 {
+                        // Zero-width elements still have an address for method receivers.
+                        Type::I27
+                    } else {
+                        Type::Vec(
+                            self.types
+                                .find_vec(elem, len)
+                                .expect("checked slice pack layout"),
+                        )
+                    };
+                    let buf = self.new_temp(storage_ty);
+                    let PlaceRoot::Local(tid) = buf.root else {
+                        unreachable!()
+                    };
+                    self.addr_taken_temps.insert(tid);
+                    for (i, e) in elems.iter().enumerate() {
+                        // A destination-free read leaves lvalues borrowed and arms the
+                        // owning temporary's full-expression cleanup (also on early '?').
+                        let value = self.lower_expr(e, None);
+                        if self.terminated {
+                            return out;
+                        }
+                        if stride != 0 {
+                            self.emit(MirStmt::Copy {
+                                dst: buf.project(i as i64 * i64::from(stride), elem),
+                                src: value,
+                            });
+                        }
+                    }
+                    self.emit(MirStmt::AddrOf {
+                        dst: out.project(0, Type::I27),
+                        src: buf,
+                    });
+                }
+                self.emit(MirStmt::ConstInt {
+                    dst: out.project(27, Type::I27),
+                    value: i64::from(len),
+                });
+                out
+            }
+            TypedExprKind::SpreadSlice { source, slice_id } => {
+                let out = self.alloc_dst(dst, Type::Slice(*slice_id));
+                let src = if expr_has_addr_place(source) {
+                    self.lower_expr_addr_place(source)
+                } else {
+                    self.lower_expr(source, None)
                 };
+                if self.terminated {
+                    return out;
+                }
+                match source.ty {
+                    Type::Vec(vid) => {
+                        let len = self.types.vec_def(vid).len;
+                        if len == 0 {
+                            self.emit(MirStmt::ConstInt {
+                                dst: out.project(0, Type::I27),
+                                value: -btvm::core::H,
+                            });
+                        } else {
+                            if let PlaceRoot::Local(tid) = src.root {
+                                self.addr_taken_temps.insert(tid);
+                            }
+                            self.emit(MirStmt::AddrOf {
+                                dst: out.project(0, Type::I27),
+                                src,
+                            });
+                        }
+                        self.emit(MirStmt::ConstInt {
+                            dst: out.project(27, Type::I27),
+                            value: i64::from(len),
+                        });
+                    }
+                    Type::List(_) | Type::Slice(_) => {
+                        // Lists and slices start with the same (data address, count) pair.
+                        self.emit(MirStmt::Copy {
+                            dst: out,
+                            src: src.project(0, out.ty),
+                        });
+                    }
+                    _ => unreachable!("checked spread source"),
+                }
+                out
+            }
+            TypedExprKind::SliceLen { slice } => {
+                let out = self.alloc_dst(dst, Type::I27);
+                let header = self.lower_expr(slice, None);
+                if !self.terminated {
+                    self.emit(MirStmt::Copy {
+                        dst: out,
+                        src: header.project(27, Type::I27),
+                    });
+                }
+                out
+            }
+            TypedExprKind::ListIndex { .. } | TypedExprKind::SliceIndex { .. } => {
+                let src = self.lower_expr_addr_place(expr);
                 if self.terminated {
                     return self.alloc_dst(dst, expr.ty);
                 }
-                let idx_p = self.lower_expr(index, None);
-                if self.terminated {
-                    return self.alloc_dst(dst, expr.ty);
-                }
-                self.emit(MirStmt::DynamicBoundsCheck {
-                    index: idx_p,
-                    len: base_p.project(27, Type::I27),
-                });
-                let ptr_p = self.new_temp(Type::I27);
-                let PlaceRoot::Local(ptr_lid) = ptr_p.root else {
-                    unreachable!();
-                };
-                self.emit(MirStmt::DynamicIndexAddr {
-                    dst_ptr: ptr_p,
-                    data_addr: base_p.project(0, Type::I27),
-                    index: idx_p,
-                    stride_trits: *elem_width_trits,
-                });
-                let src = Place::indirect_local(ptr_lid, expr.ty);
                 if let Some(d) = dst {
                     if d != src && self.types.width_trits(expr.ty) > 0 {
                         self.emit(MirStmt::Copy { dst: d, src });

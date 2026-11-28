@@ -774,11 +774,22 @@ impl Parser {
                 }
                 _ => ParamMode::Val,
             };
+            let is_variadic = self.peek().kind == TokenKind::Ellipsis;
+            if is_variadic {
+                if mode != ParamMode::Val {
+                    return Err(CompileError::new(
+                        p_start,
+                        "variadic parameters cannot use var or move",
+                    ));
+                }
+                self.advance();
+            }
             let (pname, _) = self.expect_ident("expected parameter name")?;
             self.expect(TokenKind::Colon, "expected ':' before parameter type")?;
             let pty = self.parse_type()?;
             let span = p_start.merge(pty.span);
             params.push(Param {
+                is_variadic,
                 mode,
                 name: pname,
                 ty: pty,
@@ -786,6 +797,12 @@ impl Parser {
             });
             if self.peek().kind == TokenKind::Comma {
                 self.advance();
+                if is_variadic && self.peek().kind != TokenKind::RParen {
+                    return Err(CompileError::new(
+                        self.peek().span,
+                        "variadic parameter must be last",
+                    ));
+                }
             } else {
                 break;
             }
@@ -2098,7 +2115,16 @@ impl Parser {
         self.expect(TokenKind::LParen, "expected '('")?;
         let mut args = Vec::new();
         while self.peek().kind != TokenKind::RParen {
-            args.push(self.parse_expr(false)?);
+            if self.peek().kind == TokenKind::Ellipsis {
+                let start = self.advance().span;
+                let inner = self.parse_expr(false)?;
+                args.push(Expr {
+                    span: start.merge(inner.span),
+                    kind: ExprKind::Spread(Box::new(inner)),
+                });
+            } else {
+                args.push(self.parse_expr(false)?);
+            }
             if self.peek().kind == TokenKind::Comma {
                 self.advance();
             } else {
@@ -2262,6 +2288,25 @@ mod tests {
             unreachable!();
         };
         Ok(e.clone())
+    }
+
+    #[test]
+    fn variadic_signature_and_spread_argument() {
+        let signature = |params: &str| parse(tokenize(&format!("func f({params}) -> unit {{}}"))?);
+        let prog = signature("x: i9, ...xs: i27").unwrap();
+        let TopItem::Func(f) = &prog.items[0] else {
+            panic!()
+        };
+        assert!(!f.params[0].is_variadic);
+        assert!(f.params[1].is_variadic);
+        assert_eq!(f.params[1].mode, ParamMode::Val);
+        for bad in ["var ...xs: i27", "move ...xs: i27", "...xs: i27, y: bool"] {
+            assert!(signature(bad).is_err(), "{bad}");
+        }
+        let ExprKind::Call { args, .. } = parse_expr_str("f(...arr)").unwrap().kind else {
+            panic!()
+        };
+        assert!(matches!(args[0].kind, ExprKind::Spread(_)));
     }
 
     #[test]

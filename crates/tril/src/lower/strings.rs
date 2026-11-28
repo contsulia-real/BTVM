@@ -294,6 +294,10 @@ impl LowerCtx<'_> {
     }
 
     fn format_scalar(&mut self, value: Place, out: Place) {
+        if value.ty.is_float() {
+            self.format_float(value, out);
+            return;
+        }
         if matches!(value.ty, Type::Bool | Type::Trit) {
             let neg = self.new_block();
             let zero = self.new_block();
@@ -324,20 +328,21 @@ impl LowerCtx<'_> {
             return;
         }
 
+        self.format_integer(value, out);
+    }
+
+    fn format_integer(&mut self, value: Place, out: Place) {
         let signed = self.coerce_temp(value, Type::I27);
         let zero = self.word(0);
-        let one = self.word(1);
-        let ten = self.word(10);
         let negative = self.binary(BinaryOp::Lt, signed, zero, Type::Bool);
         let magnitude = self.new_temp(Type::I27);
         self.emit(MirStmt::Copy {
             dst: magnitude,
             src: signed,
         });
-        let count = self.word(0);
         let negate = self.new_block();
-        let count_start = self.new_block();
-        self.branch(negative, negate, count_start);
+        let measure = self.new_block();
+        self.branch(negative, negate, measure);
         self.switch_to(negate);
         self.emit(MirStmt::Binary {
             dst: magnitude,
@@ -345,6 +350,21 @@ impl LowerCtx<'_> {
             lhs: zero,
             rhs: signed,
         });
+        self.set_term(MirTerm::Goto(measure));
+        self.switch_to(measure);
+        self.write_decimal(magnitude, negative, out, 0);
+    }
+
+    // Consumes the magnitude temp, writing a sign and decimal digits before any reserved suffix.
+    fn write_decimal(&mut self, magnitude: Place, negative: Place, out: Place, suffix: i64) {
+        let zero = self.word(0);
+        let one = self.word(1);
+        let ten = self.word(10);
+        let count = self.word(0);
+        let count_sign = self.new_block();
+        let count_start = self.new_block();
+        self.branch(negative, count_sign, count_start);
+        self.switch_to(count_sign);
         self.emit(MirStmt::ConstInt {
             dst: count,
             value: 1,
@@ -375,7 +395,13 @@ impl LowerCtx<'_> {
         let more = self.binary(BinaryOp::Ne, remaining, zero, Type::Bool);
         self.branch(more, count_loop, allocate);
         self.switch_to(allocate);
-        self.alloc_string(out, count);
+        let capacity = if suffix == 0 {
+            count
+        } else {
+            let extra = self.word(suffix);
+            self.binary(BinaryOp::Add, count, extra, Type::I27)
+        };
+        self.alloc_string(out, capacity);
 
         let ascii_zero = self.word(48);
         let digits = self.new_block();
@@ -411,6 +437,141 @@ impl LowerCtx<'_> {
         });
         let more = self.binary(BinaryOp::Ne, magnitude, zero, Type::Bool);
         self.branch(more, digits, done);
+        self.switch_to(done);
+    }
+
+    fn format_float(&mut self, value: Place, out: Place) {
+        let x = self.coerce_temp(value, Type::F54);
+        let zero = self.word(0);
+        let float_zero = self.coerce_temp(zero, Type::F54);
+        let negative = self.binary(BinaryOp::Lt, x, float_zero, Type::Bool);
+        let done = self.new_block();
+        let nan = self.new_block();
+        let classify = self.new_block();
+        let infinite = self.new_block();
+        let finite = self.new_block();
+        let neg_inf = self.new_block();
+        let pos_inf = self.new_block();
+        let unordered = self.binary(BinaryOp::Ne, x, x, Type::Bool);
+        self.branch(unordered, nan, classify);
+        self.switch_to(classify);
+        let diff = self.binary(BinaryOp::Sub, x, x, Type::F54);
+        let is_inf = self.binary(BinaryOp::Ne, diff, float_zero, Type::Bool);
+        self.branch(is_inf, infinite, finite);
+        self.switch_to(infinite);
+        self.branch(negative, neg_inf, pos_inf);
+        for (block, literal) in [(nan, &b"NaN"[..]), (neg_inf, b"-inf"), (pos_inf, b"inf")] {
+            self.switch_to(block);
+            self.emit(MirStmt::ConstString {
+                dst: out,
+                bytes: literal.to_vec(),
+            });
+            self.set_term(MirTerm::Goto(done));
+        }
+
+        self.switch_to(finite);
+        let mag = self.new_temp(Type::F54);
+        self.emit(MirStmt::Copy { dst: mag, src: x });
+        let negate = self.new_block();
+        let measure = self.new_block();
+        self.branch(negative, negate, measure);
+        self.switch_to(negate);
+        self.emit(MirStmt::Binary {
+            dst: mag,
+            op: BinaryOp::Sub,
+            lhs: float_zero,
+            rhs: x,
+        });
+        self.set_term(MirTerm::Goto(measure));
+        self.switch_to(measure);
+        let limit = self.word(btvm::core::H);
+        let limit = self.coerce_temp(limit, Type::F54);
+        let too_large = self.binary(BinaryOp::Gt, mag, limit, Type::Bool);
+        let clamp = self.new_block();
+        let convert = self.new_block();
+        self.branch(too_large, clamp, convert);
+        self.switch_to(clamp);
+        self.emit(MirStmt::Copy {
+            dst: mag,
+            src: limit,
+        });
+        self.set_term(MirTerm::Goto(convert));
+
+        self.switch_to(convert);
+        let whole = self.new_temp(Type::I27);
+        self.emit(MirStmt::FloatToInt {
+            dst: whole,
+            src: mag,
+        });
+        let integral = self.coerce_temp(whole, Type::F54);
+        let fraction = self.binary(BinaryOp::Sub, mag, integral, Type::F54);
+        // Round to the nearest millionth using truncating FTOI and integer division.
+        let scale = self.word(2_000_000);
+        let scale = self.coerce_temp(scale, Type::F54);
+        let scaled = self.binary(BinaryOp::Mul, fraction, scale, Type::F54);
+        let truncated = self.new_temp(Type::I27);
+        self.emit(MirStmt::FloatToInt {
+            dst: truncated,
+            src: scaled,
+        });
+        let one = self.word(1);
+        let two = self.word(2);
+        let rounded = self.binary(BinaryOp::Add, truncated, one, Type::I27);
+        let millionths = self.binary(BinaryOp::Div, rounded, two, Type::I27);
+        let million = self.word(1_000_000);
+        let carry = self.binary(BinaryOp::Div, millionths, million, Type::I27);
+        let integer = self.binary(BinaryOp::Add, whole, carry, Type::I27);
+        let digits = self.binary(BinaryOp::Mod, millionths, million, Type::I27);
+        // Reserve six fractional digits. Keep cap for unmapping and trim len after writing.
+        self.write_decimal(integer, negative, out, 7);
+        let seven = self.word(7);
+        let point = self.binary(BinaryOp::Sub, cap(out), seven, Type::I27);
+        let dot = self.byte_place(addr(out), point);
+        self.emit(MirStmt::ConstInt {
+            dst: dot,
+            value: 46,
+        });
+        let ascii_zero = self.word(48);
+        let ten = self.word(10);
+        let divisor = self.word(100_000);
+        let index = self.binary(BinaryOp::Add, point, one, Type::I27);
+        let write = self.new_block();
+        self.set_term(MirTerm::Goto(write));
+        self.switch_to(write);
+        let digit = self.binary(BinaryOp::Div, digits, divisor, Type::I27);
+        let ascii = self.binary(BinaryOp::Add, digit, ascii_zero, Type::I27);
+        let byte = self.byte_place(addr(out), index);
+        self.emit(MirStmt::NarrowInt {
+            dst: byte,
+            src: ascii,
+        });
+        self.emit(MirStmt::Binary {
+            dst: index,
+            op: BinaryOp::Add,
+            lhs: index,
+            rhs: one,
+        });
+        self.emit(MirStmt::Binary {
+            dst: digits,
+            op: BinaryOp::Mod,
+            lhs: digits,
+            rhs: divisor,
+        });
+        self.emit(MirStmt::Binary {
+            dst: divisor,
+            op: BinaryOp::Div,
+            lhs: divisor,
+            rhs: ten,
+        });
+        let more = self.binary(BinaryOp::Ne, digits, zero, Type::Bool);
+        let finish = self.new_block();
+        self.branch(more, write, finish);
+        self.switch_to(finish);
+        self.emit(MirStmt::Copy {
+            dst: len(out),
+            src: index,
+        });
+        self.set_term(MirTerm::Goto(done));
         self.switch_to(done);
     }
 }

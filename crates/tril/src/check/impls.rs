@@ -26,6 +26,72 @@ pub(super) struct ImplTable<'ast> {
 }
 
 impl<'ast> Checker<'ast> {
+    // Materialize primitive methods on demand so programs only emit the formatters they use.
+    fn ensure_display_method(&mut self, ty: Type) {
+        if !(ty.is_numeric() || matches!(ty, Type::String | Type::Bool))
+            || self.impls.resolved.contains_key(&(ty, DISPLAY))
+        {
+            return;
+        }
+        let mid = self.iface_decls[DISPLAY.0].0;
+        let id = FuncId(self.funcs.len());
+        let symbol = format!("__display_{}_fmt", self.types.type_name(ty));
+        let span = Span::default();
+        let receiver = VarId(0);
+        let sig = FuncSig {
+            id,
+            owner_mod: mid.0,
+            is_pub: true,
+            symbol: symbol.clone(),
+            is_variadic: false,
+            params: vec![(ParamMode::Val, "self".into(), ty)],
+            return_type: Type::String,
+        };
+        let value = TypedExpr {
+            kind: TypedExprKind::StringOp {
+                op: if ty == Type::String {
+                    StringOp::Clone
+                } else {
+                    StringOp::Format
+                },
+                args: vec![TypedExpr {
+                    kind: TypedExprKind::Var {
+                        id: receiver,
+                        is_global: false,
+                    },
+                    ty,
+                    span,
+                }],
+            },
+            ty: Type::String,
+            span,
+        };
+        self.funcs.push(Some(TypedFunc {
+            id,
+            symbol,
+            params: vec![receiver],
+            return_type: Type::String,
+            locals: vec![TypedVar {
+                id: receiver,
+                name: "self".into(),
+                ty,
+                is_param: true,
+                is_var: false,
+                is_move_param: false,
+                is_borrowed_ptr: false,
+            }],
+            body: TypedBlock {
+                owned_locals: vec![],
+                stmts: vec![TypedStmt::Return { value: Some(value) }],
+            },
+            span,
+        }));
+        self.method_targets.insert(id, ty);
+        self.impls
+            .resolved
+            .insert((ty, DISPLAY), (mid, true, vec![sig]));
+    }
+
     pub(super) fn register_impl_declarations(
         &mut self,
         mid: ModuleId,
@@ -99,6 +165,9 @@ impl<'ast> Checker<'ast> {
         depth: usize,
         span: Span,
     ) -> Result<Vec<FuncSig>, CompileError> {
+        if iface == DISPLAY {
+            self.ensure_display_method(ty);
+        }
         self.ensure_impls(ty, scopes, depth, span)?;
         if let Some((owner, public, methods)) = self.impls.resolved.get(&(ty, iface)) {
             if *public || *owner == mid {
@@ -126,10 +195,18 @@ impl<'ast> Checker<'ast> {
         depth: usize,
         span: Span,
     ) -> Result<Option<FuncSig>, CompileError> {
+        let display_visible = matches!(scopes[mid.0].visible_types.get("Display"),
+            Some(Binding::Unique(Type::IfaceView(id, false))) if *id == DISPLAY);
+        if display_visible && name == "fmt" && !is_static {
+            self.ensure_display_method(ty);
+        }
         self.ensure_impls(ty, scopes, depth, span)?;
         let mut found: Option<&FuncSig> = None;
         for ((target, iface), (owner, public, methods)) in &self.impls.resolved {
-            if *target != ty || (!*public && *owner != mid) {
+            if *target != ty
+                || (!*public && *owner != mid)
+                || (*iface == DISPLAY && !display_visible)
+            {
                 continue;
             }
             if let Some(idx) = self.iface_decls[iface.0]
@@ -302,6 +379,9 @@ impl<'ast> Checker<'ast> {
         span: Span,
     ) -> Result<(), CompileError> {
         let iface_name = self.types.ifaces[iface.0].name.clone();
+        if iface == DISPLAY {
+            self.ensure_display_method(ty);
+        }
         if self.impls.resolved.contains_key(&(ty, iface)) {
             return Err(CompileError::new(
                 span,
@@ -470,7 +550,8 @@ impl<'ast> Checker<'ast> {
                 .into_iter()
                 .chain(required.params);
             let has_self = sig.params.first().is_some_and(|p| p.1 == "self");
-            if has_self != self_mode.is_some()
+            if sig.is_variadic != required.is_variadic
+                || has_self != self_mode.is_some()
                 || sig.return_type != required.return_type
                 || !req_params.eq(sig.params.iter().map(|(mode, _, ty)| (*mode, *ty)))
             {

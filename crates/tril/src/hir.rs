@@ -4,7 +4,9 @@ use btvm::btf::DecodedFloat;
 
 use crate::ast::{BinaryOp, CastKind, UnaryOp};
 use crate::span::Span;
-use crate::types::{EnumId, IfaceId, ListId, StructId, Type, TypeRegistry, VecId, VtableId};
+use crate::types::{
+    EnumId, IfaceId, ListId, SliceId, StructId, Type, TypeRegistry, VecId, VtableId,
+};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct FuncId(pub usize);
@@ -215,6 +217,22 @@ pub enum ListOp {
 
 #[derive(Clone, Debug)]
 pub enum TypedExprKind {
+    MakeSlice {
+        elems: Vec<TypedExpr>,
+        slice_id: SliceId,
+    },
+    SpreadSlice {
+        source: Box<TypedExpr>,
+        slice_id: SliceId,
+    },
+    SliceLen {
+        slice: Box<TypedExpr>,
+    },
+    SliceIndex {
+        slice: Box<TypedExpr>,
+        index: Box<TypedExpr>,
+        elem_width_trits: u32,
+    },
     Try {
         expr: Box<TypedExpr>,
         result_enum: EnumId,

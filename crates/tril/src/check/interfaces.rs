@@ -7,6 +7,32 @@ pub(super) struct GenericIfaceId(pub(super) usize);
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) struct IfaceMonoKey(GenericIfaceId, Vec<MonoArg>);
 
+pub(super) const DISPLAY: IfaceId = IfaceId(0);
+
+pub(super) fn builtin_display() -> InterfaceDecl {
+    let span = Span::default();
+    InterfaceDecl {
+        name: "Display".into(),
+        is_pub: true,
+        generics: vec![],
+        methods: vec![InterfaceMethodSig {
+            name: "fmt".into(),
+            generics: vec![],
+            self_param: Some(SelfParam::Val),
+            params: vec![],
+            return_type: TypeRef {
+                is_var: false,
+                path: vec!["string".into()],
+                generics: vec![],
+                nullable: false,
+                span,
+            },
+            span,
+        }],
+        span,
+    }
+}
+
 pub(super) fn builtin_from() -> InterfaceDecl {
     let span = Span::default();
     let named = |name: &str| TypeRef {
@@ -29,6 +55,7 @@ pub(super) fn builtin_from() -> InterfaceDecl {
             generics: Vec::new(),
             self_param: None,
             params: vec![Param {
+                is_variadic: false,
                 mode: ParamMode::Move,
                 name: "value".into(),
                 ty: named("T"),
@@ -196,7 +223,7 @@ impl<'ast> Checker<'ast> {
         Ok(())
     }
 
-    fn new_iface(
+    pub(super) fn new_iface(
         &mut self,
         mid: ModuleId,
         decl: &'ast InterfaceDecl,
@@ -285,7 +312,7 @@ impl<'ast> Checker<'ast> {
             .iter()
             .map(|param| {
                 resolve_type(&param.ty, mid, scopes, self, &subst, false, depth)
-                    .map(|ty| (param.mode, ty))
+                    .map(|ty| (param.mode, param_type(&mut self.types, param, ty)))
             })
             .collect::<Result<Vec<_>, _>>()?;
         let return_type =
@@ -293,6 +320,7 @@ impl<'ast> Checker<'ast> {
         Ok(IfaceMethodDef {
             name: method.name.clone(),
             self_mode: method.self_param,
+            is_variadic: method.params.last().is_some_and(|p| p.is_variadic),
             params,
             return_type,
         })

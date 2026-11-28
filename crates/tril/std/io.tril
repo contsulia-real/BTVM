@@ -47,3 +47,27 @@ pub func eprintln_str(s: string) -> Result<unit, Error> {
     write_fd(sys.FD_STDERR, s)?
     return write_fd(sys.FD_STDERR, "\n")
 }
+
+pub func print(...args: Display) -> Result<unit, Error> {
+    for arg in args {
+        write_fd(sys.FD_STDOUT, arg.fmt())?
+    }
+    return Ok
+}
+
+pub func println(...args: Display) -> Result<unit, Error> {
+    print(...args)?
+    return write_fd(sys.FD_STDOUT, "\n")
+}
+
+pub func eprint(...args: Display) -> Result<unit, Error> {
+    for arg in args {
+        write_fd(sys.FD_STDERR, arg.fmt())?
+    }
+    return Ok
+}
+
+pub func eprintln(...args: Display) -> Result<unit, Error> {
+    eprint(...args)?
+    return write_fd(sys.FD_STDERR, "\n")
+}

@@ -66,7 +66,7 @@ impl FnChecker<'_, '_> {
                     path: None,
                     from_call: None,
                     exclusive: false,
-                    min_depth: 1,
+                    min_depth: if matches!(ty, Type::Slice(_)) { 2 } else { 1 },
                 }],
             );
         }
@@ -112,6 +112,12 @@ impl FnChecker<'_, '_> {
         span: Span,
     ) -> Result<(), CompileError> {
         for (idx, ((mode, _, ty), arg)) in params.iter().zip(args).enumerate() {
+            if *mode != ParamMode::Val && Self::is_slice_element(arg) {
+                return Err(CompileError::new(
+                    arg.span,
+                    "variadic slice elements cannot be passed to var or move parameters",
+                ));
+            }
             let place = self
                 .extract_path_from_typed_expr(arg)
                 .or_else(|| match arg.kind {
@@ -438,9 +444,10 @@ impl FnChecker<'_, '_> {
                 add(receiver);
                 args.iter().for_each(add);
             }
-            Call { args, .. } | VecLit { elems: args, .. } | ListOp { args, .. } => {
-                args.iter().for_each(add)
-            }
+            MakeSlice { elems: args, .. }
+            | Call { args, .. }
+            | VecLit { elems: args, .. }
+            | ListOp { args, .. } => args.iter().for_each(add),
             StructLit { fields, .. } | EnumConstruct { args: fields, .. } => {
                 for (_, value) in fields {
                     add(value);
@@ -454,6 +461,8 @@ impl FnChecker<'_, '_> {
             | VecRepeat { value, .. }
             | FieldAccess { base: value, .. }
             | Index { target: value, .. }
+            | SpreadSlice { source: value, .. }
+            | SliceIndex { slice: value, .. }
             | ListIndex { target: value, .. } => add(value),
             IfExpr {
                 then_val, else_val, ..

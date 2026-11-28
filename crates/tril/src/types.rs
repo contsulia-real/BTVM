@@ -8,6 +8,16 @@ use btvm::core::{h_bound, Width, H};
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ListId(pub usize);
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct SliceId(pub usize);
+
+#[derive(Clone, Debug)]
+pub struct SliceDef {
+    pub id: SliceId,
+    pub elem: Type,
+    pub elem_width_trits: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct ListDef {
     pub id: ListId,
@@ -50,6 +60,7 @@ pub enum Type {
     IfaceView(IfaceId, bool),
     String,
     List(ListId),
+    Slice(SliceId),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -119,6 +130,7 @@ pub enum MonoArg {
 
 #[derive(Clone, Debug)]
 pub struct IfaceMethodDef {
+    pub is_variadic: bool,
     pub name: String,
     pub self_mode: Option<crate::ast::SelfParam>,
     pub params: Vec<(crate::ast::ParamMode, Type)>,
@@ -147,6 +159,8 @@ pub struct VtableDef {
 pub struct TypeRegistry {
     pub error_struct: StructId,
     pub lists: Vec<ListDef>,
+    pub slices: Vec<SliceDef>,
+    slice_intern: HashMap<Type, SliceId>,
     list_intern: HashMap<Type, ListId>,
     result_intern: HashMap<(Type, Type), EnumId>,
     result_meta: HashMap<EnumId, (Type, Type)>,
@@ -192,6 +206,8 @@ impl TypeRegistry {
                 drop_fn: None,
             }],
             lists: vec![],
+            slices: vec![],
+            slice_intern: HashMap::new(),
             enums: vec![],
             vecs: vec![],
             ptrs: vec![],
@@ -256,6 +272,7 @@ impl TypeRegistry {
                     .any(|v| v.fields.iter().any(|f| visit(reg, f.ty, seen))),
                 Type::Vec(vid) => visit(reg, reg.vecs[vid.0].elem, seen),
                 Type::List(lid) => visit(reg, reg.lists[lid.0].elem, seen),
+                Type::Slice(sid) => visit(reg, reg.slice_def(sid).elem, seen),
                 _ => false,
             }
         }
@@ -282,6 +299,24 @@ impl TypeRegistry {
             .map(|(tid, args)| (*tid, args.as_slice()))
     }
 
+    pub fn intern_slice(&mut self, elem: Type) -> SliceId {
+        if let Some(&id) = self.slice_intern.get(&elem) {
+            return id;
+        }
+        let id = SliceId(self.slices.len());
+        self.slices.push(SliceDef {
+            id,
+            elem,
+            elem_width_trits: self.width_trits(elem),
+        });
+        self.slice_intern.insert(elem, id);
+        id
+    }
+
+    pub fn slice_def(&self, id: SliceId) -> &SliceDef {
+        &self.slices[id.0]
+    }
+
     pub fn intern_list(&mut self, elem: Type) -> ListId {
         if let Some(id) = self.list_intern.get(&elem) {
             return *id;
@@ -296,6 +331,9 @@ impl TypeRegistry {
         id
     }
     pub fn intern_list_checked(&mut self, elem: Type) -> Result<ListId, String> {
+        if matches!(elem, Type::Slice(_)) {
+            return Err("a borrowed variadic slice cannot be a collection element".into());
+        }
         if self.width_trits(elem) == 0 {
             return Err("list element type cannot have zero width".into());
         }
@@ -353,6 +391,10 @@ impl TypeRegistry {
         &self.vecs[id.0]
     }
 
+    pub fn find_vec(&self, elem: Type, len: u32) -> Option<VecId> {
+        self.vec_intern.get(&(elem, len)).copied()
+    }
+
     /// Interns `(elem, len)` before composite field widths are finalized (Pass 0b).
     pub fn intern_vec(&mut self, elem: Type, len: u32) -> VecId {
         if let Some(&id) = self.vec_intern.get(&(elem, len)) {
@@ -372,6 +414,9 @@ impl TypeRegistry {
 
     /// Interns `(elem, len)` with full §3.1 zero-width and BTVM count validation.
     pub fn intern_vec_checked(&mut self, elem: Type, len: u32) -> Result<VecId, String> {
+        if matches!(elem, Type::Slice(_)) {
+            return Err("a borrowed variadic slice cannot be a collection element".into());
+        }
         if i64::from(len) > H {
             return Err(format!("vector length {len} exceeds BTVM H bound ({H})"));
         }
@@ -496,6 +541,7 @@ impl TypeRegistry {
     pub fn type_name(&self, ty: Type) -> String {
         match ty {
             Type::List(id) => format!("list<{}>", self.type_name(self.lists[id.0].elem)),
+            Type::Slice(id) => format!("...{}", self.type_name(self.slice_def(id).elem)),
             Type::Struct(id) => self.structs[id.0].name.clone(),
             Type::Enum(id) => self.enums[id.0].name.clone(),
             Type::IfaceView(id, is_var) => {
@@ -576,6 +622,7 @@ impl Type {
             Self::F54 => "f54",
             Self::String => "string",
             Self::List(_) => "<list>",
+            Self::Slice(_) => "<slice>",
             Self::Unit => "unit",
             Self::Struct(_) => "<struct>",
             Self::Enum(_) => "<enum>",
@@ -599,7 +646,7 @@ impl Type {
             Self::I3 => 3,
             Self::I9 => 9,
             Self::I27 | Self::F27 | Self::Ptr(_) => 27,
-            Self::F54 | Self::IfaceView(..) => 54,
+            Self::F54 | Self::IfaceView(..) | Self::Slice(_) => 54,
             Self::String | Self::List(_) => 81,
             Self::Unit => 0,
             Self::Struct(_) | Self::Enum(_) | Self::Vec(_) => 0,

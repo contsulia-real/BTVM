@@ -100,6 +100,7 @@ impl TypeRef {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Param {
+    pub is_variadic: bool,
     pub mode: ParamMode,
     pub name: String,
     pub ty: TypeRef,
@@ -397,6 +398,7 @@ pub struct Expr {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExprKind {
+    Spread(Box<Expr>),
     Try(Box<Expr>),
     GenericInst {
         target: Box<Expr>,

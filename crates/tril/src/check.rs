@@ -43,6 +43,7 @@ struct FuncSig {
     is_pub: bool,
     symbol: String,
     params: Vec<(ParamMode, String, Type)>,
+    is_variadic: bool,
     return_type: Type,
 }
 
@@ -407,7 +408,15 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
         })
         .collect();
     let from = builtin_from();
+    let display = builtin_display();
     let mut checker = Checker::new();
+    let display_id = checker.new_iface(
+        graph.entry_id,
+        &display,
+        SubstEnv::empty(),
+        display.name.clone(),
+    );
+    debug_assert_eq!(display_id, DISPLAY);
     checker.generic_ifaces.push((graph.entry_id, &from));
 
     for scope in &mut scopes {
@@ -765,6 +774,12 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                 .or_insert(Binding::Unique(GenericTypeTemplate::Interface(
                     GenericIfaceId(0),
                 )));
+        }
+        if !my_scope.visible_generic_types.contains_key("Display") {
+            my_scope
+                .visible_types
+                .entry("Display".into())
+                .or_insert(Binding::Unique(Type::IfaceView(display_id, false)));
         }
         scopes[mid.0] = my_scope;
     }
@@ -1161,7 +1176,11 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                                 true,
                                 0,
                             )?;
-                            params.push((p.mode, p.name.clone(), ty));
+                            params.push((
+                                p.mode,
+                                p.name.clone(),
+                                param_type(&mut checker.types, p, ty),
+                            ));
                         }
                         let ret_ty = resolve_type(
                             &decl.return_type,
@@ -1183,6 +1202,7 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                             owner_mod: mid.0,
                             is_pub: decl.is_pub,
                             symbol,
+                            is_variadic: decl.params.last().is_some_and(|p| p.is_variadic),
                             params,
                             return_type: ret_ty,
                         };
@@ -2240,6 +2260,14 @@ fn resolve_mono_args<'ast>(
     Ok(out)
 }
 
+fn param_type(types: &mut TypeRegistry, param: &Param, ty: Type) -> Type {
+    if param.is_variadic {
+        Type::Slice(types.intern_slice(ty))
+    } else {
+        ty
+    }
+}
+
 fn resolve_type<'ast>(
     tr: &TypeRef,
     cur_mod: ModuleId,
@@ -2595,6 +2623,12 @@ fn unify_type_ref<'ast>(
             .iter()
             .any(|p| matches!(p, GenericParam::Type { name: pn, .. } if pn == name))
         {
+            if matches!(actual, Type::Slice(_)) {
+                return Err(CompileError::new(
+                    span,
+                    "a borrowed variadic slice cannot be used as a generic type argument",
+                ));
+            }
             if !expected.generics.is_empty() || expected.is_var || expected.nullable {
                 return Err(CompileError::new(
                     expected.span,
@@ -3138,6 +3172,12 @@ impl<'ast> Checker<'ast> {
                 self.types.lists[lid.0].elem_width_trits = width;
             }
         }
+        // An interface signature can intern its variadic slice before the
+        // element's struct, enum or vector layout has been populated.
+        for i in 0..self.types.slices.len() {
+            let elem = self.types.slices[i].elem;
+            self.types.slices[i].elem_width_trits = self.types.width_trits(elem);
+        }
         Ok(())
     }
 
@@ -3369,7 +3409,7 @@ impl<'ast> Checker<'ast> {
         let mut params = Vec::with_capacity(decl.params.len());
         for p in &decl.params {
             let ty = resolve_type(&p.ty, def_mod, all_scopes, self, &subst, true, depth + 1)?;
-            params.push((p.mode, p.name.clone(), ty));
+            params.push((p.mode, p.name.clone(), param_type(&mut self.types, p, ty)));
         }
         let ret_ty = resolve_type(
             &decl.return_type,
@@ -3392,6 +3432,7 @@ impl<'ast> Checker<'ast> {
             owner_mod: def_mod.0,
             is_pub: decl.is_pub,
             symbol,
+            is_variadic: decl.params.last().is_some_and(|p| p.is_variadic),
             params,
             return_type: ret_ty,
         };
@@ -3602,7 +3643,7 @@ impl<'ast> Checker<'ast> {
                 ));
             }
             let ty = resolve_type(&p.ty, cur_mod, all_scopes, self, subst, true, depth)?;
-            params.push((p.mode, p.name.clone(), ty));
+            params.push((p.mode, p.name.clone(), param_type(&mut self.types, p, ty)));
         }
         let ret_ty = resolve_type(
             &decl.return_type,
@@ -3623,6 +3664,7 @@ impl<'ast> Checker<'ast> {
             owner_mod: cur_mod.0,
             is_pub: decl.is_pub,
             symbol,
+            is_variadic: decl.params.last().is_some_and(|p| p.is_variadic),
             params,
             return_type: ret_ty,
         };
@@ -4050,6 +4092,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 TypedExprKind::Var { .. }
                     | TypedExprKind::FieldAccess { .. }
                     | TypedExprKind::Index { .. }
+                    | TypedExprKind::SliceIndex { .. }
                     | TypedExprKind::ListIndex { .. }
                     | TypedExprKind::Deref { .. }
             )
@@ -4092,7 +4135,9 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 "function calls are not allowed in global initializers",
             ));
         }
-        if params.len() != arg_exprs.len() {
+        let is_variadic = params.last().is_some_and(|p| p.is_variadic);
+        let fixed = params.len() - usize::from(is_variadic);
+        if arg_exprs.len() < fixed || (!is_variadic && arg_exprs.len() != fixed) {
             return Err(CompileError::new(
                 span,
                 format!(
@@ -4178,6 +4223,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         let mut recv_checked_opt: Option<TypedExpr> = None;
         let mut checked_explicit: Vec<TypedExpr> = Vec::with_capacity(arg_exprs.len());
         let arg_offset = usize::from(prechecked_recv.is_some());
+        let mut packed = None;
 
         let args_res: Result<(), CompileError> = (|| {
             if let (Some((sp, _)), Some((recv_ast, recv_typed))) = (self_param, prechecked_recv) {
@@ -4229,7 +4275,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 recv_checked_opt = Some(recv_typed);
             }
 
-            for (idx, (p, arg)) in params.iter().zip(arg_exprs).enumerate() {
+            for (idx, (p, arg)) in params[..fixed].iter().zip(arg_exprs).enumerate() {
                 let p_hint = try_resolve_type_partial(
                     &p.ty,
                     def_mod,
@@ -4323,6 +4369,69 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         checked_explicit.push(checked);
                     }
                 }
+            }
+            if is_variadic {
+                let param = &params[fixed];
+                let tail = &arg_exprs[fixed..];
+                let mut first = None;
+                let elem = if let Some(ty) = try_resolve_type_partial(
+                    &param.ty,
+                    def_mod,
+                    self.all_scopes,
+                    self.checker,
+                    &infer_subst,
+                ) {
+                    ty
+                } else if let Some(arg) = tail.first() {
+                    let (source, spread) = match &arg.kind {
+                        ExprKind::Spread(inner) => (inner.as_ref(), true),
+                        _ => (*arg, false),
+                    };
+                    let value = self.check_expr(source, None)?;
+                    let actual = if spread {
+                        self.spread_element(&value)?
+                    } else {
+                        value.ty
+                    };
+                    unify_type_ref(
+                        &param.ty,
+                        actual,
+                        def_mod,
+                        self.all_scopes,
+                        generic_params,
+                        &mut infer_subst,
+                        &mut expandable,
+                        self.checker,
+                        false,
+                        arg.span,
+                    )?;
+                    first = Some(value);
+                    resolve_type(
+                        &param.ty,
+                        def_mod,
+                        self.all_scopes,
+                        self.checker,
+                        &infer_subst,
+                        true,
+                        self.mono_depth,
+                    )?
+                } else if let Some(ty) = hint_subst_opt.as_ref().and_then(|hs| {
+                    try_resolve_type_partial(&param.ty, def_mod, self.all_scopes, self.checker, hs)
+                }) {
+                    ty
+                } else {
+                    return Err(CompileError::new(
+                        span,
+                        "cannot infer variadic element type from empty argument list",
+                    ));
+                };
+                let sid = self.checker.types.intern_slice(elem);
+                let exclusive = arg_paths
+                    .iter()
+                    .filter(|p| p.1)
+                    .map(|p| &p.2)
+                    .collect::<Vec<_>>();
+                packed = Some(self.check_variadic_args(sid, tail, first, &exclusive, span)?);
             }
             Ok(())
         })();
@@ -4432,6 +4541,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
             final_args.push(self.coerce_to(checked, *pty, arg_span)?);
         }
 
+        final_args.extend(packed);
         self.propagate_var_argument_borrows(&sig.params, &final_args, span)?;
         Ok(TypedExpr {
             kind: TypedExprKind::Call {
@@ -4501,18 +4611,19 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                             "local functions cannot have `self` parameter",
                         ));
                     }
+                    let ty = resolve_type(
+                        &p.ty,
+                        ModuleId(self.scope.mod_id),
+                        self.all_scopes,
+                        self.checker,
+                        &self.subst,
+                        true,
+                        self.mono_depth,
+                    )?;
                     params.push((
                         p.mode,
                         p.name.clone(),
-                        resolve_type(
-                            &p.ty,
-                            ModuleId(self.scope.mod_id),
-                            self.all_scopes,
-                            self.checker,
-                            &self.subst,
-                            true,
-                            self.mono_depth,
-                        )?,
+                        param_type(&mut self.checker.types, p, ty),
                     ));
                 }
                 let ret_ty = resolve_type(
@@ -4539,6 +4650,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     owner_mod: self.scope.mod_id,
                     is_pub: false,
                     symbol,
+                    is_variadic: decl.params.last().is_some_and(|p| p.is_variadic),
                     params,
                     return_type: ret_ty,
                 };
@@ -5227,6 +5339,15 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 let elem_ty = match iter_typed.ty {
                     Type::Vec(vid) => self.checker.types.vecs[vid.0].elem,
                     Type::List(lid) => self.checker.types.lists[lid.0].elem,
+                    Type::Slice(id) => {
+                        if *is_var {
+                            return Err(CompileError::new(
+                                *span,
+                                "variadic slices are read-only; cannot iterate with `for var`",
+                            ));
+                        }
+                        self.checker.types.slice_def(id).elem
+                    }
                     _ => {
                         return Err(CompileError::new(
                             iter.span,
@@ -6770,12 +6891,23 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     }
                     cur = target;
                 }
-                TypedExprKind::ListIndex { target, .. } => {
+                TypedExprKind::SliceIndex { slice: target, .. }
+                | TypedExprKind::ListIndex { target, .. } => {
                     steps.push(PathStep::DynIndex);
                     cur = target;
                 }
                 _ => return None,
             }
+        }
+    }
+
+    fn is_slice_element(expr: &TypedExpr) -> bool {
+        match &expr.kind {
+            TypedExprKind::SliceIndex { .. } => true,
+            TypedExprKind::FieldAccess { base, .. }
+            | TypedExprKind::ListIndex { target: base, .. }
+            | TypedExprKind::Index { target: base, .. } => Self::is_slice_element(base),
+            _ => false,
         }
     }
 
@@ -6874,8 +7006,14 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         prechecked_first: Option<TypedExpr>,
         span: Span,
     ) -> Result<TypedExpr, CompileError> {
-        let typed_args =
-            self.check_call_args(&sig.params, display_name, arg_exprs, prechecked_first, span)?;
+        let typed_args = self.check_call_args(
+            &sig.params,
+            sig.is_variadic,
+            display_name,
+            arg_exprs,
+            prechecked_first,
+            span,
+        )?;
         Ok(TypedExpr {
             kind: TypedExprKind::Call {
                 func: sig.id,
@@ -6890,6 +7028,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
     fn check_call_args(
         &mut self,
         params: &[(ParamMode, String, Type)],
+        is_variadic: bool,
         display_name: &str,
         arg_exprs: &[&Expr],
         prechecked_first: Option<TypedExpr>,
@@ -6901,7 +7040,8 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 "function calls are not allowed in global initializers",
             ));
         }
-        if params.len() != arg_exprs.len() {
+        let fixed = params.len() - usize::from(is_variadic);
+        if arg_exprs.len() < fixed || (!is_variadic && arg_exprs.len() != fixed) {
             return Err(CompileError::new(
                 span,
                 format!(
@@ -6918,7 +7058,8 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         let saved_borrows = self.active_borrows.len();
 
         let args_res: Result<(), CompileError> = (|| {
-            for (idx, (arg, (pmode, _, pty))) in arg_exprs.iter().zip(params).enumerate() {
+            for (idx, (arg, (pmode, _, pty))) in arg_exprs.iter().zip(&params[..fixed]).enumerate()
+            {
                 match pmode {
                     ParamMode::Var => {
                         let (path_opt, typed) = if idx == 0 {
@@ -7010,6 +7151,23 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     }
                 }
             }
+            if is_variadic {
+                let Type::Slice(slice_id) = params[fixed].2 else {
+                    unreachable!("variadic parameter type")
+                };
+                let exclusive = arg_paths
+                    .iter()
+                    .filter(|p| p.1)
+                    .map(|p| &p.3)
+                    .collect::<Vec<_>>();
+                typed_args.push(self.check_variadic_args(
+                    slice_id,
+                    &arg_exprs[fixed..],
+                    None,
+                    &exclusive,
+                    span,
+                )?);
+            }
             Ok(())
         })();
         self.active_borrows.truncate(saved_borrows);
@@ -7031,6 +7189,120 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
 
         self.propagate_var_argument_borrows(params, &typed_args, span)?;
         Ok(typed_args)
+    }
+
+    fn spread_element(&self, source: &TypedExpr) -> Result<Type, CompileError> {
+        match source.ty {
+            Type::Vec(id) => Ok(self.checker.types.vecs[id.0].elem),
+            Type::List(id) => Ok(self.checker.types.lists[id.0].elem),
+            Type::Slice(id) => Ok(self.checker.types.slice_def(id).elem),
+            _ => Err(CompileError::new(
+                source.span,
+                "spread requires a vector, list, or variadic slice",
+            )),
+        }
+    }
+
+    fn borrow_variadic_place(
+        &mut self,
+        value: &TypedExpr,
+        exclusive: &[&PlacePath],
+    ) -> Result<(), CompileError> {
+        if let Some(path) = self.extract_path_from_typed_expr(value) {
+            if exclusive.iter().any(|other| paths_overlap(other, &path)) {
+                return Err(CompileError::new(
+                    value.span,
+                    "variadic argument overlaps a mutable or move argument",
+                ));
+            }
+            self.check_shared_borrow(&path, value.span)?;
+            self.active_borrows.push(ActiveBorrow {
+                source: ActiveSource::Place(path),
+                exclusive: false,
+                reason: "variadic argument",
+            });
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn check_variadic_args(
+        &mut self,
+        slice_id: crate::types::SliceId,
+        args: &[&Expr],
+        mut first: Option<TypedExpr>,
+        exclusive: &[&PlacePath],
+        span: Span,
+    ) -> Result<TypedExpr, CompileError> {
+        let elem = self.checker.types.slice_def(slice_id).elem;
+        let ty = Type::Slice(slice_id);
+        if let [arg] = args {
+            if let ExprKind::Spread(source) = &arg.kind {
+                let source = match first {
+                    Some(s) => s,
+                    None => self.check_expr(source, None)?,
+                };
+                let actual = self.spread_element(&source)?;
+                if actual != elem
+                    && !matches!((actual, elem), (Type::IfaceView(a,true),Type::IfaceView(b,false)) if a == b)
+                {
+                    return Err(CompileError::new(
+                        arg.span,
+                        format!(
+                            "spread requires identical element layouts: expected {}, found {}",
+                            self.checker.types.type_name(elem),
+                            self.checker.types.type_name(actual)
+                        ),
+                    ));
+                }
+                self.borrow_variadic_place(&source, exclusive)?;
+                self.hold_expr_borrows(&source);
+                return Ok(TypedExpr {
+                    kind: TypedExprKind::SpreadSlice {
+                        source: Box::new(source),
+                        slice_id,
+                    },
+                    ty,
+                    span,
+                });
+            }
+        }
+        let mut elems = Vec::with_capacity(args.len());
+        for arg in args {
+            if matches!(arg.kind, ExprKind::Spread(_)) {
+                return Err(CompileError::new(
+                    arg.span,
+                    "spread cannot be mixed with other variadic arguments",
+                ));
+            }
+            let value = match first.take() {
+                Some(value) => value,
+                None => self.check_expr(arg, Some(elem))?,
+            };
+            if self.checker.types.is_move(elem) || matches!(elem, Type::IfaceView(..)) {
+                self.borrow_variadic_place(&value, exclusive)?;
+            }
+            let value = if let Type::IfaceView(iface, false) = elem {
+                self.check_iface_cast(value, iface, false, arg.span)?
+            } else {
+                self.coerce_to(value, elem, arg.span)?
+            };
+            self.hold_expr_borrows(&value);
+            elems.push(value);
+        }
+        if !elems.is_empty() && self.checker.types.width_trits(elem) != 0 {
+            let len = u32::try_from(elems.len())
+                .map_err(|_| CompileError::new(span, "variadic argument count exceeds u32"))?;
+            self.checker
+                .types
+                .intern_vec_checked(elem, len)
+                .map_err(|m| CompileError::new(span, m))?;
+        }
+        Ok(TypedExpr {
+            kind: TypedExprKind::MakeSlice { elems, slice_id },
+            ty,
+            span,
+        })
     }
 
     #[inline(never)]
@@ -7076,8 +7348,15 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
             .iter()
             .map(|&(mode, ty)| (mode, String::new(), ty))
             .collect();
+        let is_variadic = method.is_variadic;
         let ty = method.return_type;
         let mut_self = method.self_mode == Some(SelfParam::Var);
+        if mut_self && Self::is_slice_element(&receiver) {
+            return Err(CompileError::new(
+                span,
+                "cannot mutably borrow a variadic slice element",
+            ));
+        }
         let arg_exprs = args.iter().collect::<Vec<_>>();
         let recv_path = self.extract_path_from_typed_expr(&receiver);
         if let Some(path) = &recv_path {
@@ -7089,7 +7368,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         }
         let recv_origins = self.receiver_origins(&receiver);
         self.hold_origins(&recv_origins);
-        let args = self.check_call_args(&params, name, &arg_exprs, None, span)?;
+        let args = self.check_call_args(&params, is_variadic, name, &arg_exprs, None, span)?;
         self.propagate_receiver_borrows(&recv_origins, recv_path.as_ref(), mut_self, &args, span)?;
         Ok(TypedExpr {
             kind: TypedExprKind::IfaceCall {
@@ -7261,6 +7540,38 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 explicit_args,
                 span,
             );
+        }
+        if matches!(recv_typed.ty, Type::Slice(_)) && matches!(method, "len" | "is_empty") {
+            if !generics.is_empty() || !explicit_args.is_empty() || is_infix {
+                return Err(CompileError::new(
+                    span,
+                    format!("invalid arguments to slice.{method}"),
+                ));
+            }
+            let len = TypedExpr {
+                kind: TypedExprKind::SliceLen {
+                    slice: Box::new(recv_typed),
+                },
+                ty: Type::I27,
+                span,
+            };
+            return if method == "len" {
+                Ok(len)
+            } else {
+                Ok(TypedExpr {
+                    kind: TypedExprKind::Binary {
+                        op: BinaryOp::Eq,
+                        lhs: Box::new(len),
+                        rhs: Box::new(TypedExpr {
+                            kind: TypedExprKind::IntConst(0),
+                            ty: Type::I27,
+                            span,
+                        }),
+                    },
+                    ty: Type::Bool,
+                    span,
+                })
+            };
         }
         if recv_typed.ty == Type::String {
             let builtin = match method {
@@ -9030,7 +9341,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 }
                 if *kind == CastKind::To
                     && tgt == Type::String
-                    && (from_ty.is_int() || from_ty == Type::Bool)
+                    && (from_ty.is_numeric() || from_ty == Type::Bool)
                 {
                     return Ok(TypedExpr {
                         kind: TypedExprKind::StringOp {
@@ -9121,6 +9432,10 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 };
                 self.check_call(name, generics, args, hint, expr.span)
             }
+            ExprKind::Spread(_) => Err(CompileError::new(
+                expr.span,
+                "spread requires a trailing variadic argument position",
+            )),
             ExprKind::PrefixCall { callee, arg } => self.check_call(
                 callee,
                 &[],
@@ -9319,6 +9634,24 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                                 const_index,
                             },
                             ty: vdef.elem,
+                            span: expr.span,
+                        }
+                    }
+                    Type::Slice(id) => {
+                        let def = self.checker.types.slice_def(id);
+                        if consume && self.checker.types.is_move(def.elem) {
+                            return Err(CompileError::new(
+                                expr.span,
+                                "cannot move an element out of a borrowed variadic slice",
+                            ));
+                        }
+                        TypedExpr {
+                            kind: TypedExprKind::SliceIndex {
+                                slice: Box::new(tgt),
+                                index: Box::new(idx_i27),
+                                elem_width_trits: def.elem_width_trits,
+                            },
+                            ty: def.elem,
                             span: expr.span,
                         }
                     }
@@ -10707,6 +11040,12 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 "cannot take mutable `var_ptr_of` to immutable `val` variable or field",
             ));
         }
+        if matches!(place.ty, Type::Slice(_)) {
+            return Err(CompileError::new(
+                span,
+                "cannot take the address of a borrowed variadic slice",
+            ));
+        }
         let pid = self.checker.types.intern_ptr(place.ty, is_var, false);
         Ok(TypedExpr {
             kind: TypedExprKind::PtrOf { place },
@@ -11333,6 +11672,7 @@ fn extract_global_root(expr: &TypedExpr) -> Option<VarId> {
         } => Some(*id),
         TypedExprKind::FieldAccess { base, .. }
         | TypedExprKind::Index { target: base, .. }
+        | TypedExprKind::SliceIndex { slice: base, .. }
         | TypedExprKind::ListIndex { target: base, .. } => extract_global_root(base),
         _ => None,
     }
@@ -11360,6 +11700,9 @@ fn collect_place_globals(place: &TypedPlace, funcs: &[TypedFunc], out: &mut Func
 
 fn collect_expr_globals(expr: &TypedExpr, funcs: &[TypedFunc], out: &mut FuncGlobalSummary) {
     match &expr.kind {
+        TypedExprKind::SpreadSlice { source, .. } | TypedExprKind::SliceLen { slice: source } => {
+            collect_expr_globals(source, funcs, out)
+        }
         TypedExprKind::IntConst(_)
         | TypedExprKind::TritConst(_)
         | TypedExprKind::BoolConst(_)
@@ -11445,12 +11788,19 @@ fn collect_expr_globals(expr: &TypedExpr, funcs: &[TypedFunc], out: &mut FuncGlo
                 collect_expr_globals(arg, funcs, out);
             }
         }
-        TypedExprKind::StringOp { args: elems, .. } | TypedExprKind::VecLit { elems, .. } => {
+        TypedExprKind::MakeSlice { elems, .. }
+        | TypedExprKind::StringOp { args: elems, .. }
+        | TypedExprKind::VecLit { elems, .. } => {
             for e in elems {
                 collect_expr_globals(e, funcs, out);
             }
         }
         TypedExprKind::Index { target, index, .. }
+        | TypedExprKind::SliceIndex {
+            slice: target,
+            index,
+            ..
+        }
         | TypedExprKind::ListIndex { target, index, .. } => {
             collect_expr_globals(target, funcs, out);
             collect_expr_globals(index, funcs, out);
