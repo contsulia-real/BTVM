@@ -299,3 +299,91 @@ fn returned_global_views_flow_through_recursive_and_dynamic_calls() {
     let err = tril::check(&src).unwrap_err().to_string();
     assert!(err.contains("borrow") && err.contains("MUT_G"), "{err}");
 }
+
+#[test]
+fn composite_mutable_views_enforce_exclusivity_on_copy_calls_and_aggregates() {
+    let decls = "
+        interface Counter {
+            func inc(var self) -> i27
+            func read(self) -> i27
+        }
+        struct Cell: Counter {
+            var n: i27
+            func inc(var self) -> i27 { self.n += 1; return self.n }
+            func read(self) -> i27 { return self.n }
+        }
+        struct Holder {
+            var v: var Counter
+            func merge(var self, other: Holder) -> i27 {
+                return self.v.inc() + other.v.inc()
+            }
+        }
+        struct Pair {
+            val a: Holder
+            val b: Holder
+        }
+        enum OptHolder {
+            Empty
+            Live(val h: Holder)
+        }
+        func both(a: Holder, b: Holder) -> i27 { return a.v.inc() + b.v.inc() }
+        func both_field(a: Holder, v: var Counter) -> i27 { return a.v.inc() + v.inc() }
+        func both_gen<T>(a: T, b: T) -> i27 { return 0 }
+        func both_vec(a: vec<Holder, 1>, b: vec<Holder, 1>) -> i27 { return a[0].v.inc() + b[0].v.inc() }
+        func peek_slice(...hs: Holder) -> i27 { return hs[0].v.read() }
+    ";
+    let setup = "var c = Cell { n: 0 }; var h = Holder { v: c as var Counter };";
+    for (name, body) in [
+        ("struct copy", "val copy = h; return h.v.inc() + copy.v.inc()"),
+        ("struct copy read", "val copy = h; return h.v.read() + copy.v.read()"),
+        ("vec copy", "val vs = [h]; val vs2 = vs; return vs[0].v.inc() + vs2[0].v.inc()"),
+        ("enum copy", "val e = OptHolder.Live(h); return h.v.inc()"),
+        ("enum double copy", "val e1 = OptHolder.Live(h); val e2 = e1; val e3 = e1; return 0"),
+        ("enum match after copy", "val e1 = OptHolder.Live(h); val e2 = e1; return match e1 { OptHolder.Empty -> 0, OptHolder.Live(x) -> x.v.inc() }"),
+        ("two struct args", "return both(h, h)"),
+        ("struct plus field arg", "return both_field(h, h.v)"),
+        ("generic two args", "return both_gen(h, h)"),
+        ("method self plus arg", "return h.merge(h)"),
+        ("two vec args", "val vs = [h]; return both_vec(vs, vs)"),
+        ("vec literal dup", "val vs = [h, h]; return 0"),
+        ("struct literal dup", "val p = Pair { a: h, b: h }; return 0"),
+        ("repeat mut view", "val m = c as var Counter; val xs = [m; 2]; return 0"),
+        ("repeat composite view", "val xs = [h; 2]; return 0"),
+        (
+            "variadic slice composite copy",
+            "func f(...hs: Holder) -> i27 { val x = hs[0]; return x.v.inc() }; return 0",
+        ),
+    ] {
+        let src = format!("{decls}\nfunc main() -> i27 {{ {setup} {body} }}");
+        assert!(
+            tril::check(&src).is_err(),
+            "{name} should have been rejected:\n{src}"
+        );
+    }
+
+    for (name, body) in [
+        (
+            "overwrite struct releases",
+            "var c2 = Cell { n: 5 }; var copy = h; copy = Holder { v: c2 as var Counter }; return h.v.inc() + copy.v.read()",
+        ),
+        (
+            "inner scope struct copy releases",
+            "if true { val copy = h; copy.v.inc() }; return h.v.inc()",
+        ),
+        (
+            "repeat composite len 1",
+            "val xs = [h; 1]; return xs[0].v.inc()",
+        ),
+        (
+            "variadic slice composite read",
+            "return peek_slice(h)",
+        ),
+        (
+            "enum Empty allows original access",
+            "val e = OptHolder.Empty; return h.v.inc()",
+        ),
+    ] {
+        let src = format!("{decls}\nfunc main() -> i27 {{ {setup} {body} }}");
+        tril::check(&src).unwrap_or_else(|err| panic!("{name} failed: {err}\n{src}"));
+    }
+}

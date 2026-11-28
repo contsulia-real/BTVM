@@ -773,3 +773,54 @@ impl Drop for ScratchDir {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
+
+#[test]
+fn task_handle_join_releases_borrow_and_allows_reuse() {
+    let decls = r#"
+        use std.parallel.{JoinOutcome, Task, TaskHandle}
+        struct Worker: Task {
+            var count: i27
+            func run(var self) -> i27 {
+                self.count += 10
+                return self.count
+            }
+        }
+    "#;
+    for bad in [
+        "var w = Worker { count: 1 }; var h = TaskHandle.spawn(w as var Task)?; val x = w.count; return Ok(x)",
+        "func cond(flag: bool) -> Result<i27, Error> { var w = Worker { count: 1 }; var h = TaskHandle.spawn(w as var Task)?; if flag { h.join(); }; return Ok(w.count) } func main() -> i27 { return 0 }",
+    ] {
+        let wrapped = if bad.contains("func cond") {
+            format!("{decls}\n{bad}")
+        } else {
+            format!("{decls}\nfunc main() -> Result<i27, Error> {{ {bad} }}")
+        };
+        let err = tril::check(&wrapped).unwrap_err().to_string();
+        assert!(err.contains("borrow"), "{bad}: {err}");
+    }
+
+    let ok_src = format!(
+        r#"{decls}
+        func main() -> Result<i27, Error> {{
+            var w = Worker {{ count: 5 }}
+            var h = TaskHandle.spawn(w as var Task)?
+            match h.join() {{
+                JoinOutcome.Completed(n) -> {{ if n != 15 {{ return Ok(1) }} }}
+                JoinOutcome.Faulted -> return Ok(2)
+            }}
+            if w.count != 15 {{ return Ok(3) }}
+            w.count += 1
+            var h2 = TaskHandle.spawn(w as var Task)?
+            match h2.join() {{
+                JoinOutcome.Completed(n) -> {{ if n != 26 {{ return Ok(4) }} }}
+                JoinOutcome.Faulted -> return Ok(5)
+            }}
+            if w.count != 26 {{ return Ok(6) }}
+            return Ok(0)
+        }}"#
+    );
+    execute(&ok_src, |vm| {
+        assert_eq!(vm.controllers().len(), 3);
+        assert!(!vm.any_faulted());
+    });
+}

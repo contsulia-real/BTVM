@@ -447,3 +447,46 @@ fn user_fmt_methods_are_not_masked_by_builtin_display() {
         0,
     );
 }
+
+#[test]
+fn float_formatting_preserves_significant_digits_and_tiny_exponents() {
+    let src = r#"
+        use std.io.println
+        func main() -> Result<i27, Error> {
+            val tiny: f54 = 0.00000001
+            val mid: f54 = 1.23456789
+            if tiny == 0.0 { return Ok(1) }
+            if (tiny to string) != "1.0e-8" { return Ok(2) }
+            if (mid to string) != "1.23456789" { return Ok(3) }
+
+            val tiny27: f27 = 0.00000001
+            val mid27: f27 = 1.2345678
+            val one27: f27 = 1.0
+            val three27: f27 = 3.0
+            if (tiny27 to string) != "1.0e-8" { return Ok(4) }
+            if (mid27 to string) != "1.2345678" { return Ok(5) }
+            if ((one27 / three27) to string) != "0.333333333" { return Ok(6) }
+
+            if ((1.2345678901234567) to string) != "1.2345678901234567" { return Ok(7) }
+            if ((1.0000000001) to string) != "1.0000000001" { return Ok(8) }
+            if ((1.0 / 3.0) to string) != "0.333333333333333333" { return Ok(9) }
+
+            if ((0.0001) to string) != "0.0001" { return Ok(10) }
+            if ((-0.0001) to string) != "-0.0001" { return Ok(11) }
+            if ((0.00001) to string) != "1.0e-5" { return Ok(12) }
+            if ((1000.0) to string) != "1000.0" { return Ok(13) }
+            if ((9.999999999999999999e11) to string) != "1.0e12" { return Ok(14) }
+            if ((-1.23456789e-20) to string) != "-1.23456789e-20" { return Ok(15) }
+            if ((1.0e-120) to string) != "1.0e-120" { return Ok(16) }
+            if ((1.0e-1500) to string) != "1.0e-1500" { return Ok(17) }
+            if ((1.0e1500) to string) != "1.0e1500" { return Ok(18) }
+
+            println(tiny, "|", mid)?
+            return Ok(0)
+        }
+    "#;
+    let (code, state, capture, _) = execute_with_mem(src, MemoryHost::new);
+    assert_eq!(state, ExecState::Halted);
+    assert_eq!(code, 0);
+    assert_eq!(capture.stdout, b"1.0e-8|1.23456789\n");
+}

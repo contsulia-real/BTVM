@@ -499,10 +499,21 @@ impl FnChecker<'_, '_> {
         Ok(typed)
     }
 
+    fn path_has_readonly_slice(&self, path: &PlacePath) -> bool {
+        self.init.borrows.var_borrows.iter().any(|(slot, origins)| {
+            paths_overlap(slot, path) && origins.iter().any(|o| o.from_readonly_slice)
+        })
+    }
+
     pub(super) fn check_view_copy(&self, expr: &TypedExpr) -> Result<(), CompileError> {
-        if matches!(expr.ty, Type::IfaceView(_, true)) {
+        if !self.checker.types.is_move(expr.ty)
+            && self.checker.types.contains_var_iface_view(expr.ty)
+            && !Self::is_slice_element(expr)
+        {
             if let Some(path) = self.extract_path_from_typed_expr(expr) {
-                self.check_exclusive_borrow(&path, expr.span, "copy mutable view")?;
+                if !self.path_has_readonly_slice(&path) {
+                    self.check_exclusive_borrow(&path, expr.span, "copy mutable view")?;
+                }
             }
         }
         Ok(())
@@ -527,6 +538,7 @@ impl FnChecker<'_, '_> {
     fn derive_origins(&self, expr: &TypedExpr) -> Origins {
         use TypedExprKind::*;
         let mut origins = Vec::new();
+        let is_move_expr = matches!(expr.kind, Move { .. });
         if let Some(path) = self
             .extract_path_from_typed_expr(expr)
             .or_else(|| match expr.kind {
@@ -539,15 +551,20 @@ impl FnChecker<'_, '_> {
                     union_into(&mut origins, stored.iter().cloned());
                 }
             }
-            if matches!(expr.ty, Type::IfaceView(_, true)) {
-                // A by-value interface parameter is an incoming descriptor.
-                // Reborrowing it still locks its slot here, but can carry
-                // the caller's borrow back out of the frame.
+            if !is_move_expr
+                && self.checker.types.contains_var_iface_view(expr.ty)
+                && !Self::is_slice_element(expr)
+                && !origins.iter().any(|o| o.from_readonly_slice)
+            {
+                // Copying a place that holds a mutable interface view (directly or inside
+                // a composite) locks its slot as an exclusive source, while preserving
+                // incoming by-value parameter lifetimes out of the frame.
                 let (id, global) = path.root;
                 let min_depth = if !global
                     && path.steps.is_empty()
                     && self.locals[id.0].is_param
                     && !self.locals[id.0].is_var
+                    && !self.locals[id.0].is_move_param
                 {
                     1
                 } else {

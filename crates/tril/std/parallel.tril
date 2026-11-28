@@ -89,14 +89,19 @@ func spawn_raw(root_fp: i27) -> i27 {
     return cid
 }
 
+enum TaskSlot {
+    Empty
+    Live(val task: var Task)
+}
+
 pub struct TaskHandle {
     var child_cid: i27
     var mapped_base: i27
     var total_trits: i27
     var root_fp: i27
     var active: bool
-    // Keep the exclusive Task borrow alive for the lifetime of the handle.
-    var task_ref: var Task
+    // Keep the exclusive Task borrow alive until join completes.
+    var task_ref: TaskSlot
 
     pub func spawn(task: var Task) -> Result<TaskHandle, Error> {
         return TaskHandle.spawn_with_stack(task, DEFAULT_STACK_TRITS)
@@ -135,7 +140,7 @@ pub struct TaskHandle {
         val cid = spawn_raw(root_fp)
         return Ok(TaskHandle {
             child_cid: cid, mapped_base: base, total_trits: total, root_fp: root_fp,
-            active: true, task_ref: task
+            active: true, task_ref: TaskSlot.Live(task)
         })
     }
 
@@ -145,6 +150,7 @@ pub struct TaskHandle {
 
     pub func join(var self) -> JoinOutcome {
         if !self.active {
+            self.task_ref = TaskSlot.Empty
             return JoinOutcome.Faulted
         }
         val cid_slot = self.child_cid
@@ -157,6 +163,7 @@ pub struct TaskHandle {
         }
         sys.mem_unmap(self.mapped_base, self.total_trits)
         self.active = false
+        self.task_ref = TaskSlot.Empty
         if exec_trit == 0t0 {
             return JoinOutcome.Completed(result)
         }

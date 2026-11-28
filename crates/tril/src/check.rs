@@ -4611,17 +4611,21 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         for ((checked, arg_span), (pmode, _, pty)) in
             all_checked.into_iter().zip(all_spans).zip(&sig.params)
         {
-            if *pmode == ParamMode::Var && checked.ty != *pty {
-                return Err(CompileError::new(
-                    arg_span,
-                    format!(
-                        "`var` parameter prohibits implicit widening: expected `{}`, found `{}`",
-                        self.checker.types.type_name(*pty),
-                        self.checker.types.type_name(checked.ty)
-                    ),
-                ));
+            if *pmode == ParamMode::Var {
+                if checked.ty != *pty {
+                    return Err(CompileError::new(
+                        arg_span,
+                        format!(
+                            "`var` parameter prohibits implicit widening: expected `{}`, found `{}`",
+                            self.checker.types.type_name(*pty),
+                            self.checker.types.type_name(checked.ty)
+                        ),
+                    ));
+                }
+                final_args.push(checked);
+            } else {
+                final_args.push(self.coerce_to(checked, *pty, arg_span)?);
             }
-            final_args.push(self.coerce_to(checked, *pty, arg_span)?);
         }
 
         final_args.extend(packed);
@@ -7222,7 +7226,8 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         } else {
                             self.check_expr(arg, Some(*pty))?
                         };
-                        if let Some(path) = self.extract_path_from_typed_expr(&checked) {
+                        let coerced = self.coerce_to(checked, *pty, arg.span)?;
+                        if let Some(path) = self.extract_path_from_typed_expr(&coerced) {
                             if self.checker.types.is_move(*pty) {
                                 self.active_borrows.push(ActiveBorrow {
                                     source: ActiveSource::Place(path.clone()),
@@ -7232,7 +7237,6 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                             }
                             arg_paths.push((idx, false, *pty, path));
                         }
-                        let coerced = self.coerce_to(checked, *pty, arg.span)?;
                         self.hold_expr_borrows(&coerced);
                         typed_args.push(coerced);
                     }
@@ -7366,14 +7370,18 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 Some(value) => value,
                 None => self.check_expr(arg, Some(elem))?,
             };
-            if self.checker.types.is_move(elem) || matches!(elem, Type::IfaceView(..)) {
-                self.borrow_variadic_place(&value, exclusive)?;
-            }
             let value = if let Type::IfaceView(iface, false) = elem {
                 self.check_iface_cast(value, iface, false, arg.span)?
             } else {
                 self.coerce_to(value, elem, arg.span)?
             };
+            if self.checker.types.is_move(elem) || self.checker.types.contains_iface_view(elem) {
+                let borrow_source = match &value.kind {
+                    TypedExprKind::Cast { expr: inner, .. } => inner.as_ref(),
+                    _ => &value,
+                };
+                self.borrow_variadic_place(borrow_source, exclusive)?;
+            }
             self.hold_expr_borrows(&value);
             elems.push(value);
         }
@@ -9663,6 +9671,22 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         expr.span,
                         format!(
                             "cannot repeat non-Copy type `{}` in `[val; {resolved_len}]`",
+                            self.checker.types.type_name(val_final.ty)
+                        ),
+                    ));
+                }
+                if resolved_len > 1
+                    && self.checker.types.contains_var_iface_view(val_final.ty)
+                    && !Self::is_slice_element(&val_final)
+                    && !self
+                        .expr_origins(&val_final)
+                        .iter()
+                        .any(|o| o.from_readonly_slice)
+                {
+                    return Err(CompileError::new(
+                        expr.span,
+                        format!(
+                            "cannot repeat type `{}` containing a mutable interface view in `[val; {resolved_len}]`",
                             self.checker.types.type_name(val_final.ty)
                         ),
                     ));

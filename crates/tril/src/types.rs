@@ -288,6 +288,32 @@ impl TypeRegistry {
         visit(self, ty, &mut std::collections::HashSet::new())
     }
 
+    pub fn contains_var_iface_view(&self, ty: Type) -> bool {
+        fn visit(reg: &TypeRegistry, ty: Type, seen: &mut std::collections::HashSet<Type>) -> bool {
+            if !seen.insert(ty) {
+                return false;
+            }
+            match ty {
+                Type::IfaceView(_, true) => true,
+                Type::Struct(sid) => reg.structs[sid.0]
+                    .fields
+                    .iter()
+                    .any(|f| visit(reg, f.ty, seen)),
+                Type::Enum(eid) => reg.enums[eid.0]
+                    .variants
+                    .iter()
+                    .any(|v| v.fields.iter().any(|f| visit(reg, f.ty, seen))),
+                Type::Vec(vid) => {
+                    let v = &reg.vecs[vid.0];
+                    v.len > 0 && visit(reg, v.elem, seen)
+                }
+                Type::List(lid) => visit(reg, reg.lists[lid.0].elem, seen),
+                _ => false,
+            }
+        }
+        visit(self, ty, &mut std::collections::HashSet::new())
+    }
+
     pub fn set_struct_origin(&mut self, id: StructId, template_id: usize, args: Vec<MonoArg>) {
         self.struct_origin.insert(id, (template_id, args));
     }

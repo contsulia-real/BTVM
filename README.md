@@ -110,7 +110,7 @@ cargo test --workspace --release
 cargo run --release --example btvm_bench
 ```
 
-当前全工作区共包含 **326 项测试**（130 项单元测试 + 196 项集成/验收/示范/压测：其中 `btvm` 185 项、`tril` 141 项），全部零警告、零 Rust `unsafe` 通过。
+当前全工作区共包含 **329 项测试**（130 项单元测试 + 199 项集成/验收/示范/压测：其中 `btvm` 185 项、`tril` 144 项），全部零警告、零 Rust `unsafe` 通过。
 
 ---
 
