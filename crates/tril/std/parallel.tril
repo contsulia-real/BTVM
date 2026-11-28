@@ -1,0 +1,204 @@
+use std.sys
+
+pub val GUARD_TRITS: i27 = 4096
+pub val DEFAULT_STACK_TRITS: i27 = 65536
+
+pub interface Task {
+    func run(var self) -> i27
+}
+
+pub enum JoinOutcome {
+    Completed(val value: i27)
+    Faulted
+}
+
+pub func controller_id() -> i27 {
+    var id: i27 = 0
+    unsafe { asm { CID [id] } }
+    return id
+}
+
+pub func yield_now() -> unit {
+    unsafe { asm { YIELD } }
+}
+
+pub struct AtomicI27 {
+    var value: i27
+
+    pub func new(initial: i27) -> AtomicI27 {
+        return AtomicI27 { value: initial }
+    }
+
+    pub func load(self) -> i27 {
+        // BTVM commits an entire COPY in one sequentially consistent step.
+        var out: i27 = 0
+        unsafe { asm { COPY [out], [self.value], 27 } }
+        return out
+    }
+
+    pub func store(self, desired: i27) -> unit {
+        self.swap(desired)
+    }
+
+    pub func swap(self, desired: i27) -> i27 {
+        var old: i27 = 0
+        unsafe { asm { XCHG [old], [self.value], [desired] } }
+        return old
+    }
+
+    pub func compare_exchange(self, expected: i27, desired: i27) -> bool {
+        var old: i27 = 0
+        var status: trit = 0t0
+        unsafe { asm { CAS [old], [status], [self.value], [expected], [desired] } }
+        return status == 0t+
+    }
+
+    pub func fetch_add(self, delta: i27) -> i27 {
+        var old = self.load()
+        while !self.compare_exchange(old, old + delta) {
+            old = self.load()
+        }
+        return old
+    }
+
+    pub func fetch_sub(self, delta: i27) -> i27 {
+        return self.fetch_add(-delta)
+    }
+}
+
+func spawn_raw(root_fp: i27) -> i27 {
+    var cid: i27 = 0
+    // Task.run's 135T call frame contains its return slot, receiver and target.
+    // The child trampoline uses only its own root and call frames.
+    unsafe {
+        asm {
+            SPAWN [cid], __tril_worker_trampoline, [[root_fp]]
+            JMP __after_tril_worker_trampoline
+        __tril_worker_trampoline:
+            GETFP [FP-108]
+            COPY [FP-54], [FP+81], 27
+            COPY [FP-27], [[FP+108]], 27
+            SETFP [FP-135]
+            JAL [FP+0], [FP+108]
+            SETFP [[FP+27]]
+            COPY [FP+54], [FP-81], 27
+            HALT
+        __after_tril_worker_trampoline:
+        }
+    }
+    return cid
+}
+
+pub struct TaskHandle {
+    var child_cid: i27
+    var mapped_base: i27
+    var total_trits: i27
+    var root_fp: i27
+    var active: bool
+    // Keep the exclusive Task borrow alive for the lifetime of the handle.
+    var task_ref: var Task
+
+    pub func spawn(task: var Task) -> Result<TaskHandle, Error> {
+        return TaskHandle.spawn_with_stack(task, DEFAULT_STACK_TRITS)
+    }
+
+    pub func spawn_with_stack(task: var Task, stack_trits: i27) -> Result<TaskHandle, Error> {
+        if stack_trits < GUARD_TRITS or stack_trits > -sys.NULL_ADDR - GUARD_TRITS {
+            return Err(Error { code: sys.EINVAL })
+        }
+        val total = GUARD_TRITS + stack_trits
+        val base = sys.mem_map(total, sys.PERM_RW)?
+        match sys.mem_protect(base, GUARD_TRITS, sys.PERM_NONE) {
+            Ok -> {}
+            Err(err) -> {
+                sys.mem_unmap(base, total)
+                return Err(err)
+            }
+        }
+
+        val root_fp = base + (total - 135)
+        val prev_slot = root_fp + 27
+        val result_slot = root_fp + 54
+        val task_slot = root_fp + 81
+        val null_addr = sys.NULL_ADDR
+        unsafe {
+            asm {
+                COPY [[root_fp]], [null_addr], 27
+                COPY [[prev_slot]], [null_addr], 27
+                FILL.27 [[result_slot]], 0, 1
+                COPY [[task_slot]], [task], 54
+            }
+        }
+        val cid = spawn_raw(root_fp)
+        return Ok(TaskHandle {
+            child_cid: cid, mapped_base: base, total_trits: total, root_fp: root_fp,
+            active: true, task_ref: task
+        })
+    }
+
+    pub func cid(self) -> i27 { return self.child_cid }
+    pub func stack_base(self) -> i27 { return self.mapped_base }
+    pub func stack_total_trits(self) -> i27 { return self.total_trits }
+
+    pub func join(var self) -> JoinOutcome {
+        if !self.active {
+            return JoinOutcome.Faulted
+        }
+        val cid_slot = self.child_cid
+        var exec_trit: trit = 0t-
+        unsafe { asm { JOIN [exec_trit], [cid_slot] } }
+        var result: i27 = 0
+        if exec_trit == 0t0 {
+            val result_slot = self.root_fp + 54
+            unsafe { asm { COPY [result], [[result_slot]], 27 } }
+        }
+        sys.mem_unmap(self.mapped_base, self.total_trits)
+        self.active = false
+        if exec_trit == 0t0 {
+            return JoinOutcome.Completed(result)
+        }
+        return JoinOutcome.Faulted
+    }
+
+    func drop(var self) -> unit {
+        self.join()
+    }
+}
+
+pub struct Scope {
+    var handles: list<TaskHandle>
+    var stack_trits: i27
+
+    pub func new() -> Scope {
+        return Scope { handles: list<TaskHandle>.new(), stack_trits: DEFAULT_STACK_TRITS }
+    }
+
+    pub func with_stack(stack_trits: i27) -> Result<Scope, Error> {
+        if stack_trits < GUARD_TRITS or stack_trits > -sys.NULL_ADDR - GUARD_TRITS {
+            return Err(Error { code: sys.EINVAL })
+        }
+        return Ok(Scope { handles: list<TaskHandle>.new(), stack_trits: stack_trits })
+    }
+
+    pub func spawn(var self, task: var Task) -> Result<unit, Error> {
+        val stack_trits = self.stack_trits
+        return self.spawn_with_stack(task, stack_trits)
+    }
+
+    pub func spawn_with_stack(var self, task: var Task, stack_trits: i27) -> Result<unit, Error> {
+        var handle = TaskHandle.spawn_with_stack(task, stack_trits)?
+        return self.handles.try_push(move handle)
+    }
+
+    pub func join_all(var self) -> Result<list<JoinOutcome>, Error> {
+        val count = self.handles.len()
+        var outcomes = list<JoinOutcome>.with_capacity(count)?
+        var i: i27 = 0
+        while i < count {
+            outcomes.push(self.handles[i].join())
+            i += 1
+        }
+        self.handles.clear()
+        return Ok(move outcomes)
+    }
+}

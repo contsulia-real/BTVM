@@ -285,6 +285,26 @@ impl FnChecker<'_, '_> {
             } else if self.locals[id.0].is_param && self.locals[id.0].is_var {
                 depth = 1;
             }
+
+            // Owned locals in one scope drop in reverse declaration order.
+            if self.checker.types.needs_drop(self.locals[id.0].ty)
+                && origins.iter().any(|origin| {
+                    origin.path.as_ref().is_some_and(|source| {
+                        let (source_id, global) = source.root;
+                        !global
+                            && source_id.0 > id.0
+                            && self.root_depth(source.root) == depth
+                            && (!self.locals[source_id.0].is_param
+                                || self.locals[source_id.0].is_move_param)
+                            && self.checker.types.needs_drop(self.locals[source_id.0].ty)
+                    })
+                })
+            {
+                return Err(CompileError::new(
+                    span,
+                    "interface borrow would outlive its source's drop",
+                ));
+            }
         }
         self.validate_escape(&origins, depth, span)?;
         let map = &mut Rc::make_mut(&mut self.init.borrows).var_borrows;
@@ -404,10 +424,23 @@ impl FnChecker<'_, '_> {
                 }
             }
             if matches!(expr.ty, Type::IfaceView(_, true)) {
+                // A by-value interface parameter is an incoming descriptor.
+                // Reborrowing it still locks its slot here, but can carry
+                // the caller's borrow back out of the frame.
+                let (id, global) = path.root;
+                let min_depth = if !global
+                    && path.steps.is_empty()
+                    && self.locals[id.0].is_param
+                    && !self.locals[id.0].is_var
+                {
+                    1
+                } else {
+                    self.root_depth(path.root)
+                };
                 union_into(
                     &mut origins,
                     [BorrowOrigin {
-                        min_depth: self.root_depth(path.root),
+                        min_depth,
                         path: Some(path),
                         exclusive: true,
                         from_call: None,

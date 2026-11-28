@@ -10,6 +10,10 @@ pub val SYS_SEEK: i27 = 13
 pub val SYS_STAT: i27 = 14
 pub val SYS_MEM_MAP: i27 = 18
 pub val SYS_MEM_UNMAP: i27 = 19
+pub val SYS_MEM_PROTECT: i27 = 20
+
+pub val CLOCK_MONOTONIC: i27 = 0
+pub val CLOCK_REALTIME: i27 = 1
 
 pub val O_READ: i27 = 1
 pub val O_WRITE: i27 = 3
@@ -21,7 +25,9 @@ pub val SEEK_SET: i27 = 0
 pub val SEEK_CUR: i27 = 1
 pub val SEEK_END: i27 = -1
 
+pub val PERM_NONE: i27 = 0
 pub val PERM_R: i27 = 1
+pub val PERM_W: i27 = 3
 pub val PERM_RW: i27 = 4
 
 pub val FD_STDIN: i27 = 0
@@ -41,11 +47,17 @@ pub val ESPIPE: i27 = -10
 pub val EOVERFLOW: i27 = -11
 
 pub val MAX_MAP_BYTES: i27 = 423644304721
+pub val NULL_ADDR: i27 = -3812798742493
 
 pub struct SysResp {
     pub val status: i27
     pub val r0: i27
     pub val r1: i27
+}
+
+pub struct Timestamp {
+    pub val sec: i27
+    pub val nsec: i27
 }
 
 pub func syscall(nr: i27, a0: i27, a1: i27, a2: i27, a3: i27) -> SysResp {
@@ -72,4 +84,20 @@ pub func mem_unmap(addr: i27, len_trits: i27) -> Result<unit, Error> {
         return Err(Error { code: resp.status })
     }
     return Ok
+}
+
+pub func mem_protect(addr: i27, len_trits: i27, perms: i27) -> Result<unit, Error> {
+    val resp = syscall(SYS_MEM_PROTECT, addr, len_trits, perms, 0)
+    if resp.status != 0 {
+        return Err(Error { code: resp.status })
+    }
+    return Ok
+}
+
+pub func clock(clock_id: i27) -> Result<Timestamp, Error> {
+    val resp = syscall(SYS_CLOCK, clock_id, 0, 0, 0)
+    if resp.status != 0 {
+        return Err(Error { code: resp.status })
+    }
+    return Ok(Timestamp { sec: resp.r0, nsec: resp.r1 })
 }

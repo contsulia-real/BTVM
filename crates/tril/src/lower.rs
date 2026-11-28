@@ -13,6 +13,7 @@ mod strings;
 struct FuncIoInfo {
     return_type: Type,
     has_sret: bool,
+    has_self: bool,
     params: Vec<(Type, bool, bool)>, // (type, is_var, is_move_param)
 }
 
@@ -74,6 +75,10 @@ pub fn lower_program(prog: &TypedProgram) -> MirProgram {
         .map(|f| FuncIoInfo {
             return_type: f.return_type,
             has_sret: f.return_type.is_composite(),
+            has_self: f
+                .params
+                .first()
+                .is_some_and(|id| f.locals[id.0].name == "self"),
             params: f
                 .params
                 .iter()
@@ -89,6 +94,7 @@ pub fn lower_program(prog: &TypedProgram) -> MirProgram {
         func_ios.push(FuncIoInfo {
             return_type: Type::Unit,
             has_sret: false,
+            has_self: false,
             params: Vec::new(),
         });
     }
@@ -102,6 +108,7 @@ pub fn lower_program(prog: &TypedProgram) -> MirProgram {
             func_ios.push(FuncIoInfo {
                 return_type: Type::Unit,
                 has_sret: false,
+                has_self: false,
                 params: vec![(Type::List(lid), true, false)],
             });
             list_drop_glue.insert(lid, glue_id);
@@ -155,6 +162,7 @@ pub fn lower_program(prog: &TypedProgram) -> MirProgram {
                 func_ios.push(FuncIoInfo {
                     return_type,
                     has_sret,
+                    has_self: false,
                     params: thunk_param_specs,
                 });
                 extra_thunks.push(MirFunc {
@@ -3868,7 +3876,11 @@ impl<'a> LowerCtx<'a> {
                     args.iter().zip(callee_params).enumerate()
                 {
                     let is_indirect = is_var || pty.is_composite();
-                    let mut p = if is_var {
+                    // Composite `self` borrows the receiver's storage, including
+                    // when it is reached through a pointer.
+                    let borrow_self =
+                        i == 0 && callee_info.has_self && pty.is_composite() && !is_move;
+                    let mut p = if is_var || (borrow_self && expr_has_addr_place(arg)) {
                         self.lower_expr_addr_place(arg)
                     } else if is_move && self.types.needs_drop(pty) {
                         let move_tmp = self.new_temp(pty);
@@ -3894,6 +3906,7 @@ impl<'a> LowerCtx<'a> {
                     }
                     if !is_var
                         && !is_move
+                        && !borrow_self
                         && !self.types.is_move(p.ty)
                         && args[i + 1..]
                             .iter()

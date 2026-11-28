@@ -132,7 +132,7 @@ impl ModuleSource for MemoryModuleSource {
     }
 }
 
-/// Built-in reserved `std.*` modules (P3-A4b).
+/// Built-in reserved `std.*` modules.
 pub fn builtin_std_source(path: &[String]) -> Option<&'static str> {
     if path.len() == 2 && path[0] == "std" {
         match path[1].as_str() {
@@ -140,6 +140,7 @@ pub fn builtin_std_source(path: &[String]) -> Option<&'static str> {
             "io" => Some(include_str!("../std/io.tril")),
             "fs" => Some(include_str!("../std/fs.tril")),
             "env" => Some(include_str!("../std/env.tril")),
+            "parallel" => Some(include_str!("../std/parallel.tril")),
             _ => None,
         }
     } else {
