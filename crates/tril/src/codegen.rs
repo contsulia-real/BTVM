@@ -35,11 +35,17 @@ pub fn emit_tasm(mir: &MirProgram) -> String {
         emitter.emit_func(func);
     }
 
-    let ro_size_trits: i64 = emitter
+    let ro_trits_len: i64 = emitter
         .ro_labels
         .iter()
         .map(|(_, trits)| i64::try_from(trits.len()).unwrap())
         .sum();
+    let vtable_trits_len: i64 = mir
+        .vtables
+        .iter()
+        .map(|vt| i64::try_from(vt.methods.len() * 27).unwrap())
+        .sum();
+    let ro_size_trits = ro_trits_len + vtable_trits_len;
     let globals_size_trits: i64 = mir
         .globals
         .iter()
@@ -66,7 +72,7 @@ pub fn emit_tasm(mir: &MirProgram) -> String {
     writeln!(out, ".segment code, 0, rx").unwrap();
     out.push_str(&emitter.code);
 
-    if !emitter.ro_labels.is_empty() {
+    if !emitter.ro_labels.is_empty() || !mir.vtables.is_empty() {
         writeln!(out, ".segment ro, {ro_base}, r").unwrap();
         for (label, trits) in &emitter.ro_labels {
             let s: String = trits
@@ -79,6 +85,12 @@ pub fn emit_tasm(mir: &MirProgram) -> String {
                 })
                 .collect();
             writeln!(out, "{label}: .trits \"{s}\"").unwrap();
+        }
+        for vt in &mir.vtables {
+            writeln!(out, "{}:", vt.label).unwrap();
+            for &fid in &vt.methods {
+                writeln!(out, "    .word __fn_{}", mir.funcs[fid.0].symbol).unwrap();
+            }
         }
     }
 
@@ -1051,6 +1063,84 @@ impl<'a> Emitter<'a> {
                     )
                     .unwrap();
                     writeln!(self.code, "{done_lbl}:").unwrap();
+                }
+            }
+            MirStmt::VtableAddr { dst, vtable_id } => {
+                let d = self.resolve_place_addr(func, *dst, 0, 0);
+                let label = &self.mir.vtables[vtable_id.0].label;
+                writeln!(self.code, "    FILL.27 {d}, {label}, 1").unwrap();
+            }
+            MirStmt::IfaceCall {
+                dst,
+                receiver,
+                iface_id,
+                method_idx,
+                args,
+            } => {
+                let layout = compute_iface_call_layout(&self.mir.types, *iface_id, *method_idx);
+                let child_fp_neg = frame_locals + layout.total_io_size;
+                let first_probe = probed_to + GUARD_TRITS;
+                if child_fp_neg >= first_probe {
+                    self.emit_stack_probe_range(first_probe, child_fp_neg);
+                }
+                writeln!(self.code, "    GETFP {}", fp_offset(-(child_fp_neg - 27))).unwrap();
+                if layout.has_sret {
+                    let sret_dst = dst.expect("composite iface call requires sret destination");
+                    let slot_addr = fp_offset(-(child_fp_neg - 54));
+                    self.emit_addr_of(func, &slot_addr, sret_dst);
+                }
+                let vt_ptr = self.resolve_place_addr(func, *receiver, 27, 0);
+                let t_w27 = self.scratch_w27(func);
+                writeln!(self.code, "    COPY {t_w27}, {vt_ptr}, 27").unwrap();
+                if *method_idx > 0 {
+                    let t_const = self.scratch_const(func);
+                    writeln!(
+                        self.code,
+                        "    FILL.27 {t_const}, {}, 1",
+                        (*method_idx as i64) * 27
+                    )
+                    .unwrap();
+                    writeln!(self.code, "    ADD.27 {t_w27}, {t_w27}, {t_const}, 1").unwrap();
+                }
+                let target_slot = fp_offset(-(child_fp_neg - layout.target_offset));
+                writeln!(self.code, "    COPY {target_slot}, [{t_w27}], 27").unwrap();
+
+                let data_ptr = self.resolve_place_addr(func, *receiver, 0, 0);
+                let self_slot = fp_offset(-(child_fp_neg - layout.self_fp_offset));
+                writeln!(self.code, "    COPY {self_slot}, {data_ptr}, 27").unwrap();
+
+                for (arg, param) in args.iter().zip(&layout.params) {
+                    let d_slot = fp_offset(-(child_fp_neg - param.fp_offset));
+                    match arg {
+                        CallArg::ByValue(arg_place) => {
+                            let w = self.mir.types.width_trits(param.ty);
+                            if w > 0 {
+                                let s = self.resolve_place_addr(func, *arg_place, 0, 0);
+                                writeln!(self.code, "    COPY {d_slot}, {s}, {w}").unwrap();
+                            }
+                        }
+                        CallArg::ByAddr(arg_place) => {
+                            self.emit_addr_of(func, &d_slot, *arg_place);
+                        }
+                    }
+                }
+                writeln!(self.code, "    SETFP {}", fp_offset(-child_fp_neg)).unwrap();
+                writeln!(
+                    self.code,
+                    "    JAL [FP+0], {}",
+                    fp_offset(layout.target_offset)
+                )
+                .unwrap();
+                writeln!(self.code, "    SETFP [[FP+27]]").unwrap();
+                if !layout.has_sret {
+                    if let Some(d_place) = dst {
+                        let w = self.mir.types.width_trits(layout.return_type);
+                        if w > 0 {
+                            let d = self.resolve_place_addr(func, *d_place, 0, 0);
+                            let s = fp_offset(-(child_fp_neg - 54));
+                            writeln!(self.code, "    COPY {d}, {s}, {w}").unwrap();
+                        }
+                    }
                 }
             }
             MirStmt::Call {

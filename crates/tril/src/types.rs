@@ -28,6 +28,12 @@ pub struct VecId(pub usize);
 pub struct PtrId(pub usize);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct IfaceId(pub usize);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct VtableId(pub usize);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Type {
     Trit,
     Bool,
@@ -41,6 +47,7 @@ pub enum Type {
     Enum(EnumId),
     Vec(VecId),
     Ptr(PtrId),
+    IfaceView(IfaceId, bool),
     String,
     List(ListId),
 }
@@ -111,6 +118,32 @@ pub enum MonoArg {
 }
 
 #[derive(Clone, Debug)]
+pub struct IfaceMethodDef {
+    pub name: String,
+    pub self_mode: Option<crate::ast::SelfParam>,
+    pub params: Vec<(crate::ast::ParamMode, Type)>,
+    pub return_type: Type,
+}
+
+#[derive(Clone, Debug)]
+pub struct IfaceDef {
+    pub id: IfaceId,
+    pub owner_mod: usize,
+    pub is_pub: bool,
+    pub name: String,
+    pub methods: Vec<IfaceMethodDef>,
+    pub object_safe: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct VtableDef {
+    pub id: VtableId,
+    pub concrete_ty: Type,
+    pub iface_id: IfaceId,
+    pub methods: Vec<usize>,
+}
+
+#[derive(Clone, Debug)]
 pub struct TypeRegistry {
     pub error_struct: StructId,
     pub lists: Vec<ListDef>,
@@ -119,12 +152,16 @@ pub struct TypeRegistry {
     result_meta: HashMap<EnumId, (Type, Type)>,
     struct_origin: HashMap<StructId, (usize, Vec<MonoArg>)>,
     enum_origin: HashMap<EnumId, (usize, Vec<MonoArg>)>,
+    iface_origin: HashMap<IfaceId, (usize, Vec<MonoArg>)>,
     pub structs: Vec<StructDef>,
     pub enums: Vec<EnumDef>,
     pub vecs: Vec<VecDef>,
     pub ptrs: Vec<PtrDef>,
+    pub ifaces: Vec<IfaceDef>,
+    pub vtables: Vec<VtableDef>,
     vec_intern: HashMap<(Type, u32), VecId>,
     ptr_intern: HashMap<(Type, bool, bool), PtrId>,
+    vtable_intern: HashMap<(Type, IfaceId), VtableId>,
 }
 
 impl Default for TypeRegistry {
@@ -158,14 +195,71 @@ impl TypeRegistry {
             enums: vec![],
             vecs: vec![],
             ptrs: vec![],
+            ifaces: vec![],
+            vtables: vec![],
             list_intern: HashMap::new(),
             vec_intern: HashMap::new(),
             ptr_intern: HashMap::new(),
+            vtable_intern: HashMap::new(),
             result_intern: HashMap::new(),
             result_meta: HashMap::new(),
             struct_origin: HashMap::new(),
             enum_origin: HashMap::new(),
+            iface_origin: HashMap::new(),
         }
+    }
+
+    pub fn set_iface_origin(&mut self, id: IfaceId, template_id: usize, args: Vec<MonoArg>) {
+        self.iface_origin.insert(id, (template_id, args));
+    }
+
+    pub fn iface_origin(&self, id: IfaceId) -> Option<(usize, &[MonoArg])> {
+        self.iface_origin
+            .get(&id)
+            .map(|(tid, args)| (*tid, args.as_slice()))
+    }
+
+    pub fn intern_vtable(
+        &mut self,
+        concrete_ty: Type,
+        iface_id: IfaceId,
+        methods: Vec<usize>,
+    ) -> VtableId {
+        if let Some(&id) = self.vtable_intern.get(&(concrete_ty, iface_id)) {
+            return id;
+        }
+        let id = VtableId(self.vtables.len());
+        self.vtables.push(VtableDef {
+            id,
+            concrete_ty,
+            iface_id,
+            methods,
+        });
+        self.vtable_intern.insert((concrete_ty, iface_id), id);
+        id
+    }
+
+    pub fn contains_iface_view(&self, ty: Type) -> bool {
+        fn visit(reg: &TypeRegistry, ty: Type, seen: &mut std::collections::HashSet<Type>) -> bool {
+            if !seen.insert(ty) {
+                return false;
+            }
+            match ty {
+                Type::IfaceView(..) => true,
+                Type::Struct(sid) => reg.structs[sid.0]
+                    .fields
+                    .iter()
+                    .any(|f| visit(reg, f.ty, seen)),
+                Type::Enum(eid) => reg.enums[eid.0]
+                    .variants
+                    .iter()
+                    .any(|v| v.fields.iter().any(|f| visit(reg, f.ty, seen))),
+                Type::Vec(vid) => visit(reg, reg.vecs[vid.0].elem, seen),
+                Type::List(lid) => visit(reg, reg.lists[lid.0].elem, seen),
+                _ => false,
+            }
+        }
+        visit(self, ty, &mut std::collections::HashSet::new())
     }
 
     pub fn set_struct_origin(&mut self, id: StructId, template_id: usize, args: Vec<MonoArg>) {
@@ -353,12 +447,18 @@ impl TypeRegistry {
                 && (!pa.nullable || pb.nullable)
                 && (pa.is_var || !pb.is_var);
         }
+        if let (Type::IfaceView(ia, va), Type::IfaceView(ib, vb)) = (from, to) {
+            return ia == ib && (va || !vb);
+        }
         from.can_implicit_widen(to)
     }
 
     pub fn unify_branch(&self, a: Type, b: Type) -> Option<Type> {
         if a == b {
             return Some(a);
+        }
+        if let (Type::IfaceView(ia, va), Type::IfaceView(ib, vb)) = (a, b) {
+            return (ia == ib).then_some(Type::IfaceView(ia, va && vb));
         }
         if let (Type::Ptr(pa_id), Type::Ptr(pb_id)) = (a, b) {
             let pa = &self.ptrs[pa_id.0];
@@ -388,6 +488,7 @@ impl TypeRegistry {
             Type::Enum(id) => self.enums[id.0].width_trits,
             Type::Vec(id) => self.vecs[id.0].width_trits,
             Type::Ptr(_) => 27,
+            Type::IfaceView(..) => 54,
             _ => ty.width_trits(),
         }
     }
@@ -397,6 +498,13 @@ impl TypeRegistry {
             Type::List(id) => format!("list<{}>", self.type_name(self.lists[id.0].elem)),
             Type::Struct(id) => self.structs[id.0].name.clone(),
             Type::Enum(id) => self.enums[id.0].name.clone(),
+            Type::IfaceView(id, is_var) => {
+                if is_var {
+                    format!("var {}", self.ifaces[id.0].name)
+                } else {
+                    self.ifaces[id.0].name.clone()
+                }
+            }
             Type::Vec(id) => {
                 let v = &self.vecs[id.0];
                 format!("vec<{}, {}>", self.type_name(v.elem), v.len)
@@ -473,6 +581,7 @@ impl Type {
             Self::Enum(_) => "<enum>",
             Self::Vec(_) => "<vec>",
             Self::Ptr(_) => "<ptr>",
+            Self::IfaceView(..) => "<interface>",
         }
     }
 
@@ -490,7 +599,7 @@ impl Type {
             Self::I3 => 3,
             Self::I9 => 9,
             Self::I27 | Self::F27 | Self::Ptr(_) => 27,
-            Self::F54 => 54,
+            Self::F54 | Self::IfaceView(..) => 54,
             Self::String | Self::List(_) => 81,
             Self::Unit => 0,
             Self::Struct(_) | Self::Enum(_) | Self::Vec(_) => 0,

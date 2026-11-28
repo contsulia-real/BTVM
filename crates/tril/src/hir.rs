@@ -4,7 +4,7 @@ use btvm::btf::DecodedFloat;
 
 use crate::ast::{BinaryOp, CastKind, UnaryOp};
 use crate::span::Span;
-use crate::types::{EnumId, ListId, StructId, Type, TypeRegistry, VecId};
+use crate::types::{EnumId, IfaceId, ListId, StructId, Type, TypeRegistry, VecId, VtableId};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct FuncId(pub usize);
@@ -220,6 +220,7 @@ pub enum TypedExprKind {
         result_enum: EnumId,
         ok_ty: Type,
         err_ty: Type,
+        convert_err: Option<FuncId>,
     },
     StringLit(Vec<u8>),
     StringOp {
@@ -342,6 +343,17 @@ pub enum TypedExprKind {
         kind: CastKind,
         expr: Box<TypedExpr>,
         from_ty: Type,
+    },
+    MakeIfaceView {
+        expr: Box<TypedExpr>,
+        vtable_id: VtableId,
+        is_var: bool,
+    },
+    IfaceCall {
+        receiver: Box<TypedExpr>,
+        iface_id: IfaceId,
+        method_idx: usize,
+        args: Vec<TypedExpr>,
     },
     Call {
         func: FuncId,

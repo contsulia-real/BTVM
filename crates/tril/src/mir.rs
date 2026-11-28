@@ -4,9 +4,9 @@ use std::fmt;
 
 use btvm::btf::DecodedFloat;
 
-use crate::ast::{BinaryOp, UnaryOp};
+use crate::ast::{BinaryOp, ParamMode, UnaryOp};
 use crate::hir::FuncId;
-use crate::types::{Type, TypeRegistry};
+use crate::types::{IfaceId, Type, TypeRegistry, VtableId};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct BlockId(pub usize);
@@ -100,9 +100,67 @@ impl Place {
 }
 
 #[derive(Clone, Debug)]
+pub struct MirVtable {
+    pub id: VtableId,
+    pub label: String,
+    pub methods: Vec<FuncId>,
+}
+
+#[derive(Clone, Debug)]
+pub struct IfaceCallLayout {
+    pub has_sret: bool,
+    pub return_type: Type,
+    pub self_fp_offset: i64,
+    pub params: Vec<MirParam>,
+    pub target_offset: i64,
+    pub total_io_size: i64,
+}
+
+pub fn compute_iface_call_layout(
+    types: &TypeRegistry,
+    iface_id: IfaceId,
+    method_idx: usize,
+) -> IfaceCallLayout {
+    let mdef = &types.ifaces[iface_id.0].methods[method_idx];
+    let has_sret = mdef.return_type.is_composite();
+    let mut off = if has_sret {
+        81
+    } else {
+        54 + i64::from(types.width_trits(mdef.return_type))
+    };
+    let self_fp_offset = off;
+    off += 27;
+    let mut params = Vec::with_capacity(mdef.params.len());
+    for &(pmode, pty) in &mdef.params {
+        let is_indirect = pmode == ParamMode::Var || pty.is_composite();
+        let slot_w = if is_indirect {
+            27
+        } else {
+            i64::from(types.width_trits(pty))
+        };
+        params.push(MirParam {
+            ty: pty,
+            is_indirect,
+            fp_offset: off,
+        });
+        off += slot_w;
+    }
+    let target_offset = off;
+    IfaceCallLayout {
+        has_sret,
+        return_type: mdef.return_type,
+        self_fp_offset,
+        params,
+        target_offset,
+        total_io_size: target_offset + 27,
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct MirProgram {
     pub types: TypeRegistry,
     pub globals: Vec<MirGlobal>,
+    pub vtables: Vec<MirVtable>,
     pub funcs: Vec<MirFunc>,
     pub main_id: FuncId,
 }
@@ -355,6 +413,17 @@ pub enum MirStmt {
         pos: Place,
         elem_ty: Type,
         len: u32,
+    },
+    VtableAddr {
+        dst: Place,
+        vtable_id: VtableId,
+    },
+    IfaceCall {
+        dst: Option<Place>,
+        receiver: Place,
+        iface_id: IfaceId,
+        method_idx: usize,
+        args: Vec<CallArg>,
     },
     Call {
         dst: Option<Place>,

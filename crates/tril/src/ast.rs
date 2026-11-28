@@ -14,6 +14,8 @@ pub enum TopItem {
     Binding(BindingStmt),
     Struct(StructDecl),
     Enum(EnumDecl),
+    Interface(InterfaceDecl),
+    Extend(ExtendDecl),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +57,7 @@ pub enum ParamMode {
 pub enum GenericParam {
     Type {
         name: String,
+        bounds: Vec<TypeRef>,
         span: Span,
     },
     Const {
@@ -78,7 +81,7 @@ pub enum TypeArg {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TypeRef {
-    pub is_var_ptr: bool,
+    pub is_var: bool,
     pub path: Vec<String>,
     pub generics: Vec<TypeArg>,
     pub nullable: bool,
@@ -137,6 +140,7 @@ pub struct StructDecl {
     pub is_pub: bool,
     pub name: String,
     pub generics: Vec<GenericParam>,
+    pub implements: Vec<TypeRef>,
     pub fields: Vec<FieldDecl>,
     pub methods: Vec<FuncDecl>,
     pub span: Span,
@@ -154,7 +158,37 @@ pub struct EnumDecl {
     pub is_pub: bool,
     pub name: String,
     pub generics: Vec<GenericParam>,
+    pub implements: Vec<TypeRef>,
     pub variants: Vec<EnumVariantDecl>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InterfaceMethodSig {
+    pub name: String,
+    pub generics: Vec<GenericParam>,
+    pub self_param: Option<SelfParam>,
+    pub params: Vec<Param>,
+    pub return_type: TypeRef,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InterfaceDecl {
+    pub is_pub: bool,
+    pub name: String,
+    pub generics: Vec<GenericParam>,
+    pub methods: Vec<InterfaceMethodSig>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtendDecl {
+    pub is_pub: bool,
+    pub generics: Vec<GenericParam>,
+    pub target: TypeRef,
+    pub iface: TypeRef,
+    pub methods: Vec<FuncDecl>,
     pub span: Span,
 }
 

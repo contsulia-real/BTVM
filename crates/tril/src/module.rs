@@ -213,6 +213,8 @@ impl<'a> Loader<'a> {
         prog.items.iter().any(|item| match item {
             TopItem::Struct(d) => d.is_pub && d.name == sym,
             TopItem::Enum(d) => d.is_pub && d.name == sym,
+            TopItem::Interface(d) => d.is_pub && d.name == sym,
+            TopItem::Extend(_) => false,
             TopItem::Func(d) => d.is_pub && d.receiver.is_none() && d.name == sym,
             TopItem::Binding(d) => d.is_pub && d.name == sym,
             TopItem::Use(u) => {

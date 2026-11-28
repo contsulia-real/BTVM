@@ -1,9 +1,17 @@
 //! Name resolution, multi-module visibility, ownership/move/drop, borrow checking, pointers & asm.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
+
+mod borrows;
+use borrows::{BorrowFacts, ExprBorrows};
+
+mod impls;
+use impls::ImplTable;
 
 use btvm::core::decode_balanced_int;
 
+mod interfaces;
 use crate::ast::*;
 use crate::btf_lit::parse_decimal_btf;
 use crate::diag::CompileError;
@@ -11,9 +19,10 @@ use crate::hir::*;
 use crate::module::{LoadedGraph, LoadedModule, ModuleId, ResolvedUseKind};
 use crate::span::Span;
 use crate::types::{
-    EnumDef, EnumId, EnumVariantDef, FieldDef, ListId, MonoArg, StructDef, StructId, Type,
+    EnumDef, EnumId, EnumVariantDef, FieldDef, IfaceId, ListId, MonoArg, StructDef, StructId, Type,
     TypeRegistry, VecId,
 };
+use interfaces::*;
 
 #[derive(Clone)]
 struct VarEntry {
@@ -48,7 +57,7 @@ enum PathStep {
     DynIndex,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct PlacePath {
     root: (VarId, bool),
     steps: Vec<PathStep>,
@@ -80,6 +89,7 @@ fn paths_overlap(a: &PlacePath, b: &PlacePath) -> bool {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct InitState {
+    borrows: Rc<BorrowFacts>,
     must: HashSet<VarId>,
     may: HashSet<VarId>,
     must_live: HashSet<VarId>,
@@ -87,8 +97,9 @@ struct InitState {
 }
 
 impl InitState {
-    fn new() -> Self {
+    fn with_globals(borrows: Rc<BorrowFacts>) -> Self {
         Self {
+            borrows,
             must: HashSet::new(),
             may: HashSet::new(),
             must_live: HashSet::new(),
@@ -110,6 +121,7 @@ impl InitState {
 
     fn intersect(&self, other: &Self) -> Self {
         Self {
+            borrows: self.join_borrows(other),
             must: self.must.intersection(&other.must).copied().collect(),
             may: self.may.union(&other.may).copied().collect(),
             must_live: self
@@ -131,6 +143,9 @@ impl InitState {
     }
 
     fn retain_below(&mut self, limit: usize) {
+        Rc::make_mut(&mut self.borrows)
+            .var_borrows
+            .retain(|(id, global), _| *global || id.0 < limit);
         self.must.retain(|id| id.0 < limit);
         self.may.retain(|id| id.0 < limit);
         self.must_live.retain(|id| id.0 < limit);
@@ -175,6 +190,7 @@ struct GenericExtId(usize);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum GenericTypeTemplate {
+    Interface(GenericIfaceId),
     Struct(GenericStructId),
     Enum(GenericEnumId),
 }
@@ -208,6 +224,7 @@ enum FuncMonoKey {
     StructMethod(GenericStructId, usize, Vec<MonoArg>),
     ConcreteStructMethod(StructId, usize, Vec<MonoArg>),
     ExtMethod(GenericExtId, Vec<MonoArg>),
+    IfaceMethod(Type, IfaceId, usize, Vec<MonoArg>),
 }
 
 #[derive(Clone)]
@@ -371,7 +388,9 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
             ..ModScope::default()
         })
         .collect();
+    let from = builtin_from();
     let mut checker = Checker::new();
+    checker.generic_ifaces.push((graph.entry_id, &from));
 
     for scope in &mut scopes {
         scope.visible_types.insert(
@@ -593,7 +612,10 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                         }
                     }
                 }
-                TopItem::Use(_) | TopItem::Func(_) | TopItem::Binding(_) => {}
+                TopItem::Interface(decl) => {
+                    checker.register_iface(mid, &mut scopes[mid.0], decl)?;
+                }
+                TopItem::Extend(_) | TopItem::Use(_) | TopItem::Func(_) | TopItem::Binding(_) => {}
             }
         }
 
@@ -705,7 +727,35 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                 }
             }
         }
+        for (name, concrete) in &mut my_scope.visible_types {
+            if let Some(generic) = my_scope.visible_generic_types.get_mut(name) {
+                let msg = format!("ambiguous type '{name}'; use qualified path or alias");
+                *concrete = Binding::Ambiguous(msg.clone());
+                *generic = Binding::Ambiguous(msg.clone());
+                if let Some(binding) = my_scope.export_types.get_mut(name) {
+                    *binding = Binding::Ambiguous(msg.clone());
+                }
+                if let Some(binding) = my_scope.export_generic_types.get_mut(name) {
+                    *binding = Binding::Ambiguous(msg);
+                }
+            }
+        }
+        if !my_scope.visible_types.contains_key("From") {
+            my_scope
+                .visible_generic_types
+                .entry("From".into())
+                .or_insert(Binding::Unique(GenericTypeTemplate::Interface(
+                    GenericIfaceId(0),
+                )));
+        }
         scopes[mid.0] = my_scope;
+    }
+
+    for module in &graph.modules {
+        validate_decl_bounds(&module.program, module.id, &scopes, &mut checker)?;
+    }
+    for index in 0..checker.iface_decls.len() {
+        checker.populate_iface(IfaceId(index), &scopes, 0)?;
     }
 
     // Pass 0b: Resolve field types inside non-generic structs & enums using each defining module's scope.
@@ -790,6 +840,16 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
 
     // Pass 0c: DFS value-containment cycle check & exact Trit layout computation.
     checker.finalize_pending_layouts()?;
+
+    for &mid in &graph.topo_order {
+        checker.register_impl_declarations(
+            mid,
+            &graph.modules[mid.0].program.items,
+            &struct_decls,
+            &enum_decls,
+            &scopes,
+        )?;
+    }
 
     // Pass 1 (in topological order):
     // Import functions/extensions/globals, register concrete & generic functions/extensions,
@@ -1489,7 +1549,11 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
             0,
         )?;
     }
-    while let Some(job) = checker.mono_worklist.pop_front() {
+    loop {
+        checker.check_pending_impls(&scopes)?;
+        let Some(job) = checker.mono_worklist.pop_front() else {
+            break;
+        };
         checker.check_func_body(
             &scopes[job.mod_id.0],
             &scopes,
@@ -1508,7 +1572,7 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
         .map(|opt| opt.expect("every declared function checked"))
         .collect();
 
-    verify_global_borrow_exclusivity(&funcs, &checker.globals)?;
+    verify_global_borrow_exclusivity(&funcs, &checker.globals, &checker.types)?;
 
     Ok(TypedProgram {
         types: checker.types,
@@ -1744,7 +1808,7 @@ fn is_reserved_type_name(name: &str) -> bool {
 
 fn generic_param_name(p: &GenericParam) -> (&str, Span) {
     match p {
-        GenericParam::Type { name, span } | GenericParam::Const { name, span, .. } => {
+        GenericParam::Type { name, span, .. } | GenericParam::Const { name, span, .. } => {
             (name.as_str(), *span)
         }
     }
@@ -1953,7 +2017,7 @@ fn classify_ext_target<'ast>(
     if recv_tr.single_name() == Some("ptr") {
         return Ok(ExtTargetKey::Ptr);
     }
-    if recv_tr.is_var_ptr || recv_tr.nullable {
+    if recv_tr.is_var || recv_tr.nullable {
         return Err(CompileError::new(
             recv_tr.span,
             "invalid receiver type modifier on extension method",
@@ -1980,6 +2044,12 @@ fn classify_ext_target<'ast>(
     }
     if let Ok(tpl) = resolve_generic_type_path(&recv_tr.path, mid, all_scopes, recv_tr.span) {
         return Ok(match tpl {
+            GenericTypeTemplate::Interface(_) => {
+                return Err(CompileError::new(
+                    recv_tr.span,
+                    "expected a concrete extension receiver",
+                ))
+            }
             GenericTypeTemplate::Struct(gsid) => ExtTargetKey::GenericStruct(gsid),
             GenericTypeTemplate::Enum(geid) => ExtTargetKey::GenericEnum(geid),
         });
@@ -2066,7 +2136,7 @@ fn resolve_const_arg(
     match arg {
         TypeArg::ConstInt(n, _) => Ok(*n),
         TypeArg::Type(tr)
-            if tr.generics.is_empty() && !tr.is_var_ptr && !tr.nullable && tr.path.len() == 1 =>
+            if tr.generics.is_empty() && !tr.is_var && !tr.nullable && tr.path.len() == 1 =>
         {
             subst
                 .consts
@@ -2177,16 +2247,8 @@ fn resolve_type<'ast>(
                 return Err(CompileError::new(*sp, "`ptr<T>` argument must be a type"));
             }
         };
-        let pid = checker
-            .types
-            .intern_ptr(elem_ty, tr.is_var_ptr, tr.nullable);
+        let pid = checker.types.intern_ptr(elem_ty, tr.is_var, tr.nullable);
         return Ok(Type::Ptr(pid));
-    }
-    if tr.is_var_ptr {
-        return Err(CompileError::new(
-            tr.span,
-            "`var` modifier in type position is only valid on `ptr<T>`",
-        ));
     }
     if tr.nullable {
         return Err(CompileError::new(
@@ -2202,7 +2264,7 @@ fn resolve_type<'ast>(
                     format!("type parameter `{name}` cannot accept generic arguments"),
                 ));
             }
-            return Ok(ty);
+            return view_qualified_type(ty, tr, checker);
         }
         if subst.consts.contains_key(name) {
             return Err(CompileError::new(
@@ -2210,6 +2272,12 @@ fn resolve_type<'ast>(
                 format!("const generic parameter `{name}` cannot be used as a type"),
             ));
         }
+    }
+    if tr.is_var && !is_iface_path(tr, cur_mod, all_scopes) {
+        return Err(CompileError::new(
+            tr.span,
+            "`var` modifier requires a pointer or interface view",
+        ));
     }
     if let Some(name @ ("Result" | "list")) = tr.single_name() {
         let arity = if name == "Result" { 2 } else { 1 };
@@ -2308,11 +2376,15 @@ fn resolve_type<'ast>(
                 ),
             ));
         }
-        return Ok(concrete);
+        return view_qualified_type(concrete, tr, checker);
     }
 
     let tpl = resolve_generic_type_path(&tr.path, cur_mod, all_scopes, tr.span)?;
     match tpl {
+        GenericTypeTemplate::Interface(_) => {
+            let id = resolve_iface(tr, cur_mod, all_scopes, checker, subst, depth)?;
+            view_qualified_type(Type::IfaceView(id, false), tr, checker)
+        }
         GenericTypeTemplate::Struct(gsid) => {
             let (def_mod, st_decl) = checker.generic_structs[gsid.0];
             let gen_params = &st_decl.generics;
@@ -2395,7 +2467,7 @@ fn try_resolve_type_partial<'ast>(
 ) -> Option<Type> {
     if tr.generics.is_empty() && tr.path.len() == 1 {
         if let Some(&ty) = subst.types.get(&tr.path[0]) {
-            return (!tr.is_var_ptr && !tr.nullable).then_some(ty);
+            return (!tr.is_var && !tr.nullable).then_some(ty);
         }
     }
     resolve_type(tr, cur_mod, all_scopes, checker, subst, true, 0).ok()
@@ -2421,6 +2493,7 @@ fn build_subst_from_mono<'ast>(
             _ => unreachable!("matched mono arg kinds"),
         }
     }
+    checker.queue_bounds(params, def_mod, &env);
     Ok(env)
 }
 
@@ -2446,7 +2519,7 @@ fn unify_const_arg<'ast>(
             Ok(())
         }
         TypeArg::Type(tr)
-            if tr.generics.is_empty() && !tr.is_var_ptr && !tr.nullable && tr.path.len() == 1 =>
+            if tr.generics.is_empty() && !tr.is_var && !tr.nullable && tr.path.len() == 1 =>
         {
             let name = &tr.path[0];
             let Some(param) = template_params
@@ -2499,7 +2572,7 @@ fn unify_type_ref<'ast>(
             .iter()
             .any(|p| matches!(p, GenericParam::Type { name: pn, .. } if pn == name))
         {
-            if !expected.generics.is_empty() || expected.is_var_ptr || expected.nullable {
+            if !expected.generics.is_empty() || expected.is_var || expected.nullable {
                 return Err(CompileError::new(
                     expected.span,
                     format!("invalid modifiers on generic type parameter `{name}`"),
@@ -2560,9 +2633,9 @@ fn unify_type_ref<'ast>(
         };
         let pdef = checker.types.ptrs[pid.0].clone();
         let compat = if allow_implicit_widen {
-            (pdef.is_var || !expected.is_var_ptr) && (!pdef.nullable || expected.nullable)
+            (pdef.is_var || !expected.is_var) && (!pdef.nullable || expected.nullable)
         } else {
-            pdef.is_var == expected.is_var_ptr && pdef.nullable == expected.nullable
+            pdef.is_var == expected.is_var && pdef.nullable == expected.nullable
         };
         if !compat {
             return Err(CompileError::new(
@@ -2711,126 +2784,21 @@ fn unify_type_ref<'ast>(
         if let Ok(tpl) =
             resolve_generic_type_path(&expected.path, def_mod, all_scopes, expected.span)
         {
-            match (tpl, actual) {
-                (GenericTypeTemplate::Struct(gsid), Type::Struct(sid)) => {
-                    let Some((orig_id, orig_args)) = checker.types.struct_origin(sid) else {
-                        return Err(CompileError::new(
-                            span,
-                            format!(
-                                "expected `{}<...>`, found `{}`",
-                                expected.path.join("."),
-                                checker.types.type_name(actual)
-                            ),
-                        ));
-                    };
-                    if orig_id != gsid.0 || expected.generics.len() != orig_args.len() {
-                        return Err(CompileError::new(
-                            span,
-                            format!(
-                                "type mismatch: expected `{}<...>`, found `{}`",
-                                expected.path.join("."),
-                                checker.types.type_name(actual)
-                            ),
-                        ));
-                    }
-                    let orig_args = orig_args.to_vec();
-                    for (targ, marg) in expected.generics.iter().zip(orig_args) {
-                        match (targ, marg) {
-                            (TypeArg::Type(inner), MonoArg::Type(mty)) => {
-                                unify_type_ref(
-                                    inner,
-                                    mty,
-                                    def_mod,
-                                    all_scopes,
-                                    template_params,
-                                    subst,
-                                    expandable,
-                                    checker,
-                                    false,
-                                    span,
-                                )?;
-                            }
-                            (arg, MonoArg::Const(mc)) => {
-                                unify_const_arg(
-                                    arg,
-                                    mc,
-                                    template_params,
-                                    def_mod,
-                                    all_scopes,
-                                    checker,
-                                    subst,
-                                    span,
-                                )?;
-                            }
-                            _ => {
-                                return Err(CompileError::new(
-                                    span,
-                                    "mismatched generic argument kind",
-                                ));
-                            }
-                        }
-                    }
-                    return Ok(());
+            let (template, origin) = match (tpl, actual) {
+                (GenericTypeTemplate::Struct(t), Type::Struct(id)) => {
+                    (t.0, checker.types.struct_origin(id))
                 }
-                (GenericTypeTemplate::Enum(geid), Type::Enum(eid)) => {
-                    let Some((orig_id, orig_args)) = checker.types.enum_origin(eid) else {
+                (GenericTypeTemplate::Enum(t), Type::Enum(id)) => {
+                    (t.0, checker.types.enum_origin(id))
+                }
+                (GenericTypeTemplate::Interface(t), Type::IfaceView(id, is_var)) => {
+                    if expected.is_var != is_var && !(allow_implicit_widen && is_var) {
                         return Err(CompileError::new(
                             span,
-                            format!(
-                                "expected `{}<...>`, found `{}`",
-                                expected.path.join("."),
-                                checker.types.type_name(actual)
-                            ),
-                        ));
-                    };
-                    if orig_id != geid.0 || expected.generics.len() != orig_args.len() {
-                        return Err(CompileError::new(
-                            span,
-                            format!(
-                                "type mismatch: expected `{}<...>`, found `{}`",
-                                expected.path.join("."),
-                                checker.types.type_name(actual)
-                            ),
+                            "interface view mutability mismatch",
                         ));
                     }
-                    let orig_args = orig_args.to_vec();
-                    for (targ, marg) in expected.generics.iter().zip(orig_args) {
-                        match (targ, marg) {
-                            (TypeArg::Type(inner), MonoArg::Type(mty)) => {
-                                unify_type_ref(
-                                    inner,
-                                    mty,
-                                    def_mod,
-                                    all_scopes,
-                                    template_params,
-                                    subst,
-                                    expandable,
-                                    checker,
-                                    false,
-                                    span,
-                                )?;
-                            }
-                            (arg, MonoArg::Const(mc)) => {
-                                unify_const_arg(
-                                    arg,
-                                    mc,
-                                    template_params,
-                                    def_mod,
-                                    all_scopes,
-                                    checker,
-                                    subst,
-                                    span,
-                                )?;
-                            }
-                            _ => {
-                                return Err(CompileError::new(
-                                    span,
-                                    "mismatched generic argument kind",
-                                ));
-                            }
-                        }
-                    }
-                    return Ok(());
+                    (t.0, checker.types.iface_origin(id))
                 }
                 _ => {
                     return Err(CompileError::new(
@@ -2840,21 +2808,61 @@ fn unify_type_ref<'ast>(
                             expected.path.join("."),
                             checker.types.type_name(actual)
                         ),
-                    ));
+                    ))
+                }
+            };
+            let Some((orig_id, orig_args)) = origin else {
+                return Err(CompileError::new(span, "expected a generic type instance"));
+            };
+            if orig_id != template || expected.generics.len() != orig_args.len() {
+                return Err(CompileError::new(
+                    span,
+                    format!(
+                        "type mismatch: expected `{}`, found `{}`",
+                        expected.path.join("."),
+                        checker.types.type_name(actual)
+                    ),
+                ));
+            }
+            let orig_args = orig_args.to_vec();
+            for (targ, marg) in expected.generics.iter().zip(orig_args) {
+                match (targ, marg) {
+                    (TypeArg::Type(inner), MonoArg::Type(mty)) => {
+                        unify_type_ref(
+                            inner,
+                            mty,
+                            def_mod,
+                            all_scopes,
+                            template_params,
+                            subst,
+                            expandable,
+                            checker,
+                            false,
+                            span,
+                        )?;
+                    }
+                    (arg, MonoArg::Const(mc)) => {
+                        unify_const_arg(
+                            arg,
+                            mc,
+                            template_params,
+                            def_mod,
+                            all_scopes,
+                            checker,
+                            subst,
+                            span,
+                        )?;
+                    }
+                    _ => {
+                        return Err(CompileError::new(span, "mismatched generic argument kind"));
+                    }
                 }
             }
+            return Ok(());
         }
     }
 
-    let concrete = resolve_type(
-        expected,
-        def_mod,
-        all_scopes,
-        checker,
-        &SubstEnv::empty(),
-        true,
-        0,
-    )?;
+    let concrete = resolve_type(expected, def_mod, all_scopes, checker, subst, true, 0)?;
     let ok = if allow_implicit_widen {
         checker.types.can_implicit_widen(actual, concrete)
     } else {
@@ -2880,11 +2888,17 @@ enum VisitState {
 }
 
 struct Checker<'ast> {
+    iface_decls: Vec<(ModuleId, &'ast InterfaceDecl, SubstEnv)>,
+    generic_ifaces: Vec<(ModuleId, &'ast InterfaceDecl)>,
+    iface_mono_cache: HashMap<IfaceMonoKey, IfaceId>,
     types: TypeRegistry,
+    impls: ImplTable<'ast>,
+    global_borrows: Rc<BorrowFacts>,
     globals: Vec<TypedGlobal>,
     funcs: Vec<Option<TypedFunc>>,
     methods: HashMap<(Type, String), FuncSig>,
     static_methods: HashMap<(Type, String), FuncSig>,
+    method_targets: HashMap<FuncId, Type>,
     concrete_struct_decls: HashMap<StructId, (ModuleId, &'ast StructDecl)>,
     concrete_generic_methods: HashMap<(StructId, String), usize>,
     generic_structs: Vec<(ModuleId, &'ast StructDecl)>,
@@ -2906,11 +2920,17 @@ struct Checker<'ast> {
 impl<'ast> Checker<'ast> {
     fn new() -> Self {
         Self {
+            iface_decls: Vec::new(),
+            generic_ifaces: Vec::new(),
+            iface_mono_cache: HashMap::new(),
             types: TypeRegistry::new(),
+            impls: ImplTable::default(),
+            global_borrows: Rc::default(),
             globals: Vec::new(),
             funcs: Vec::new(),
             methods: HashMap::new(),
             static_methods: HashMap::new(),
+            method_targets: HashMap::new(),
             concrete_struct_decls: HashMap::new(),
             concrete_generic_methods: HashMap::new(),
             generic_structs: Vec::new(),
@@ -3201,6 +3221,9 @@ impl<'ast> Checker<'ast> {
         if finalize_widths && self.instantiating_types == 0 {
             self.finalize_pending_layouts()?;
         }
+        if !decl.implements.is_empty() {
+            self.impls.pending_types.push((Type::Struct(sid), span));
+        }
         Ok(sid)
     }
 
@@ -3291,6 +3314,9 @@ impl<'ast> Checker<'ast> {
         inner_res?;
         if finalize_widths && self.instantiating_types == 0 {
             self.finalize_pending_layouts()?;
+        }
+        if !decl.implements.is_empty() {
+            self.impls.pending_types.push((Type::Enum(eid), span));
         }
         Ok(eid)
     }
@@ -3530,6 +3556,9 @@ impl<'ast> Checker<'ast> {
         subst: &SubstEnv,
         depth: usize,
     ) -> Result<FuncSig, CompileError> {
+        let mut method_env = subst.clone();
+        method_env.types.insert("Self".into(), recv_ty);
+        let subst = &method_env;
         let mut params =
             Vec::with_capacity(decl.params.len() + usize::from(decl.self_param.is_some()));
         if let Some(sp) = decl.self_param {
@@ -3573,6 +3602,7 @@ impl<'ast> Checker<'ast> {
             return_type: ret_ty,
         };
         self.funcs.push(None);
+        self.method_targets.insert(id, recv_ty);
         Ok(sig)
     }
 
@@ -3584,6 +3614,7 @@ impl<'ast> Checker<'ast> {
         target: Type,
     ) -> Result<TypedExpr, CompileError> {
         let mut fn_ctx = FnChecker {
+            init: InitState::with_globals(self.global_borrows.clone()),
             checker: self,
             scope,
             all_scopes,
@@ -3591,19 +3622,27 @@ impl<'ast> Checker<'ast> {
             func_scopes: vec![HashMap::new()],
             block_owned_stack: vec![Vec::new()],
             locals: Vec::new(),
-            init: InitState::new(),
             return_type: Type::Unit,
             loop_stack: Vec::new(),
             reachable: true,
             in_global_init: true,
             in_unsafe: false,
             active_borrows: Vec::new(),
+            expr_borrows: Box::default(),
             symbol_prefix: "__global".to_string(),
             subst: SubstEnv::empty(),
             mono_depth: 0,
             local_func_cache: HashMap::new(),
         };
         let checked = fn_ctx.check_expr_ctx(expr, Some(target), true)?;
+        let origins = fn_ctx.expr_origins(&checked);
+        fn_ctx.validate_escape(&origins, 0, expr.span)?;
+        if !origins.is_empty() {
+            let id = VarId(fn_ctx.checker.globals.len());
+            Rc::make_mut(&mut fn_ctx.checker.global_borrows)
+                .var_borrows
+                .insert((id, true), origins);
+        }
         debug_assert!(fn_ctx.locals.is_empty());
         fn_ctx.coerce_to(checked, target, expr.span)
     }
@@ -3620,9 +3659,15 @@ impl<'ast> Checker<'ast> {
         subst: SubstEnv,
         mono_depth: usize,
     ) -> Result<(), CompileError> {
+        let mut subst = subst;
+        if let Some(&ty) = self.method_targets.get(&id) {
+            subst.types.insert("Self".into(), ty);
+        }
+
         let mut func_scopes = outer_funcs.to_vec();
         func_scopes.push(HashMap::new());
         let mut fn_ctx = FnChecker {
+            init: InitState::with_globals(self.global_borrows.clone()),
             checker: self,
             scope,
             all_scopes,
@@ -3630,13 +3675,13 @@ impl<'ast> Checker<'ast> {
             func_scopes,
             block_owned_stack: Vec::new(),
             locals: Vec::new(),
-            init: InitState::new(),
             return_type: sig.return_type,
             loop_stack: Vec::new(),
             reachable: true,
             in_global_init: false,
             in_unsafe: false,
             active_borrows: Vec::new(),
+            expr_borrows: Box::default(),
             symbol_prefix: sig.symbol.clone(),
             subst,
             mono_depth,
@@ -3679,6 +3724,7 @@ impl<'ast> Checker<'ast> {
                     is_move_param,
                 },
             );
+            fn_ctx.register_param_borrows(pid, *pty);
             fn_ctx.init.mark_init(pid);
             param_ids.push(pid);
         }
@@ -3724,6 +3770,7 @@ struct FnChecker<'a, 'ast> {
     in_global_init: bool,
     in_unsafe: bool,
     active_borrows: Vec<ActiveBorrow>,
+    expr_borrows: Box<ExprBorrows>,
     symbol_prefix: String,
     subst: SubstEnv,
     mono_depth: usize,
@@ -3732,6 +3779,7 @@ struct FnChecker<'a, 'ast> {
 
 impl<'a, 'ast> FnChecker<'a, 'ast> {
     fn check_shared_borrow(&self, path: &PlacePath, span: Span) -> Result<(), CompileError> {
+        self.check_live_view_borrows(path, false, span, "read")?;
         for b in &self.active_borrows {
             if b.exclusive && paths_overlap(&b.path, path) {
                 return Err(CompileError::new(
@@ -3752,6 +3800,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         span: Span,
         action: &str,
     ) -> Result<(), CompileError> {
+        self.check_live_view_borrows(path, true, span, action)?;
         for b in &self.active_borrows {
             if paths_overlap(&b.path, path) {
                 return Err(CompileError::new(
@@ -3947,6 +3996,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         for (a, fdef) in args.iter().zip(&vdef.fields) {
             let checked = self.check_expr_consume(a, Some(fdef.ty))?;
             let coerced = self.coerce_to(checked, fdef.ty, a.span)?;
+            self.hold_expr_borrows(&coerced);
             typed_args.push((fdef.offset_trits, coerced));
         }
         Ok(TypedExpr {
@@ -4146,6 +4196,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         }
                     }
                 }
+                self.hold_expr_borrows(&recv_typed);
                 recv_checked_opt = Some(recv_typed);
             }
 
@@ -4185,6 +4236,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                                 reason: "mutable call argument",
                             });
                         }
+                        self.hold_expr_borrows(&typed);
                         checked_explicit.push(typed);
                     }
                     ParamMode::Move => {
@@ -4211,6 +4263,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                                 },
                             ));
                         }
+                        self.hold_expr_borrows(&checked);
                         checked_explicit.push(checked);
                     }
                     ParamMode::Val => {
@@ -4237,6 +4290,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                             }
                             arg_paths.push((idx + arg_offset, false, path));
                         }
+                        self.hold_expr_borrows(&checked);
                         checked_explicit.push(checked);
                     }
                 }
@@ -4349,6 +4403,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
             final_args.push(self.coerce_to(checked, *pty, arg_span)?);
         }
 
+        self.propagate_var_argument_borrows(&sig.params, &final_args, span)?;
         Ok(TypedExpr {
             kind: TypedExprKind::Call {
                 func: sig.id,
@@ -4475,6 +4530,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     .unwrap()
                     .clone();
                 let mut nested = FnChecker {
+                    init: InitState::with_globals(self.checker.global_borrows.clone()),
                     checker: self.checker,
                     scope: self.scope,
                     all_scopes: self.all_scopes,
@@ -4482,13 +4538,13 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     func_scopes: self.func_scopes.clone(),
                     block_owned_stack: Vec::new(),
                     locals: Vec::new(),
-                    init: InitState::new(),
                     return_type: sig.return_type,
                     loop_stack: Vec::new(),
                     reachable: true,
                     in_global_init: false,
                     in_unsafe: false,
                     active_borrows: Vec::new(),
+                    expr_borrows: Box::default(),
                     symbol_prefix: sig.symbol.clone(),
                     subst: self.subst.clone(),
                     mono_depth: self.mono_depth,
@@ -4530,6 +4586,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                             is_move_param,
                         },
                     );
+                    nested.register_param_borrows(pid, *pty);
                     nested.init.mark_init(pid);
                     param_ids.push(pid);
                 }
@@ -4565,7 +4622,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 Err(e) => {
                     self.block_owned_stack.pop();
                     self.func_scopes.pop();
-                    self.local_scopes.pop();
+                    self.pop_borrow_scope();
                     return Err(e);
                 }
             };
@@ -4574,7 +4631,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
 
         let owned_locals = self.block_owned_stack.pop().unwrap_or_default();
         self.func_scopes.pop();
-        self.local_scopes.pop();
+        self.pop_borrow_scope();
         Ok(TypedBlock {
             owned_locals,
             stmts,
@@ -4784,7 +4841,8 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         ))
     }
 
-    fn check_stmt(&mut self, stmt: &Stmt) -> Result<Vec<TypedStmt>, CompileError> {
+    #[inline(never)]
+    fn type_check_stmt(&mut self, stmt: &Stmt) -> Result<Vec<TypedStmt>, CompileError> {
         if self.in_global_init {
             return Err(CompileError::new(
                 stmt_span(stmt),
@@ -5175,15 +5233,29 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     is_borrowed_ptr: true,
                 });
 
+                self.expr_borrows
+                    .var_scope_depth
+                    .insert(var_id, self.local_scopes.len() + 1);
                 let mut entry_init = self.init.clone();
                 let entry_reach = self.reachable;
                 let saved_locals = self.locals.len();
                 entry_init.retain_below(saved_locals);
+                if self.checker.types.contains_iface_view(elem_ty) {
+                    let origins = self.expr_origins(&iter_typed);
+                    Rc::make_mut(&mut entry_init.borrows)
+                        .var_borrows
+                        .insert((var_id, false), origins);
+                }
                 let mut header_init = entry_init.clone();
                 header_init.mark_init(var_id);
 
                 let mut typed_body = None;
                 let mut final_breaks = Vec::new();
+                if *is_var {
+                    if let Some(path) = &lock_path {
+                        self.expr_borrows.iter_sources.insert(var_id, path.root);
+                    }
+                }
                 self.with_borrow_guard(lock_path, *is_var, "for loop", *span, |this| {
                     this.local_scopes.push(HashMap::new());
                     this.local_scopes.last_mut().unwrap().insert(
@@ -5231,13 +5303,14 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         break Ok(());
                     })();
 
-                    this.local_scopes.pop();
+                    this.pop_borrow_scope();
                     res
                 })?;
+                self.expr_borrows.iter_sources.remove(&var_id);
 
                 let mut exit_states = Vec::new();
                 if entry_reach {
-                    let mut s = entry_init;
+                    let mut s = header_init;
                     s.retain_below(saved_locals - 1);
                     exit_states.push(s);
                 }
@@ -5436,6 +5509,11 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                                             format!("use of moved variable '{name}'"),
                                         ));
                                     }
+                                    let path = PlacePath {
+                                        root: (entry.id, false),
+                                        steps: Vec::new(),
+                                    };
+                                    self.check_exclusive_borrow(&path, e.span, "move")?;
                                     if self.reachable {
                                         self.init.mark_moved(entry.id);
                                     }
@@ -5697,6 +5775,9 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
     fn alloc_local(&mut self, bind: &BindingStmt, ty: Type) -> VarId {
         let id = VarId(self.locals.len());
         let is_var = bind.mutability == Mutability::Var;
+        self.expr_borrows
+            .var_scope_depth
+            .insert(id, self.local_scopes.len());
         self.locals.push(TypedVar {
             id,
             name: bind.name.clone(),
@@ -5737,6 +5818,9 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
             ));
         }
         let id = VarId(self.locals.len());
+        self.expr_borrows
+            .var_scope_depth
+            .insert(id, self.local_scopes.len());
         self.locals.push(TypedVar {
             id,
             name: name.to_string(),
@@ -6119,7 +6203,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         }
                         resolve_type(
                             &TypeRef {
-                                is_var_ptr: false,
+                                is_var: false,
                                 nullable: false,
                                 path: enum_path.to_vec(),
                                 generics: generics.clone(),
@@ -6265,6 +6349,12 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                                     ));
                                 }
                                 let bid = self.alloc_pattern_binding(bname, fdef.ty, *bspan)?;
+                                if self.checker.types.contains_iface_view(fdef.ty) {
+                                    let origins = self.expr_origins(&scr);
+                                    Rc::make_mut(&mut self.init.borrows)
+                                        .var_borrows
+                                        .insert((bid, false), origins);
+                                }
                                 if self.checker.types.needs_drop(fdef.ty) {
                                     pat_owned_locals.push(bid);
                                 }
@@ -6284,7 +6374,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 Ok(p) => p,
                 Err(e) => {
                     self.func_scopes.pop();
-                    self.local_scopes.pop();
+                    self.pop_borrow_scope();
                     return Err(e);
                 }
             };
@@ -6330,11 +6420,16 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
             };
 
             self.func_scopes.pop();
-            self.local_scopes.pop();
+            self.pop_borrow_scope();
 
             let (body, arm_res, arm_span) = body_res?;
             if as_expr {
                 let checked = arm_res.as_ref().unwrap();
+                self.validate_escape(
+                    &self.expr_origins(checked),
+                    self.local_scopes.len(),
+                    checked.span,
+                )?;
                 result_ty = Some(match result_ty {
                     None => checked.ty,
                     Some(prev) => self
@@ -6736,18 +6831,39 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         prechecked_first: Option<TypedExpr>,
         span: Span,
     ) -> Result<TypedExpr, CompileError> {
+        let typed_args =
+            self.check_call_args(&sig.params, display_name, arg_exprs, prechecked_first, span)?;
+        Ok(TypedExpr {
+            kind: TypedExprKind::Call {
+                func: sig.id,
+                args: typed_args,
+            },
+            ty: sig.return_type,
+            span,
+        })
+    }
+
+    #[inline(never)]
+    fn check_call_args(
+        &mut self,
+        params: &[(ParamMode, String, Type)],
+        display_name: &str,
+        arg_exprs: &[&Expr],
+        prechecked_first: Option<TypedExpr>,
+        span: Span,
+    ) -> Result<Vec<TypedExpr>, CompileError> {
         if self.in_global_init {
             return Err(CompileError::new(
                 span,
                 "function calls are not allowed in global initializers",
             ));
         }
-        if sig.params.len() != arg_exprs.len() {
+        if params.len() != arg_exprs.len() {
             return Err(CompileError::new(
                 span,
                 format!(
                     "callable '{display_name}' expects {} arguments, found {}",
-                    sig.params.len(),
+                    params.len(),
                     arg_exprs.len()
                 ),
             ));
@@ -6759,7 +6875,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         let saved_borrows = self.active_borrows.len();
 
         let args_res: Result<(), CompileError> = (|| {
-            for (idx, (arg, (pmode, _, pty))) in arg_exprs.iter().zip(&sig.params).enumerate() {
+            for (idx, (arg, (pmode, _, pty))) in arg_exprs.iter().zip(params).enumerate() {
                 match pmode {
                     ParamMode::Var => {
                         let (path_opt, typed) = if idx == 0 {
@@ -6790,6 +6906,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                                 reason: "mutable call argument",
                             });
                         }
+                        self.hold_expr_borrows(&typed);
                         typed_args.push(typed);
                     }
                     ParamMode::Move => {
@@ -6814,6 +6931,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                                 },
                             ));
                         }
+                        self.hold_expr_borrows(&checked);
                         typed_args.push(self.coerce_to(checked, *pty, arg.span)?);
                     }
                     ParamMode::Val => {
@@ -6842,6 +6960,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                             }
                             arg_paths.push((idx, false, *pty, path));
                         }
+                        self.hold_expr_borrows(&checked);
                         typed_args.push(self.coerce_to(checked, *pty, arg.span)?);
                     }
                 }
@@ -6865,12 +6984,106 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
             }
         }
 
+        self.propagate_var_argument_borrows(params, &typed_args, span)?;
+        Ok(typed_args)
+    }
+
+    #[inline(never)]
+    fn check_iface_call(
+        &mut self,
+        receiver: TypedExpr,
+        iface_id: crate::types::IfaceId,
+        is_var: bool,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<TypedExpr, CompileError> {
+        let iface = &self.checker.types.ifaces[iface_id.0];
+        let (method_idx, method) = iface
+            .methods
+            .iter()
+            .enumerate()
+            .find(|(_, m)| m.name == name)
+            .ok_or_else(|| {
+                CompileError::new(
+                    span,
+                    format!("interface '{}' has no method '{name}'", iface.name),
+                )
+            })?;
+        match method.self_mode {
+            Some(SelfParam::Val) => {}
+            Some(SelfParam::Var) if is_var => {}
+            Some(SelfParam::Var) => {
+                return Err(CompileError::new(
+                    span,
+                    "var self method requires a mutable interface view",
+                ))
+            }
+            _ => {
+                return Err(CompileError::new(
+                    span,
+                    "method cannot be called through an interface view",
+                ))
+            }
+        }
+        let params: Vec<_> = method
+            .params
+            .iter()
+            .map(|&(mode, ty)| (mode, String::new(), ty))
+            .collect();
+        let ty = method.return_type;
+        let arg_exprs = args.iter().collect::<Vec<_>>();
+        self.hold_expr_borrows(&receiver);
+        let args = self.check_call_args(&params, name, &arg_exprs, None, span)?;
         Ok(TypedExpr {
-            kind: TypedExprKind::Call {
-                func: sig.id,
-                args: typed_args,
+            kind: TypedExprKind::IfaceCall {
+                receiver: Box::new(receiver),
+                iface_id,
+                method_idx,
+                args,
             },
-            ty: sig.return_type,
+            ty,
+            span,
+        })
+    }
+
+    #[inline(never)]
+    fn check_iface_cast(
+        &mut self,
+        inner: TypedExpr,
+        iface_id: crate::types::IfaceId,
+        is_var: bool,
+        span: Span,
+    ) -> Result<TypedExpr, CompileError> {
+        let ty = Type::IfaceView(iface_id, is_var);
+        if matches!(inner.ty, Type::IfaceView(..)) {
+            return self.coerce_to(inner, ty, span);
+        }
+        if is_var {
+            self.validate_mutable_lvalue_from_typed(&inner)?;
+        } else if let Some(path) = self.extract_path_from_typed_expr(&inner) {
+            self.check_shared_borrow(&path, span)?;
+        }
+        let methods = self.checker.require_iface_impl(
+            inner.ty,
+            iface_id,
+            ModuleId(self.scope.mod_id),
+            self.all_scopes,
+            self.mono_depth,
+            span,
+        )?;
+        let vtable_id = self.checker.types.intern_vtable(
+            inner.ty,
+            iface_id,
+            methods.iter().map(|m| m.id.0).collect(),
+        );
+        Ok(TypedExpr {
+            kind: TypedExprKind::MakeIfaceView {
+                expr: Box::new(inner),
+                vtable_id,
+                is_var,
+            },
+            ty,
             span,
         })
     }
@@ -6977,6 +7190,22 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         } else {
             self.check_expr(recv_expr, None)?
         };
+        if let Type::IfaceView(iface_id, is_var) = recv_typed.ty {
+            if !generics.is_empty() || is_infix {
+                return Err(CompileError::new(
+                    span,
+                    "invalid interface method invocation",
+                ));
+            }
+            return self.check_iface_call(
+                recv_typed,
+                iface_id,
+                is_var,
+                method,
+                explicit_args,
+                span,
+            );
+        }
         if recv_typed.ty == Type::String {
             let builtin = match method {
                 "len" => Some((StringOp::Len, Type::I27, None)),
@@ -7088,6 +7317,37 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
             }
         }
 
+        if let Some(result) = self.call_generic_iface_method(
+            recv_typed.ty,
+            method,
+            Some((recv_expr, &recv_typed)),
+            explicit_args,
+            generics,
+            hint,
+            span,
+        )? {
+            return Ok(result);
+        }
+        if let Some(sig) = self.checker.find_impl_method(
+            recv_typed.ty,
+            method,
+            false,
+            ModuleId(self.scope.mod_id),
+            self.all_scopes,
+            self.mono_depth,
+            span,
+        )? {
+            if !generics.is_empty() || (is_infix && explicit_args.len() != 1) {
+                return Err(CompileError::new(
+                    span,
+                    format!("invalid arguments to interface method '{method}'"),
+                ));
+            }
+            let mut args = vec![recv_expr];
+            args.extend(explicit_args);
+            return self.check_call_with_args(&sig, method, &args, Some(recv_typed), span);
+        }
+
         if let Some(inherent) = self
             .checker
             .methods
@@ -7171,7 +7431,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     let mono_depth = self.mono_depth;
                     let arg_refs: Vec<&Expr> = explicit_args.iter().collect();
                     let dummy_recv_tr = TypeRef {
-                        is_var_ptr: false,
+                        is_var: false,
                         nullable: false,
                         path: vec![st_decl.name.clone()],
                         generics: Vec::new(),
@@ -7248,7 +7508,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     let mono_depth = self.mono_depth;
                     let arg_refs: Vec<&Expr> = explicit_args.iter().collect();
                     let dummy_recv_tr = TypeRef {
-                        is_var_ptr: false,
+                        is_var: false,
                         nullable: false,
                         path: vec![st_decl.name.clone()],
                         generics: st_decl
@@ -7257,7 +7517,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                             .map(|gp| {
                                 let (gn, gs) = generic_param_name(gp);
                                 TypeArg::Type(TypeRef {
-                                    is_var_ptr: false,
+                                    is_var: false,
                                     nullable: false,
                                     path: vec![gn.to_string()],
                                     generics: Vec::new(),
@@ -7926,7 +8186,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
             Some(ExprKind::GenericInst { target, generics }) if matches!(&target.kind,ExprKind::Ident(n) if n=="Result") => {
                 resolve_type(
                     &TypeRef {
-                        is_var_ptr: false,
+                        is_var: false,
                         nullable: false,
                         path: vec!["Result".into()],
                         generics: generics.clone(),
@@ -7978,7 +8238,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         }))
     }
 
-    fn check_expr_ctx_inner(
+    fn type_check_expr(
         &mut self,
         expr: &Expr,
         hint: Option<Type>,
@@ -8009,13 +8269,42 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     .types
                     .result_types(result_enum)
                     .ok_or_else(|| err("expected Result operand for '?'"))?;
-                if fn_err != err_ty {
-                    return Err(err("error types must match for '?'"));
-                }
+                let convert_err = if fn_err == err_ty {
+                    None
+                } else {
+                    let iface = self.checker.instantiate_iface(
+                        GenericIfaceId(0),
+                        vec![MonoArg::Type(err_ty)],
+                        self.all_scopes,
+                        self.mono_depth,
+                        expr.span,
+                    )?;
+                    let methods = self
+                        .checker
+                        .require_iface_impl(
+                            fn_err,
+                            iface,
+                            ModuleId(self.scope.mod_id),
+                            self.all_scopes,
+                            self.mono_depth,
+                            expr.span,
+                        )
+                        .map_err(|e| {
+                            CompileError::new(
+                                expr.span,
+                                format!(
+                                    "error types must match for '?' or implement From: {}",
+                                    e.message
+                                ),
+                            )
+                        })?;
+                    Some(methods[0].id)
+                };
                 Ok(TypedExpr {
                     kind: TypedExprKind::Try {
                         expr: Box::new(value),
                         result_enum,
+                        convert_err,
                         ok_ty,
                         err_ty,
                     },
@@ -8307,7 +8596,14 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     };
                     let owned_locals = self.block_owned_stack.pop().unwrap_or_default();
                     self.func_scopes.pop();
-                    self.local_scopes.pop();
+                    self.pop_borrow_scope();
+                    if let Some(value) = &val_opt {
+                        self.validate_escape(
+                            &self.expr_origins(value),
+                            self.local_scopes.len(),
+                            value.span,
+                        )?;
+                    }
                     Ok((
                         TypedBlock {
                             owned_locals,
@@ -8343,7 +8639,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         if !self.has_value(&tpath[0]) {
                             let recv_ty = resolve_type(
                                 &TypeRef {
-                                    is_var_ptr: false,
+                                    is_var: false,
                                     nullable: false,
                                     path: tpath.clone(),
                                     generics: gen_args.clone(),
@@ -8673,6 +8969,9 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 )?;
                 let inner_typed = self.check_expr(inner, None)?;
                 let from_ty = inner_typed.ty;
+                if let (CastKind::As, Type::IfaceView(id, is_var)) = (kind, tgt) {
+                    return self.check_iface_cast(inner_typed, id, is_var, expr.span);
+                }
                 if *kind == CastKind::To
                     && tgt == Type::String
                     && (from_ty.is_int() || from_ty == Type::Bool)
@@ -8813,6 +9112,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                             "vector literal elements cannot have type `unit`",
                         ));
                     }
+                    self.hold_expr_borrows(&ce);
                     checked.push(ce);
                 }
                 let target_elem =
@@ -9112,7 +9412,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         if len == 0 {
             self.block_owned_stack.pop();
             self.func_scopes.pop();
-            self.local_scopes.pop();
+            self.pop_borrow_scope();
             return Err(CompileError::new(
                 block.span,
                 "expression block cannot be empty",
@@ -9121,7 +9421,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         if self.in_global_init && len > 1 {
             self.block_owned_stack.pop();
             self.func_scopes.pop();
-            self.local_scopes.pop();
+            self.pop_borrow_scope();
             return Err(CompileError::new(
                 block.span,
                 "statements are not allowed inside global initializer expressions",
@@ -9133,7 +9433,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 Err(e) => {
                     self.block_owned_stack.pop();
                     self.func_scopes.pop();
-                    self.local_scopes.pop();
+                    self.pop_borrow_scope();
                     return Err(e);
                 }
             };
@@ -9145,14 +9445,14 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 Err(e) => {
                     self.block_owned_stack.pop();
                     self.func_scopes.pop();
-                    self.local_scopes.pop();
+                    self.pop_borrow_scope();
                     return Err(e);
                 }
             },
             other => {
                 self.block_owned_stack.pop();
                 self.func_scopes.pop();
-                self.local_scopes.pop();
+                self.pop_borrow_scope();
                 let _ = other;
                 return Err(CompileError::new(
                     block.span,
@@ -9162,7 +9462,12 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         };
         let owned_locals = self.block_owned_stack.pop().unwrap_or_default();
         self.func_scopes.pop();
-        self.local_scopes.pop();
+        self.pop_borrow_scope();
+        self.validate_escape(
+            &self.expr_origins(&val_expr),
+            self.local_scopes.len(),
+            val_expr.span,
+        )?;
         Ok((
             TypedBlock {
                 owned_locals,
@@ -9228,6 +9533,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     let checked = self.check_expr_consume(fexpr, Some(fdef.ty))?;
                     let coerced = self.coerce_to(checked, fdef.ty, fexpr.span)?;
                     provided.insert(fname.as_str(), fdef.offset_trits);
+                    self.hold_expr_borrows(&coerced);
                     typed_fields.push((fdef.offset_trits, coerced));
                 }
                 for fdef in &sdef.fields {
@@ -9343,6 +9649,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     true,
                     *fspan,
                 )?;
+                self.hold_expr_borrows(&checked);
                 raw_checked.push((fname.as_str(), checked, fexpr.span));
             }
             for fdecl in &st_decl.fields {
@@ -9409,6 +9716,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     .find(|f| f.name == fname)
                     .expect("checked field");
                 let coerced = self.coerce_to(checked, fdef.ty, fspan)?;
+                self.hold_expr_borrows(&coerced);
                 typed_fields.push((fdef.offset_trits, coerced));
             }
             return Ok(TypedExpr {
@@ -9423,7 +9731,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
 
         let st_ty = resolve_type(
             &TypeRef {
-                is_var_ptr: false,
+                is_var: false,
                 nullable: false,
                 path: type_path.to_vec(),
                 generics: generics.to_vec(),
@@ -9475,6 +9783,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
             let checked = self.check_expr_consume(fexpr, Some(fdef.ty))?;
             let coerced = self.coerce_to(checked, fdef.ty, fexpr.span)?;
             provided.insert(fname.as_str(), fdef.offset_trits);
+            self.hold_expr_borrows(&coerced);
             typed_fields.push((fdef.offset_trits, coerced));
         }
         for fdef in &sdef.fields {
@@ -9524,7 +9833,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 }
                 let list_ty = resolve_type(
                     &TypeRef {
-                        is_var_ptr: false,
+                        is_var: false,
                         nullable: false,
                         path: vec!["list".into()],
                         generics: gen_args.clone(),
@@ -9590,7 +9899,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 if !self.has_value(&tpath[0]) {
                     let recv_ty = resolve_type(
                         &TypeRef {
-                            is_var_ptr: false,
+                            is_var: false,
                             nullable: false,
                             path: tpath.clone(),
                             generics: gen_args.clone(),
@@ -9604,6 +9913,29 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         self.mono_depth,
                     )?;
                     let tname = tpath.join(".");
+                    if let Some(result) = self.call_generic_iface_method(
+                        recv_ty, member, None, args, generics, hint, span,
+                    )? {
+                        return Ok(result);
+                    }
+                    if let Some(sig) = self.checker.find_impl_method(
+                        recv_ty,
+                        member,
+                        true,
+                        ModuleId(self.scope.mod_id),
+                        self.all_scopes,
+                        self.mono_depth,
+                        span,
+                    )? {
+                        if !generics.is_empty() {
+                            return Err(CompileError::new(
+                                span,
+                                format!("associated function '{member}' is not generic"),
+                            ));
+                        }
+                        let args = args.iter().collect::<Vec<_>>();
+                        return self.check_call_with_args(&sig, member, &args, None, span);
+                    }
                     if let Type::Struct(sid) = recv_ty {
                         if let Some((gsid_idx, struct_args_ref)) =
                             self.checker.types.struct_origin(sid)
@@ -9742,14 +10074,45 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     });
                 }
 
-                if let Ok(recv_ty) = resolve_type_path(
-                    &tpath,
-                    ModuleId(self.scope.mod_id),
-                    self.all_scopes,
-                    true,
-                    span,
-                ) {
+                let recv_ty = if tpath.len() == 1 {
+                    self.subst.types.get(&tpath[0]).copied()
+                } else {
+                    None
+                };
+                if let Some(recv_ty) = recv_ty.or_else(|| {
+                    resolve_type_path(
+                        &tpath,
+                        ModuleId(self.scope.mod_id),
+                        self.all_scopes,
+                        true,
+                        span,
+                    )
+                    .ok()
+                }) {
                     let tname = tpath.join(".");
+                    if let Some(result) = self.call_generic_iface_method(
+                        recv_ty, member, None, args, generics, hint, span,
+                    )? {
+                        return Ok(result);
+                    }
+                    if let Some(sig) = self.checker.find_impl_method(
+                        recv_ty,
+                        member,
+                        true,
+                        ModuleId(self.scope.mod_id),
+                        self.all_scopes,
+                        self.mono_depth,
+                        span,
+                    )? {
+                        if !generics.is_empty() {
+                            return Err(CompileError::new(
+                                span,
+                                format!("associated function '{member}' is not generic"),
+                            ));
+                        }
+                        let args = args.iter().collect::<Vec<_>>();
+                        return self.check_call_with_args(&sig, member, &args, None, span);
+                    }
                     if let Some(sig) = self
                         .checker
                         .static_methods
@@ -9850,6 +10213,12 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 ) {
                     let tname = tpath.join(".");
                     match tpl {
+                        GenericTypeTemplate::Interface(_) => {
+                            return Err(CompileError::new(
+                                span,
+                                "associated functions require a concrete implementing type",
+                            ))
+                        }
                         GenericTypeTemplate::Struct(gsid) => {
                             let (def_mod, st_decl) = self.checker.generic_structs[gsid.0];
                             let Some((m_idx, mdecl)) = st_decl
@@ -10008,6 +10377,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                                     true,
                                     a.span,
                                 )?;
+                                self.hold_expr_borrows(&checked);
                                 raw_checked.push((checked, a.span));
                             }
                             for (k, v) in trial_subst.types {
@@ -10057,6 +10427,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                                 raw_checked.into_iter().zip(&vdef.fields)
                             {
                                 let coerced = self.coerce_to(checked, fdef.ty, aspan)?;
+                                self.hold_expr_borrows(&coerced);
                                 typed_args.push((fdef.offset_trits, coerced));
                             }
                             return Ok(TypedExpr {
@@ -10889,6 +11260,7 @@ fn stmt_span(stmt: &Stmt) -> Span {
 
 #[derive(Default)]
 struct FuncGlobalSummary {
+    iface_calls: Vec<(crate::types::IfaceId, usize)>,
     direct_reads: HashSet<VarId>,
     direct_writes: HashSet<VarId>,
     direct_callees: HashSet<FuncId>,
@@ -10966,7 +11338,25 @@ fn collect_expr_globals(expr: &TypedExpr, funcs: &[TypedFunc], out: &mut FuncGlo
                 collect_expr_globals(v, funcs, out);
             }
         }
-        TypedExprKind::Try { expr: base, .. }
+        TypedExprKind::Try {
+            expr, convert_err, ..
+        } => {
+            out.direct_callees.extend(convert_err);
+            collect_expr_globals(expr, funcs, out);
+        }
+        TypedExprKind::IfaceCall {
+            receiver,
+            iface_id,
+            method_idx,
+            args,
+        } => {
+            out.iface_calls.push((*iface_id, *method_idx));
+            collect_expr_globals(receiver, funcs, out);
+            for arg in args {
+                collect_expr_globals(arg, funcs, out);
+            }
+        }
+        TypedExprKind::MakeIfaceView { expr: base, .. }
         | TypedExprKind::FieldAccess { base, .. }
         | TypedExprKind::Unary { expr: base, .. }
         | TypedExprKind::Cast { expr: base, .. }
@@ -11166,12 +11556,22 @@ fn collect_block_globals(block: &TypedBlock, funcs: &[TypedFunc], out: &mut Func
 fn verify_global_borrow_exclusivity(
     funcs: &[TypedFunc],
     globals: &[TypedGlobal],
+    types: &TypeRegistry,
 ) -> Result<(), CompileError> {
     let n = funcs.len();
     let mut summaries: Vec<FuncGlobalSummary> = Vec::with_capacity(n);
     for f in funcs {
         let mut s = FuncGlobalSummary::default();
         collect_block_globals(&f.body, funcs, &mut s);
+        for (iface, slot) in &s.iface_calls {
+            s.direct_callees.extend(
+                types
+                    .vtables
+                    .iter()
+                    .filter(|v| v.iface_id == *iface)
+                    .map(|v| FuncId(v.methods[*slot])),
+            );
+        }
         summaries.push(s);
     }
 

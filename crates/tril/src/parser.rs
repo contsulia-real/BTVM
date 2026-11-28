@@ -115,7 +115,15 @@ impl Parser {
                     items.push(TopItem::Struct(self.parse_struct(is_pub, pub_span)?))
                 }
                 TokenKind::Kw(Kw::Enum) => {
-                    items.push(TopItem::Enum(self.parse_enum(is_pub, pub_span)?))
+                    let (decl, methods) = self.parse_enum(is_pub, pub_span)?;
+                    items.push(TopItem::Enum(decl));
+                    items.extend(methods.into_iter().map(TopItem::Func));
+                }
+                TokenKind::Kw(Kw::Interface) => {
+                    items.push(TopItem::Interface(self.parse_interface(is_pub, pub_span)?))
+                }
+                TokenKind::Kw(Kw::Extend) => {
+                    items.push(TopItem::Extend(self.parse_extend(is_pub, pub_span)?))
                 }
                 TokenKind::Kw(Kw::Func) => {
                     items.push(TopItem::Func(self.parse_func(true, is_pub, pub_span)?))
@@ -127,7 +135,7 @@ impl Parser {
                 _ => {
                     return Err(CompileError::new(
                         self.peek().span,
-                        "expected top-level `use`, `struct`, `enum`, `func`, `val`, or `var` declaration",
+                        "expected top-level `use`, `struct`, `enum`, `interface`, `extend`, `func`, `val`, or `var` declaration",
                     ));
                 }
             }
@@ -231,15 +239,9 @@ impl Parser {
 
     fn parse_type(&mut self) -> Result<TypeRef, CompileError> {
         let mut start_span_opt: Option<Span> = None;
-        let is_var_ptr = if self.peek().kind == TokenKind::Kw(Kw::Var) {
+        let is_var = if self.peek().kind == TokenKind::Kw(Kw::Var) {
             let vtok = self.advance();
             start_span_opt = Some(vtok.span);
-            if !matches!(&self.peek().kind, TokenKind::Ident(s) if s == "ptr") {
-                return Err(CompileError::new(
-                    self.peek().span,
-                    "`var` in type position is only valid as `var ptr<T>`",
-                ));
-            }
             true
         } else {
             false
@@ -249,7 +251,7 @@ impl Parser {
         let mut path = vec![first];
         let mut end_span = first_span;
         while self.peek().kind == TokenKind::Dot {
-            if is_var_ptr {
+            if is_var && path[0] == "ptr" {
                 return Err(CompileError::new(
                     self.peek().span,
                     "`var ptr<T>` cannot have module path qualifiers after `ptr`",
@@ -281,7 +283,7 @@ impl Parser {
             false
         };
         Ok(TypeRef {
-            is_var_ptr,
+            is_var,
             path,
             generics,
             nullable,
@@ -369,8 +371,22 @@ impl Parser {
                     });
                 }
                 _ => {
-                    let (name, span) = self.expect_ident("expected generic parameter name")?;
-                    params.push(GenericParam::Type { name, span });
+                    let (name, mut span) = self.expect_ident("expected generic parameter name")?;
+                    let mut bounds = Vec::new();
+                    if self.peek().kind == TokenKind::Colon {
+                        self.advance();
+                        loop {
+                            let bound = self.parse_type()?;
+                            span = span.merge(bound.span);
+                            bounds.push(bound);
+                            if self.peek().kind == TokenKind::Plus {
+                                self.advance();
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                    params.push(GenericParam::Type { name, bounds, span });
                 }
             }
             if self.peek().kind == TokenKind::Comma {
@@ -382,6 +398,22 @@ impl Parser {
                 ));
             }
         }
+    }
+
+    fn parse_implements_list(&mut self) -> Result<Vec<TypeRef>, CompileError> {
+        let mut implements = Vec::new();
+        if self.peek().kind == TokenKind::Colon {
+            self.advance();
+            loop {
+                implements.push(self.parse_type()?);
+                if self.peek().kind == TokenKind::Plus {
+                    self.advance();
+                    continue;
+                }
+                break;
+            }
+        }
+        Ok(implements)
     }
 
     fn parse_struct(
@@ -397,6 +429,7 @@ impl Parser {
         } else {
             Vec::new()
         };
+        let implements = self.parse_implements_list()?;
         self.skip_newlines();
         let open = self.expect(TokenKind::LBrace, "expected '{' after struct name")?;
         let mut fields = Vec::new();
@@ -409,6 +442,7 @@ impl Parser {
                     is_pub,
                     name,
                     generics,
+                    implements,
                     fields,
                     methods,
                     span: start.merge(close.span),
@@ -447,7 +481,7 @@ impl Parser {
         &mut self,
         is_pub: bool,
         pub_span: Option<Span>,
-    ) -> Result<EnumDecl, CompileError> {
+    ) -> Result<(EnumDecl, Vec<FuncDecl>), CompileError> {
         let en_tok = self.expect(TokenKind::Kw(Kw::Enum), "expected 'enum'")?;
         let start = pub_span.map_or(en_tok.span, |s| s.merge(en_tok.span));
         let (name, _) = self.expect_ident("expected enum name")?;
@@ -456,21 +490,58 @@ impl Parser {
         } else {
             Vec::new()
         };
+        let implements = self.parse_implements_list()?;
         self.skip_newlines();
         let open = self.expect(TokenKind::LBrace, "expected '{' after enum name")?;
         let mut variants = Vec::new();
+        let mut methods = Vec::new();
         self.skip_newlines();
         loop {
             match self.peek().kind {
                 TokenKind::RBrace => {
                     let close = self.advance();
-                    return Ok(EnumDecl {
-                        is_pub,
-                        name,
-                        generics,
-                        variants,
-                        span: start.merge(close.span),
+                    return Ok((
+                        EnumDecl {
+                            is_pub,
+                            name,
+                            generics,
+                            implements,
+                            variants,
+                            span: start.merge(close.span),
+                        },
+                        methods,
+                    ));
+                }
+                TokenKind::Kw(Kw::Func | Kw::Pub) => {
+                    let vis =
+                        (self.peek().kind == TokenKind::Kw(Kw::Pub)).then(|| self.advance().span);
+                    let mut method = self.parse_func(false, vis.is_some(), vis)?;
+                    // Enum methods share the existing receiver-method registration and dispatch path.
+                    let args = generics
+                        .iter()
+                        .map(|p| {
+                            let (name, span) = match p {
+                                GenericParam::Type { name, span, .. }
+                                | GenericParam::Const { name, span, .. } => (name, *span),
+                            };
+                            TypeArg::Type(TypeRef {
+                                is_var: false,
+                                path: vec![name.clone()],
+                                generics: Vec::new(),
+                                nullable: false,
+                                span,
+                            })
+                        })
+                        .collect();
+                    method.receiver = Some(TypeRef {
+                        is_var: false,
+                        path: vec![name.clone()],
+                        generics: args,
+                        nullable: false,
+                        span: start,
                     });
+                    method.generics.splice(..0, generics.iter().cloned());
+                    methods.push(method);
                 }
                 TokenKind::Eof => {
                     return Err(CompileError::new(open.span, "unclosed 'enum' declaration"));
@@ -566,7 +637,7 @@ impl Parser {
             let mut combined = leading_generics;
             combined.extend(trailing);
             let recv_ty = TypeRef {
-                is_var_ptr: false,
+                is_var: false,
                 path: segs,
                 generics: recv_generics,
                 nullable: false,
@@ -583,7 +654,7 @@ impl Parser {
             let mut combined = leading_generics;
             combined.extend(trailing);
             let recv_ty = TypeRef {
-                is_var_ptr: false,
+                is_var: false,
                 path: segs,
                 generics: Vec::new(),
                 nullable: false,
@@ -607,6 +678,26 @@ impl Parser {
             };
             (None, segs.pop().unwrap(), trailing)
         };
+        let (self_param, params, return_type) = self.parse_signature_tail()?;
+        self.skip_newlines();
+        let body = self.parse_block()?;
+        let span = start_span.merge(body.span);
+        Ok(FuncDecl {
+            is_pub,
+            generics,
+            self_param,
+            name,
+            receiver,
+            params,
+            return_type,
+            body,
+            span,
+        })
+    }
+
+    fn parse_signature_tail(
+        &mut self,
+    ) -> Result<(Option<SelfParam>, Vec<Param>, TypeRef), CompileError> {
         self.expect(TokenKind::LParen, "expected '(' after function name")?;
         let mut self_param = None;
         match &self.peek().kind {
@@ -702,20 +793,107 @@ impl Parser {
         self.expect(TokenKind::RParen, "expected ')' after parameters")?;
         self.expect(TokenKind::Arrow, "expected '->' before return type")?;
         let return_type = self.parse_type()?;
+        Ok((self_param, params, return_type))
+    }
+
+    fn parse_interface(
+        &mut self,
+        is_pub: bool,
+        pub_span: Option<Span>,
+    ) -> Result<InterfaceDecl, CompileError> {
+        let iface_tok = self.expect(TokenKind::Kw(Kw::Interface), "expected 'interface'")?;
+        let start = pub_span.map_or(iface_tok.span, |s| s.merge(iface_tok.span));
+        let (name, _) = self.expect_ident("expected interface name")?;
+        let generics = if self.peek().kind == TokenKind::Lt {
+            self.parse_generic_params()?
+        } else {
+            Vec::new()
+        };
         self.skip_newlines();
-        let body = self.parse_block()?;
-        let span = start_span.merge(body.span);
-        Ok(FuncDecl {
-            is_pub,
-            generics,
-            self_param,
-            name,
-            receiver,
-            params,
-            return_type,
-            body,
-            span,
-        })
+        let open = self.expect(TokenKind::LBrace, "expected '{' after interface name")?;
+        let mut methods = Vec::new();
+        self.skip_newlines();
+        loop {
+            if self.peek().kind == TokenKind::RBrace {
+                let close = self.advance();
+                return Ok(InterfaceDecl {
+                    is_pub,
+                    name,
+                    generics,
+                    methods,
+                    span: start.merge(close.span),
+                });
+            }
+            if self.peek().kind == TokenKind::Eof {
+                return Err(CompileError::new(
+                    open.span,
+                    "unclosed 'interface' declaration",
+                ));
+            }
+            let fn_tok = self.expect(
+                TokenKind::Kw(Kw::Func),
+                "expected method signature (`func`) in interface",
+            )?;
+            let (mname, _) = self.expect_ident("expected interface method name")?;
+            let mgenerics = if self.peek().kind == TokenKind::Lt {
+                self.parse_generic_params()?
+            } else {
+                Vec::new()
+            };
+            let (self_param, params, return_type) = self.parse_signature_tail()?;
+            let mspan = fn_tok.span.merge(return_type.span);
+            methods.push(InterfaceMethodSig {
+                name: mname,
+                generics: mgenerics,
+                self_param,
+                params,
+                return_type,
+                span: mspan,
+            });
+            self.consume_braced_sep("interface methods on the same line must be separated by ','")?;
+        }
+    }
+
+    fn parse_extend(
+        &mut self,
+        is_pub: bool,
+        pub_span: Option<Span>,
+    ) -> Result<ExtendDecl, CompileError> {
+        let ext_tok = self.expect(TokenKind::Kw(Kw::Extend), "expected 'extend'")?;
+        let start = pub_span.map_or(ext_tok.span, |s| s.merge(ext_tok.span));
+        let generics = if self.peek().kind == TokenKind::Lt {
+            self.parse_generic_params()?
+        } else {
+            Vec::new()
+        };
+        let target = self.parse_type()?;
+        self.expect(
+            TokenKind::Colon,
+            "expected ':' before interface in `extend`",
+        )?;
+        let iface = self.parse_type()?;
+        self.skip_newlines();
+        let open = self.expect(TokenKind::LBrace, "expected '{' after `extend` header")?;
+        let mut methods = Vec::new();
+        self.skip_newlines();
+        loop {
+            if self.peek().kind == TokenKind::RBrace {
+                let close = self.advance();
+                return Ok(ExtendDecl {
+                    is_pub,
+                    generics,
+                    target,
+                    iface,
+                    methods,
+                    span: start.merge(close.span),
+                });
+            }
+            if self.peek().kind == TokenKind::Eof {
+                return Err(CompileError::new(open.span, "unclosed 'extend' block"));
+            }
+            methods.push(self.parse_func(false, is_pub, None)?);
+            self.skip_newlines();
+        }
     }
 
     fn parse_binding(
@@ -2312,5 +2490,32 @@ mod tests {
         assert_eq!(prog.items.len(), 7);
         assert!(parse(tokenize("struct Empty<> { val x: i27 }").unwrap()).is_err());
         assert!(parse(tokenize("func<T> bad(x: T) -> T { return x }").unwrap()).is_err());
+    }
+
+    #[test]
+    fn parses_interfaces_extends_bounds_and_var_views() {
+        let src = "
+            pub interface Drawable {
+                func draw(self) -> i27
+                func shift(var self, dx: i27) -> unit
+            }
+            pub interface Mapper<T> {
+                func map(self, v: T) -> T
+            }
+            pub struct Rect: Drawable {
+                pub val id: i27
+                func draw(self) -> i27 { return self.id }
+                func shift(var self, dx: i27) -> unit { return }
+            }
+            pub extend<T: Drawable> Box<T>: Mapper<i27> {
+                func map(self, v: i27) -> i27 { return v }
+            }
+            func render<T: Drawable + Mapper<i27>>(x: T, d: Drawable, mut_d: var Drawable) -> i27 {
+                val casted = x as var Drawable
+                return casted.draw()
+            }
+        ";
+        let prog = parse(tokenize(src).unwrap()).unwrap();
+        assert_eq!(prog.items.len(), 5);
     }
 }
