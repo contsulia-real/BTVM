@@ -1,0 +1,34 @@
+use std.io.println
+
+struct VecReport: Display {
+    val label: string
+    val sum: i27
+    val dot: i27
+    val masked_sum: i27
+
+    func fmt(self) -> string {
+        val s0 = self.label.concat(":sum=").concat(self.sum to string)
+        val s1 = s0.concat(",dot=").concat(self.dot to string)
+        return s1.concat(",masked=").concat(self.masked_sum to string)
+    }
+}
+
+func analyze<const N: i27>(label: string, a: vec<i27, N>, b: vec<i27, N>, signs: vec<trit, N>) -> VecReport {
+    val combined = a + b
+    val blended = select3(signs, b, a, combined)
+    return VecReport {
+        label: label.clone(),
+        sum: combined.sum(),
+        dot: a.dot(b),
+        masked_sum: blended.tdot(signs)
+    }
+}
+
+func main() -> Result<i27, Error> {
+    val a: vec<i27, 4> = [4, -2, 7, 1]
+    val b: vec<i27, 4> = [3, 5, -1, 2]
+    val signs: vec<trit, 4> = [0t+, 0t-, 0t0, 0t+]
+    val report = analyze("v4", a, b, signs)
+    println(report)?
+    return Ok(0)
+}

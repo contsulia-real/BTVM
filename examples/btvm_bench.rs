@@ -392,10 +392,45 @@ fn parallel(start: Instant) {
     }
 }
 
+fn scalar_loop() {
+    const ITERS: usize = 200_000;
+    let source = format!(
+        ".entry 0
+         .segment code, 0, rx
+         loop:
+             ADD.27 [sum], [sum], [n], 1
+             SUB.27 [n], [n], [one], 1
+             BRCMP.27 [n], [zero], halt, halt, loop
+         halt:
+             HALT
+         .segment data, {DATA}, rw
+         sum: .word 0
+         n: .word {ITERS}
+         one: .word 1
+         zero: .word 0"
+    );
+    let program = assemble(&source);
+    let mut vm = Vm::load(&program).unwrap();
+    vm.set_schedule_mode(ScheduleMode::RoundRobin);
+    let elapsed = timed_run(&mut vm);
+    let expected = (ITERS as i64 * (ITERS as i64 + 1)) / 2;
+    assert_eq!(
+        vm.memory().read_int(DATA.into(), Width::W27).unwrap(),
+        expected
+    );
+    let instrs = ITERS as f64 * 3.0 + 1.0;
+    println!(
+        "Scalar loop ({ITERS} iters, 3 insns/iter, RoundRobin): {:.3} ms ({:.2} M insns/s)",
+        millis(elapsed),
+        instrs / elapsed.as_secs_f64() * 1e-6
+    );
+}
+
 fn main() {
     let start = Instant::now();
     let threads = std::thread::available_parallelism().map_or(1, |count| count.get());
     println!("BTVM benchmark | logical CPUs available: {threads}");
+    scalar_loop();
     println!("Single controller | execution time excludes loading, setup and result checks");
     println!(
         "{:<9} {:>8} {:>7} {:>10} {:>10}  speedup   throughput (RR / parallel)",

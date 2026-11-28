@@ -915,8 +915,8 @@ Rust 引擎新增 `src/host.rs` 定义 `pub trait Host`，将宿主 I/O、时钟
 
 ### 13.4 暂缓
 
-P3 原生高级语言与 TCIM 编译器、基于真实应用的 CPU SIMD / JIT / GPU 后端，以及物理三进制存算一体阵列硬件设计留待 P2 完成后分阶段推进。
+基于真实应用的 CPU SIMD / JIT / GPU 后端，以及物理三进制存算一体阵列硬件设计留待后续阶段推进（P3 原生高级语言 Tril 与 `tric` 编译器已在 [docs/Tril-Specification.md](Tril-Specification.md) 规范下完成全量实现）。
 
 ### 13.5 当前状态
 
-P0、P1 与 P2（61 条原生语义指令、统一 12 态 `FP` 寻址、ATI v1、13 个原生系统调用、动态内存与 Bank 回收、`Host`/`MemoryHost`/`StdHost` + `cap-std = "4.0.3"` 沙箱 I/O、持久线程池、单指令跨 Bank 并行、5T 压缩块直算与 64 路按需稀疏 Bank）均已在 Rust 中完整实现并通过全量验收测试（185 项测试零警告通过，核心库零外部依赖、全项目零 `unsafe`），当前版本号保持 `0.1.0`（TEF Version `+1`）不变。下一步将转向 P3 原生高级语言（Tril）与 TCIM 编译器（`tric`）设计。
+P0、P1、P2（61 条原生语义指令、统一 12 态 `FP` 寻址、ATI v1、13 个原生系统调用、动态内存与 Bank 回收、`Host`/`MemoryHost`/`StdHost` + `cap-std = "4.0.3"` 沙箱 I/O、持久线程池、单指令跨 Bank 并行、5T 压缩块直算与 64 路按需稀疏 Bank，并新增特化编解码与 O(1) `code_epoch` 失效 `DecodeCache` / 栈内联零分配解码路径）以及 P3（Tril v0.1 原生高级语言、`tric` 编译器、块内 `TCIM-MIR` 保守优化器 `opt`、3 个 `.tril` 端到端示范程序）均已在 Rust 中完整实现并通过全量验收测试（工作区共 **326 项测试**：`btvm` 185 项 + `tril` 141 项，全部零警告通过，核心库与 `tril` 零外部依赖、全工作区 Rust 源码零 `unsafe`），当前版本号保持 `0.1.0`（TEF Version `+1`）不变。

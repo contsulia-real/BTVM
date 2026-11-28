@@ -3,10 +3,11 @@
 use std::fmt;
 
 use crate::btf::FloatFormat;
-use crate::core::{decode_balanced_i64, encode_balanced_i64, Trit, Width};
+use crate::core::{decode_int_unchecked, encode_balanced_i64, validate_trit, Trit, Width};
 
 pub const MIN_INSTRUCTION_TRITS: usize = 6;
 pub const MAX_INSTRUCTION_TRITS: usize = 193;
+pub(crate) const MAX_OPERANDS: usize = 6;
 pub(crate) const FLOAT_OPCODE_ID: u8 = 78;
 pub(crate) const CONCURRENCY_OPCODE_ID: u8 = 79;
 
@@ -248,6 +249,30 @@ pub struct Instruction {
     pub operands: Vec<Operand>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DecodedInstruction {
+    pub opcode: Opcode,
+    pub mode: InstructionMode,
+    pub operands: [Operand; MAX_OPERANDS],
+    pub operand_len: u8,
+    pub len: usize,
+}
+
+impl DecodedInstruction {
+    pub(crate) const DUMMY: Self = Self {
+        opcode: Opcode::NOP,
+        mode: InstructionMode::Int(Width::W27),
+        operands: [Operand::Immediate(0); MAX_OPERANDS],
+        operand_len: 0,
+        len: 0,
+    };
+
+    #[inline(always)]
+    pub(crate) fn operands(&self) -> &[Operand] {
+        &self.operands[..self.operand_len as usize]
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InstructionMode {
     /// W27 encodes Mode 0, including for opcodes without a width mode.
@@ -298,14 +323,18 @@ struct Decoder<'a, F> {
 
 impl<F, E> Decoder<'_, F>
 where
-    F: FnMut(usize) -> Result<Vec<Trit>, E>,
+    F: FnMut(&mut [Trit]) -> Result<(), DecodeError<E>>,
 {
     fn field(&mut self, width: usize) -> Result<i64, DecodeError<E>> {
-        let data = (self.fetch)(width).map_err(DecodeError::Fetch)?;
-        if data.len() != width {
-            return Err(DecodeError::IllegalInstruction);
+        let mut buf = [0_i8; 27];
+        let slice = &mut buf[..width];
+        (self.fetch)(slice)?;
+        for &trit in slice.iter() {
+            if validate_trit(trit).is_err() {
+                return Err(DecodeError::IllegalInstruction);
+            }
         }
-        let value = decode_balanced_i64(&data).map_err(|_| DecodeError::IllegalInstruction)?;
+        let value = decode_int_unchecked(slice);
         self.length += width;
         Ok(value)
     }
@@ -365,11 +394,19 @@ where
     }
 }
 
-/// Each callback reads exactly one field of the requested width and advances its cursor.
-/// The first invalid field or fetch error terminates decoding without further reads.
-pub fn decode_instruction<F, E>(fetch: &mut F) -> Result<(Instruction, usize), DecodeError<E>>
+pub(crate) fn decode_instruction_into<F, E>(
+    fetch: &mut F,
+) -> Result<DecodedInstruction, DecodeError<E>>
 where
-    F: FnMut(usize) -> Result<Vec<Trit>, E>,
+    F: FnMut(&mut [Trit]) -> Result<(), E>,
+{
+    let mut wrapped = |buf: &mut [Trit]| fetch(buf).map_err(DecodeError::Fetch);
+    decode_with_callback(&mut wrapped)
+}
+
+fn decode_with_callback<F, E>(fetch: &mut F) -> Result<DecodedInstruction, DecodeError<E>>
+where
+    F: FnMut(&mut [Trit]) -> Result<(), DecodeError<E>>,
 {
     let mut decoder = Decoder { fetch, length: 0 };
     let id = (decoder.field(4)? + 40) as u8;
@@ -398,17 +435,41 @@ where
         }
     };
     let spec = opcode.spec();
-    let mut operands = Vec::with_capacity(spec.operands.len());
-    for &kind in spec.operands {
-        operands.push(decoder.operand(kind, mode)?);
+    let mut operands = [Operand::Immediate(0); MAX_OPERANDS];
+    for (slot, &kind) in operands.iter_mut().zip(spec.operands.iter()) {
+        *slot = decoder.operand(kind, mode)?;
     }
+    Ok(DecodedInstruction {
+        opcode,
+        mode,
+        operands,
+        operand_len: spec.operands.len() as u8,
+        len: decoder.length,
+    })
+}
+
+/// Each callback reads exactly one field of the requested width and advances its cursor.
+/// The first invalid field or fetch error terminates decoding without further reads.
+pub fn decode_instruction<F, E>(fetch: &mut F) -> Result<(Instruction, usize), DecodeError<E>>
+where
+    F: FnMut(usize) -> Result<Vec<Trit>, E>,
+{
+    let mut wrapped = |buf: &mut [Trit]| {
+        let data = fetch(buf.len()).map_err(DecodeError::Fetch)?;
+        if data.len() != buf.len() {
+            return Err(DecodeError::IllegalInstruction);
+        }
+        buf.copy_from_slice(&data);
+        Ok(())
+    };
+    let decoded = decode_with_callback(&mut wrapped)?;
     Ok((
         Instruction {
-            opcode,
-            mode,
-            operands,
+            opcode: decoded.opcode,
+            mode: decoded.mode,
+            operands: decoded.operands().to_vec(),
         },
-        decoder.length,
+        decoded.len,
     ))
 }
 

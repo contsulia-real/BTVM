@@ -10,6 +10,7 @@ pub mod lexer;
 pub mod lower;
 pub mod mir;
 pub mod module;
+pub mod opt;
 pub mod parser;
 pub mod span;
 pub mod types;
@@ -60,7 +61,9 @@ pub fn check_file(entry_path: &Path) -> Result<hir::TypedProgram, CompileError> 
 /// Compiles Tril source code through Place-based TCIM-MIR.
 pub fn compile_to_mir(source: &str) -> Result<MirProgram, CompileError> {
     let typed = check(source)?;
-    Ok(lower::lower_program(&typed))
+    let mut mir = lower::lower_program(&typed);
+    opt::optimize_program(&mut mir);
+    Ok(mir)
 }
 
 /// Compiles multi-module in-memory Tril sources through Place-based TCIM-MIR.
@@ -69,13 +72,17 @@ pub fn compile_modules_to_mir(
     modules: &[(&str, &str)],
 ) -> Result<MirProgram, CompileError> {
     let typed = check_modules(entry_src, modules)?;
-    Ok(lower::lower_program(&typed))
+    let mut mir = lower::lower_program(&typed);
+    opt::optimize_program(&mut mir);
+    Ok(mir)
 }
 
 /// Compiles a Tril file and its imported modules through Place-based TCIM-MIR.
 pub fn compile_file_to_mir(entry_path: &Path) -> Result<MirProgram, CompileError> {
     let typed = check_file(entry_path)?;
-    Ok(lower::lower_program(&typed))
+    let mut mir = lower::lower_program(&typed);
+    opt::optimize_program(&mut mir);
+    Ok(mir)
 }
 
 /// Compiles Tril source code to readable BTVM TASM assembly text.

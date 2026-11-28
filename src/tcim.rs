@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::btf::{self, DecodedFloat, FloatFormat, FloatFormat::*};
 use crate::core::{self, Trit, Width, H};
 use crate::isa::{
-    decode_instruction, AddrDesc, DecodeError, Instruction, InstructionMode, InstructionMode::*,
-    Opcode, Operand, QtyDesc, TargetDesc,
+    decode_instruction_into, AddrDesc, DecodeError, DecodedInstruction, InstructionMode,
+    InstructionMode::*, Opcode, Operand, QtyDesc, TargetDesc,
 };
 use crate::memory::{AccessKind, Memory};
 use crate::vm::{Controller, ExecState, Fault, FaultDetail, FaultKind, PendingJoin};
@@ -40,7 +40,7 @@ pub(crate) struct Plan {
     operation: Operation,
     read_banks: Vec<RangeInclusive<i64>>,
     write_banks: Vec<RangeInclusive<i64>>,
-    writes_exec_region: bool,
+    pub writes_exec_region: bool,
     is_lifecycle: bool,
 }
 
@@ -48,8 +48,64 @@ pub(crate) struct Plan {
 enum Operation {
     #[default]
     None,
-    Scalars(Vec<(Span, Option<i64>)>),
+    Scalars {
+        entries: [(Span, Option<i64>); 3],
+        len: u8,
+    },
     Data(DataPlan),
+}
+
+const DECODE_CACHE_SIZE: usize = 4096;
+
+#[derive(Clone, Copy)]
+struct DecodeCacheEntry {
+    pc: i64,
+    epoch: u64,
+    instr: DecodedInstruction,
+}
+
+impl DecodeCacheEntry {
+    const EMPTY: Self = Self {
+        pc: 0,
+        epoch: 0,
+        instr: DecodedInstruction::DUMMY,
+    };
+}
+
+pub(crate) struct DecodeCache {
+    entries: Box<[DecodeCacheEntry; DECODE_CACHE_SIZE]>,
+}
+
+impl Default for DecodeCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DecodeCache {
+    pub(crate) fn new() -> Self {
+        let boxed = vec![DecodeCacheEntry::EMPTY; DECODE_CACHE_SIZE]
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("fixed cache capacity"));
+        Self { entries: boxed }
+    }
+
+    #[inline(always)]
+    fn slot_index(pc: i64) -> usize {
+        ((pc as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52) as usize
+    }
+
+    #[inline(always)]
+    fn get(&self, pc: i64, epoch: u64) -> Option<&DecodedInstruction> {
+        let entry = &self.entries[Self::slot_index(pc)];
+        (entry.epoch == epoch && entry.pc == pc).then_some(&entry.instr)
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, pc: i64, epoch: u64, instr: DecodedInstruction) {
+        self.entries[Self::slot_index(pc)] = DecodeCacheEntry { pc, epoch, instr };
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -71,7 +127,7 @@ impl Operation {
     fn write_spans(&self) -> impl Iterator<Item = Span> + '_ {
         let (scalars, vector) = match self {
             Self::None => (&[][..], &[][..]),
-            Self::Scalars(writes) => (writes.as_slice(), &[][..]),
+            Self::Scalars { entries, len } => (&entries[..*len as usize], &[][..]),
             Self::Data(data) => (&[][..], &data.spans[..data.output_count]),
         };
         scalars
@@ -157,8 +213,8 @@ impl Plan {
     pub(crate) fn commit(&self, mut memory: MemoryAccess<'_>) {
         match &self.operation {
             Operation::None => {}
-            Operation::Scalars(writes) => {
-                for &(span, value) in writes {
+            Operation::Scalars { entries, len } => {
+                for &(span, value) in &entries[..*len as usize] {
                     if let Some(value) = value {
                         span.write(&mut memory, 0, value);
                     }
@@ -234,27 +290,36 @@ impl MemoryAccess<'_> {
 
 pub(crate) fn plan(
     memory: &mut Memory,
+    cache: &mut DecodeCache,
     controllers: &[Controller],
     index: usize,
     track_banks: bool,
 ) -> Result<Plan, Fault> {
     let pc = controllers[index].pc();
-    let mut cursor = i128::from(pc);
-    let (instruction, len) = decode_instruction(&mut |width| {
-        memory.check_range(cursor, width as i128, AccessKind::Exec)?;
-        let mut field = vec![0; width];
-        memory.read_trits_into_exclusive_unchecked(cursor as i64, &mut field);
-        cursor += width as i128;
-        Ok(field)
-    })
-    .map_err(|error| match error {
-        DecodeError::Fetch(error) => Fault::from_memory(pc, error),
-        DecodeError::IllegalInstruction => Fault {
-            kind: FaultKind::IllegalInstruction,
-            pc,
-            detail: None,
-        },
-    })?;
+    let epoch = memory.code_epoch();
+    let instruction = if let Some(&cached) = cache.get(pc, epoch) {
+        cached
+    } else {
+        let mut cursor = i128::from(pc);
+        let decoded = decode_instruction_into(&mut |buf| {
+            memory.check_range(cursor, buf.len() as i128, AccessKind::Exec)?;
+            memory.read_trits_into_exclusive_unchecked(cursor as i64, buf);
+            cursor += buf.len() as i128;
+            Ok(())
+        })
+        .map_err(|error| match error {
+            DecodeError::Fetch(error) => Fault::from_memory(pc, error),
+            DecodeError::IllegalInstruction => Fault {
+                kind: FaultKind::IllegalInstruction,
+                pc,
+                detail: None,
+            },
+        })?;
+        cache.insert(pc, epoch, decoded);
+        decoded
+    };
+    let len = instruction.len;
+    let check_smc = memory.has_writable_exec();
     let mut planner = Planner {
         memory,
         fp: controllers[index].fp(),
@@ -267,10 +332,14 @@ pub(crate) fn plan(
     let control = planner.instruction(&instruction, controllers, index)?;
     let mut write_banks = Vec::new();
     let mut writes_exec_region = false;
-    if track_banks {
+    if track_banks || check_smc {
         for span in planner.operation.write_spans() {
-            write_banks.push(Memory::bank_range(span.start, span.len));
-            writes_exec_region |= planner.memory.intersects_exec_region(span.start, span.len);
+            if track_banks {
+                write_banks.push(Memory::bank_range(span.start, span.len));
+            }
+            if check_smc {
+                writes_exec_region |= planner.memory.intersects_exec_region(span.start, span.len);
+            }
         }
     }
     Ok(Plan {
@@ -298,14 +367,14 @@ struct Planner<'a> {
 impl Planner<'_> {
     fn instruction(
         &mut self,
-        instruction: &Instruction,
+        instruction: &DecodedInstruction,
         controllers: &[Controller],
         index: usize,
     ) -> Result<Control, Fault> {
         use Opcode::*;
         use Operand::{Addr, Immediate, Target};
 
-        let next = match (instruction.opcode, instruction.operands.as_slice()) {
+        let next = match (instruction.opcode, instruction.operands()) {
             (JMP, [Target(target)]) => self.target(*target)?,
             (JAL, [Addr(destination), Target(target)]) => {
                 let target = self.target(*target)?;
@@ -379,11 +448,14 @@ impl Planner<'_> {
                 let expected = e.read(&mut memory, 0);
                 let value = v.read(&mut memory, 0);
                 let equal = old == expected;
-                self.operation = Operation::Scalars(vec![
-                    (dold, Some(old)),
-                    (a, equal.then_some(value)),
-                    (dstatus, Some(if equal { 1 } else { -1 })),
-                ]);
+                self.operation = Operation::Scalars {
+                    entries: [
+                        (dold, Some(old)),
+                        (a, equal.then_some(value)),
+                        (dstatus, Some(if equal { 1 } else { -1 })),
+                    ],
+                    len: 3,
+                };
                 next_pc
             }
             (XCHG, [Addr(dold), Addr(a), Addr(v)]) => {
@@ -401,7 +473,14 @@ impl Planner<'_> {
                 let mut memory = MemoryAccess::Exclusive(self.memory);
                 let old = a.read(&mut memory, 0);
                 let value = v.read(&mut memory, 0);
-                self.operation = Operation::Scalars(vec![(dold, Some(old)), (a, Some(value))]);
+                self.operation = Operation::Scalars {
+                    entries: [
+                        (dold, Some(old)),
+                        (a, Some(value)),
+                        (Span::new(0, Int(Width::W1), 0), None),
+                    ],
+                    len: 2,
+                };
                 next_pc
             }
             (JOIN, [Addr(dest), Addr(cid)]) => {
@@ -470,7 +549,11 @@ impl Planner<'_> {
     }
 
     fn scalar_write(&mut self, span: Span, value: i64) {
-        self.operation = Operation::Scalars(vec![(span, Some(value))]);
+        let empty = Span::new(0, Int(Width::W1), 0);
+        self.operation = Operation::Scalars {
+            entries: [(span, Some(value)), (empty, None), (empty, None)],
+            len: 1,
+        };
     }
 
     fn fault(&self, kind: FaultKind, detail: Option<FaultDetail>) -> Fault {
@@ -583,7 +666,7 @@ impl Planner<'_> {
         }
     }
 
-    fn data(&mut self, instruction: &Instruction) -> Result<i64, Fault> {
+    fn data(&mut self, instruction: &DecodedInstruction) -> Result<i64, Fault> {
         use Opcode::*;
 
         let opcode = instruction.opcode;
@@ -593,7 +676,7 @@ impl Planner<'_> {
         let mut address_slots = addresses.iter_mut();
         let mut quantity_count = 0;
         let mut immediate = 0;
-        for &operand in &instruction.operands {
+        for &operand in instruction.operands() {
             match operand {
                 Operand::Addr(desc) => *address_slots.next().unwrap() = self.address(desc)?,
                 Operand::Quantity(desc) => {
@@ -1112,17 +1195,42 @@ fn reduce(memory: &mut MemoryAccess<'_>, destination: Span, inputs: &[Span], cou
     let mut b = [0; ELEMENT_CHUNK * 27];
     let width = destination.element_trits as usize;
     let mut acc = 0;
+    if let Some(rhs) = inputs.get(1) {
+        if rhs.element_trits == 1 {
+            for i in (0..count).step_by(ELEMENT_CHUNK) {
+                let elements = (count - i).min(ELEMENT_CHUNK as i64) as usize;
+                let lhs = &mut a[..elements * width];
+                let weights = &mut b[..elements];
+                memory.read_into(inputs[0].element(i), lhs);
+                memory.read_into(rhs.element(i), weights);
+                let mut partial: i64 = 0;
+                for (slot, &w) in lhs.chunks_exact(width).zip(weights.iter()) {
+                    if w == 1 {
+                        partial += core::decode_int_unchecked(slot);
+                    } else if w == -1 {
+                        partial -= core::decode_int_unchecked(slot);
+                    }
+                }
+                acc = core::reduce_balanced(i128::from(acc) + i128::from(partial), width as u32);
+            }
+            return acc;
+        }
+    }
     for i in (0..count).step_by(ELEMENT_CHUNK) {
         let elements = (count - i).min(ELEMENT_CHUNK as i64) as usize;
         let lhs = &mut a[..elements * width];
         memory.read_into(inputs[0].element(i), lhs);
         let values = lhs.chunks_exact(width).map(core::decode_int_unchecked);
         let partial: i128 = if let Some(rhs) = inputs.get(1) {
-            let width = rhs.element_trits as usize;
-            let weights = &mut b[..elements * width];
+            let rhs_width = rhs.element_trits as usize;
+            let weights = &mut b[..elements * rhs_width];
             memory.read_into(rhs.element(i), weights);
             values
-                .zip(weights.chunks_exact(width).map(core::decode_int_unchecked))
+                .zip(
+                    weights
+                        .chunks_exact(rhs_width)
+                        .map(core::decode_int_unchecked),
+                )
                 .map(|(a, b)| i128::from(a) * i128::from(b))
                 .sum()
         } else {
@@ -1168,21 +1276,35 @@ fn apply_integer_batch(
     let mut a = [0; ELEMENT_CHUNK * 27];
     let mut b = [0; ELEMENT_CHUNK * 27];
     let w = width.trits() as usize;
+    let wt = width.trits();
     for i in (0..count).step_by(ELEMENT_CHUNK) {
         let len = (count - i).min(ELEMENT_CHUNK as i64) as usize * w;
         let (output, rhs) = (&mut a[..len], &mut b[..len]);
         memory.read_into(inputs[0].element(i), output);
         memory.read_into(inputs[1].element(i), rhs);
-        for (slot, rhs) in output.chunks_exact_mut(w).zip(rhs.chunks_exact(w)) {
-            let a = core::decode_int_unchecked(slot);
-            let b = core::decode_int_unchecked(rhs);
-            let value = match opcode {
-                Opcode::ADD => core::add_mod(a, b, width.trits()),
-                Opcode::SUB => core::sub_mod(a, b, width.trits()),
-                Opcode::MUL => core::mul_mod(a, b, width.trits()),
-                _ => unreachable!("opcode has no batched integer arithmetic"),
-            };
-            core::encode_int_unchecked(value, slot);
+        match opcode {
+            Opcode::ADD => {
+                for (slot, rhs) in output.chunks_exact_mut(w).zip(rhs.chunks_exact(w)) {
+                    let a = core::decode_int_unchecked(slot);
+                    let b = core::decode_int_unchecked(rhs);
+                    core::encode_int_unchecked(core::add_mod(a, b, wt), slot);
+                }
+            }
+            Opcode::SUB => {
+                for (slot, rhs) in output.chunks_exact_mut(w).zip(rhs.chunks_exact(w)) {
+                    let a = core::decode_int_unchecked(slot);
+                    let b = core::decode_int_unchecked(rhs);
+                    core::encode_int_unchecked(core::sub_mod(a, b, wt), slot);
+                }
+            }
+            Opcode::MUL => {
+                for (slot, rhs) in output.chunks_exact_mut(w).zip(rhs.chunks_exact(w)) {
+                    let a = core::decode_int_unchecked(slot);
+                    let b = core::decode_int_unchecked(rhs);
+                    core::encode_int_unchecked(core::mul_mod(a, b, wt), slot);
+                }
+            }
+            _ => unreachable!("opcode has no batched integer arithmetic"),
         }
         memory.write_trits(destination.element(i), output);
     }
@@ -1334,7 +1456,7 @@ fn apply_float(
 mod tests {
     use super::*;
     use crate::core::{decode_balanced_i64, encode_balanced_i64, BANK_SIZE};
-    use crate::isa::encode_instruction;
+    use crate::isa::{encode_instruction, Instruction};
     use crate::memory::{MemoryRegion, Permissions};
     use crate::vm::{ExecState, Vm};
     use Opcode::*;
@@ -1502,7 +1624,8 @@ mod tests {
             )
             .unwrap();
         let vm = Vm::new(Memory::new(), PC);
-        let plan = plan(memory, vm.controllers(), 0, shared).unwrap();
+        let mut cache = DecodeCache::new();
+        let plan = plan(memory, &mut cache, vm.controllers(), 0, shared).unwrap();
         if shared {
             plan.commit(MemoryAccess::Shared(memory));
         } else {

@@ -7,7 +7,7 @@ use std::sync::RwLock;
 
 use crate::core::{
     encode_balanced_into, validate_trit, CoreError, Trit, Width, BANK_SIZE, H, N,
-    PACKED_BANK_BYTES, ZERO_PACKED_BYTE,
+    PACKED_BANK_BYTES, UNPACK_5TRITS, ZERO_PACKED_BYTE,
 };
 use crate::host::SysError;
 
@@ -128,22 +128,6 @@ impl fmt::Display for MemoryError {
 }
 
 impl std::error::Error for MemoryError {}
-
-pub(crate) const UNPACK_5TRITS: [[Trit; 5]; 243] = {
-    let mut table = [[0; 5]; 243];
-    let mut byte = 0;
-    while byte < 243 {
-        let mut value = byte;
-        let mut digit = 0;
-        while digit < 5 {
-            table[byte][digit] = (value % 3) as Trit - 1;
-            value /= 3;
-            digit += 1;
-        }
-        byte += 1;
-    }
-    table
-};
 
 pub struct PackedBank {
     bytes: [u8; PACKED_BANK_BYTES],
@@ -272,6 +256,8 @@ struct BankShard {
 pub struct Memory {
     regions: Vec<MemoryRegion>,
     banks: Box<[BankShard; BANK_SHARDS]>,
+    code_epoch: u64,
+    has_writable_exec: bool,
 }
 
 impl Default for Memory {
@@ -284,6 +270,8 @@ impl Default for Memory {
             banks: shards
                 .try_into()
                 .unwrap_or_else(|_| unreachable!("fixed shard count")),
+            code_epoch: 1,
+            has_writable_exec: false,
         }
     }
 }
@@ -291,6 +279,26 @@ impl Default for Memory {
 impl Memory {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn code_epoch(&self) -> u64 {
+        self.code_epoch
+    }
+
+    pub(crate) fn has_writable_exec(&self) -> bool {
+        self.has_writable_exec
+    }
+
+    pub(crate) fn bump_code_epoch(&mut self) {
+        self.code_epoch = self.code_epoch.wrapping_add(1).max(1);
+    }
+
+    fn refresh_exec_metadata(&mut self) {
+        self.has_writable_exec = self
+            .regions
+            .iter()
+            .any(|region| region.perms.exec && region.perms.write);
+        self.bump_code_epoch();
     }
 
     pub fn regions(&self) -> &[MemoryRegion] {
@@ -311,6 +319,7 @@ impl Memory {
             }
         }
         self.regions.insert(index, region);
+        self.refresh_exec_metadata();
         Ok(())
     }
 
@@ -417,6 +426,7 @@ impl Memory {
         self.regions.try_reserve(1).map_err(|_| SysError::Enomem)?;
         self.regions
             .insert(index, MemoryRegion { start, len, perms });
+        self.refresh_exec_metadata();
         Ok(start)
     }
 
@@ -451,6 +461,7 @@ impl Memory {
             }
         }
         self.regions = updated;
+        self.refresh_exec_metadata();
 
         // Visit only physically allocated Banks across the 64 shards: O(allocated_banks),
         // never O(virtual_len / BANK_SIZE), so huge sparse unmaps complete immediately.
@@ -617,6 +628,7 @@ impl Memory {
             });
         }
         self.regions = updated;
+        self.refresh_exec_metadata();
         self.coalesce_regions();
         Ok(())
     }

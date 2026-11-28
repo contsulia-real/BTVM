@@ -141,6 +141,7 @@ pub struct Vm {
     memory: Arc<Memory>,
     host: Box<dyn Host>,
     pool: WorkerPool,
+    decode_cache: tcim::DecodeCache,
     single_runs: u64,
     controllers: Vec<Controller>,
     mode: ScheduleMode,
@@ -175,6 +176,7 @@ impl Vm {
             memory: Arc::new(memory),
             host,
             pool: WorkerPool::default(),
+            decode_cache: tcim::DecodeCache::new(),
             single_runs: 0,
             controllers: vec![Controller::new(0, entry, 0)],
             mode,
@@ -263,7 +265,9 @@ impl Vm {
     }
 
     pub fn memory_mut(&mut self) -> &mut Memory {
-        Self::exclusive(&mut self.memory)
+        let memory = Self::exclusive(&mut self.memory);
+        memory.bump_code_epoch();
+        memory
     }
 
     fn exclusive(memory: &mut Arc<Memory>) -> &mut Memory {
@@ -347,7 +351,7 @@ impl Vm {
             Ok(_) => (SysError::Eoverflow.code(), 0, 0),
             Err(error) => (error.code(), 0, 0),
         };
-        let memory = self.memory_mut();
+        let memory = Self::exclusive(&mut self.memory);
         memory
             .write_int_unchecked(resp_addr, Width::W27, status)
             .expect("status fits W27");
@@ -357,6 +361,9 @@ impl Vm {
         memory
             .write_int_unchecked(resp_addr + 54, Width::W27, r1)
             .expect("r1 fits W27");
+        if memory.has_writable_exec() {
+            memory.bump_code_epoch();
+        }
         self.controllers[index].pc = next_pc;
     }
 
@@ -416,7 +423,7 @@ impl Vm {
                         if copied == 0 {
                             break;
                         }
-                        let memory = self.memory_mut();
+                        let memory = Self::exclusive(&mut self.memory);
                         for (i, &byte) in bytes[..copied].iter().enumerate() {
                             memory
                                 .write_int_unchecked(
@@ -467,7 +474,7 @@ impl Vm {
                     return Err(SysError::Eio);
                 }
                 if mode == 0 {
-                    let memory = self.memory_mut();
+                    let memory = Self::exclusive(&mut self.memory);
                     for (i, &byte) in raw[..read_bytes].iter().enumerate() {
                         memory
                             .write_int_unchecked(buf + (i as i64) * 9, Width::W9, i64::from(byte))
@@ -481,7 +488,7 @@ impl Vm {
                         trits.extend_from_slice(&block);
                     }
                     if !trits.is_empty() {
-                        self.memory_mut().write_trits_unchecked(buf, &trits);
+                        Self::exclusive(&mut self.memory).write_trits_unchecked(buf, &trits);
                     }
                     Ok(((read_bytes * 5) as i64, 0))
                 }
@@ -516,7 +523,7 @@ impl Vm {
                     Vec::new()
                 } else if mode == 0 {
                     let mut bytes = Vec::with_capacity(chunk_bytes);
-                    let memory = self.memory_mut();
+                    let memory = Self::exclusive(&mut self.memory);
                     for i in 0..chunk_bytes {
                         let val =
                             memory.read_int_exclusive_unchecked(buf + (i as i64) * 9, Width::W9);
@@ -525,7 +532,7 @@ impl Vm {
                     bytes
                 } else {
                     let mut trits = vec![0; chunk_bytes * 5];
-                    self.memory_mut()
+                    Self::exclusive(&mut self.memory)
                         .read_trits_into_exclusive_unchecked(buf, &mut trits);
                     trits
                         .as_chunks::<5>()
@@ -565,7 +572,7 @@ impl Vm {
                 let n = usize::try_from(path_len).map_err(|_| SysError::Enomem)?;
                 let mut bytes = Vec::new();
                 bytes.try_reserve_exact(n).map_err(|_| SysError::Enomem)?;
-                let memory = self.memory_mut();
+                let memory = Self::exclusive(&mut self.memory);
                 for i in 0..n {
                     let val =
                         memory.read_int_exclusive_unchecked(path_buf + (i as i64) * 9, Width::W9);
@@ -602,7 +609,7 @@ impl Vm {
                     1 => true,
                     _ => return Err(SysError::Einval),
                 };
-                let addr = self.memory_mut().map_region(a0, a1, perms, fixed)?;
+                let addr = Self::exclusive(&mut self.memory).map_region(a0, a1, perms, fixed)?;
                 Ok((addr, 0))
             }
             // 19 SYS_MEM_UNMAP(addr, len)
@@ -610,7 +617,7 @@ impl Vm {
                 if a1 >= 1 && Self::ranges_overlap(i128::from(a0), i128::from(a1), resp_start, 81) {
                     return Err(SysError::Einval);
                 }
-                self.memory_mut().unmap_region(a0, a1)?;
+                Self::exclusive(&mut self.memory).unmap_region(a0, a1)?;
                 Ok((0, 0))
             }
             // 20 SYS_MEM_PROTECT(addr, len, perms)
@@ -622,7 +629,7 @@ impl Vm {
                 {
                     return Err(SysError::Einval);
                 }
-                self.memory_mut().protect_region(a0, a1, perms)?;
+                Self::exclusive(&mut self.memory).protect_region(a0, a1, perms)?;
                 Ok((0, 0))
             }
             _ => Err(SysError::Enosys),
@@ -647,8 +654,11 @@ impl Vm {
                         newly_faulted = true;
                         continue;
                     }
-                    self.memory_mut()
-                        .write_trit_unchecked(join.dest_addr, state.to_trit());
+                    let memory = Self::exclusive(&mut self.memory);
+                    memory.write_trit_unchecked(join.dest_addr, state.to_trit());
+                    if memory.has_writable_exec() {
+                        memory.bump_code_epoch();
+                    }
                     self.controllers[index].pc = join.next_pc;
                     self.controllers[index].joining = None;
                 }
@@ -713,10 +723,14 @@ impl Vm {
     }
 
     fn execute_serial(&mut self, index: usize, plan: Result<tcim::Plan, Fault>) {
+        let writes_exec = plan.as_ref().is_ok_and(|p| p.writes_exec_region);
         let control = plan.map(|plan| {
-            plan.commit(MemoryAccess::Exclusive(self.memory_mut()));
+            plan.commit(MemoryAccess::Exclusive(Self::exclusive(&mut self.memory)));
             plan.control
         });
+        if writes_exec {
+            Self::exclusive(&mut self.memory).bump_code_epoch();
+        }
         if let Ok(Control::Syscall {
             resp_addr,
             req,
@@ -739,6 +753,7 @@ impl Vm {
             }
             match tcim::plan(
                 Self::exclusive(&mut self.memory),
+                &mut self.decode_cache,
                 &self.controllers,
                 index,
                 true,
@@ -763,6 +778,9 @@ impl Vm {
             let (index, plan) = batch.pop().unwrap();
             if plan.commit_sharded(&mut self.memory, &mut self.pool) {
                 self.single_runs += 1;
+                if plan.writes_exec_region {
+                    Self::exclusive(&mut self.memory).bump_code_epoch();
+                }
                 self.apply_control(index, Ok(plan.control));
                 self.cursor = (index + 1) % len;
             } else {
@@ -810,6 +828,7 @@ impl Vm {
             ScheduleMode::RoundRobin => {
                 let plan = tcim::plan(
                     Self::exclusive(&mut self.memory),
+                    &mut self.decode_cache,
                     &self.controllers,
                     index,
                     false,

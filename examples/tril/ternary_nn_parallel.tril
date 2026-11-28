@@ -1,0 +1,75 @@
+use std.io.println
+use std.parallel.{AtomicI27, JoinOutcome, Scope, Task, yield_now}
+
+struct NeuronWorker: Task {
+    val neuron_id: i27
+    val inputs: vec<i27, 4>
+    val weights: vec<trit, 4>
+    val completed: var ptr<AtomicI27>
+    var dot_out: i27
+    var activation: f54
+
+    func run(var self) -> i27 {
+        yield_now()
+        val raw = self.inputs.tdot(self.weights)
+        self.dot_out = raw
+        // Keep positive activation scaled into f54, clamping negative pre-activations to zero.
+        if raw > 0 {
+            self.activation = (raw as f54) / 4.0
+        } else {
+            self.activation = 0.0
+        }
+        unsafe { (*self.completed).fetch_add(1) }
+        return self.neuron_id
+    }
+}
+
+func main() -> Result<i27, Error> {
+    val inputs: vec<i27, 4> = [12, -5, 9, 3]
+    var done = AtomicI27.new(0)
+    val done_ptr = unsafe { var_ptr_of(done) }
+
+    var n0 = NeuronWorker {
+        neuron_id: 0, inputs: inputs, weights: [0t+, 0t-, 0t+, 0t0],
+        completed: done_ptr, dot_out: 0, activation: 0.0
+    }
+    var n1 = NeuronWorker {
+        neuron_id: 1, inputs: inputs, weights: [0t+, 0t+, 0t0, 0t-],
+        completed: done_ptr, dot_out: 0, activation: 0.0
+    }
+    var n2 = NeuronWorker {
+        neuron_id: 2, inputs: inputs, weights: [0t-, 0t+, 0t+, 0t0],
+        completed: done_ptr, dot_out: 0, activation: 0.0
+    }
+    var n3 = NeuronWorker {
+        neuron_id: 3, inputs: inputs, weights: [0t0, 0t-, 0t+, 0t+],
+        completed: done_ptr, dot_out: 0, activation: 0.0
+    }
+
+    var scope = Scope.new()
+    scope.spawn(n0 as var Task)?
+    scope.spawn(n1 as var Task)?
+    scope.spawn(n2 as var Task)?
+    scope.spawn(n3 as var Task)?
+    val outcomes = scope.join_all()?
+
+    if outcomes.len() != 4 or done.load() != 4 {
+        return Ok(1)
+    }
+    var id_sum: i27 = 0
+    for outcome in outcomes {
+        match outcome {
+            JoinOutcome.Completed(id) -> { id_sum += id }
+            JoinOutcome.Faulted -> return Ok(2)
+        }
+    }
+    if id_sum != 6 {
+        return Ok(3)
+    }
+
+    println(
+        "nn dots=", n0.dot_out, ",", n1.dot_out, ",", n2.dot_out, ",", n3.dot_out,
+        " act0=", n0.activation, " act1=", n1.activation, " act2=", n2.activation, " act3=", n3.activation
+    )?
+    return Ok(0)
+}

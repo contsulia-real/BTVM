@@ -1,0 +1,39 @@
+use std.env
+use std.fs
+use std.io.println
+
+func is_space(byte: i9) -> bool {
+    return byte == 32 or byte == 9 or byte == 10 or byte == 13
+}
+
+func main() -> Result<i27, Error> {
+    val input = env.arg(0)?
+    val output = env.arg(1)?
+    val text = fs.read_to_string(input)?
+
+    val len = text.len()
+    var lines: i27 = 0
+    var words: i27 = 0
+    var in_word = false
+    var i: i27 = 0
+    while i < len {
+        val ch = text.byte_at(i)
+        if ch == 10 {
+            lines += 1
+        }
+        if is_space(ch) {
+            in_word = false
+        } else if not in_word {
+            words += 1
+            in_word = true
+        }
+        i += 1
+    }
+
+    val p0 = "lines=".concat(lines to string).concat(" words=")
+    val p1 = p0.concat(words to string).concat(" bytes=")
+    val summary = p1.concat(len to string).concat("\n")
+    fs.write_string(output, summary)?
+    println("lines=", lines, " words=", words, " bytes=", len)?
+    return Ok(0)
+}

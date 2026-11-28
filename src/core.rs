@@ -9,6 +9,22 @@ pub const BANK_SIZE: i64 = 19_683;
 pub const PACKED_BANK_BYTES: usize = 3_937;
 pub const ZERO_PACKED_BYTE: u8 = 121;
 
+pub(crate) const UNPACK_5TRITS: [[Trit; 5]; 243] = {
+    let mut table = [[0; 5]; 243];
+    let mut byte = 0;
+    while byte < 243 {
+        let mut value = byte;
+        let mut digit = 0;
+        while digit < 5 {
+            table[byte][digit] = (value % 3) as Trit - 1;
+            value /= 3;
+            digit += 1;
+        }
+        byte += 1;
+    }
+    table
+};
+
 pub type Trit = i8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -96,10 +112,36 @@ pub fn reduce_balanced(x: i128, w: u32) -> i64 {
 }
 
 pub fn add_mod(a: i64, b: i64, w: u32) -> i64 {
+    if let Some(&h) = FAST_ENCODE_BOUNDS.get(w as usize) {
+        if (-h..=h).contains(&a) && (-h..=h).contains(&b) {
+            let sum = a + b;
+            let modulus = 2 * h + 1;
+            return if sum > h {
+                sum - modulus
+            } else if sum < -h {
+                sum + modulus
+            } else {
+                sum
+            };
+        }
+    }
     reduce_balanced(i128::from(a) + i128::from(b), w)
 }
 
 pub fn sub_mod(a: i64, b: i64, w: u32) -> i64 {
+    if let Some(&h) = FAST_ENCODE_BOUNDS.get(w as usize) {
+        if (-h..=h).contains(&a) && (-h..=h).contains(&b) {
+            let diff = a - b;
+            let modulus = 2 * h + 1;
+            return if diff > h {
+                diff - modulus
+            } else if diff < -h {
+                diff + modulus
+            } else {
+                diff
+            };
+        }
+    }
     reduce_balanced(i128::from(a) - i128::from(b), w)
 }
 
@@ -283,10 +325,41 @@ pub(crate) fn encode_int_unchecked(val: i64, out: &mut [Trit]) {
 
 /// Encodes unsigned base-3 digits as trits by subtracting one from each digit.
 pub(crate) fn encode_shifted_u64(mut u: u64, out: &mut [Trit]) {
-    for trit in out {
-        let q = u / 3;
-        *trit = (u - q * 3) as Trit - 1;
-        u = q;
+    match out.len() {
+        1 => out[0] = u as Trit - 1,
+        3 => out.copy_from_slice(&UNPACK_5TRITS[u as usize][..3]),
+        9 => {
+            let u = u as u32;
+            let q = u / 243;
+            out[0..5].copy_from_slice(&UNPACK_5TRITS[(u - q * 243) as usize]);
+            out[5..9].copy_from_slice(&UNPACK_5TRITS[q as usize][..4]);
+        }
+        27 => {
+            const POW3_13: u64 = 1_594_323;
+            let hi = (u / POW3_13) as u32;
+            let lo = (u - u64::from(hi) * POW3_13) as u32;
+            let lq1 = lo / 243;
+            let lq2 = lq1 / 243;
+            out[0..5].copy_from_slice(&UNPACK_5TRITS[(lo - lq1 * 243) as usize]);
+            out[5..10].copy_from_slice(&UNPACK_5TRITS[(lq1 - lq2 * 243) as usize]);
+            out[10..13].copy_from_slice(&UNPACK_5TRITS[lq2 as usize][..3]);
+            let hq1 = hi / 243;
+            let hq2 = hq1 / 243;
+            out[13..18].copy_from_slice(&UNPACK_5TRITS[(hi - hq1 * 243) as usize]);
+            out[18..23].copy_from_slice(&UNPACK_5TRITS[(hq1 - hq2 * 243) as usize]);
+            out[23..27].copy_from_slice(&UNPACK_5TRITS[hq2 as usize][..4]);
+        }
+        _ => {
+            let (chunks, tail) = out.as_chunks_mut::<5>();
+            for chunk in chunks {
+                let q = u / 243;
+                chunk.copy_from_slice(&UNPACK_5TRITS[(u - q * 243) as usize]);
+                u = q;
+            }
+            if !tail.is_empty() {
+                tail.copy_from_slice(&UNPACK_5TRITS[u as usize][..tail.len()]);
+            }
+        }
     }
 }
 
@@ -316,12 +389,32 @@ pub fn decode_balanced_i64(trits: &[Trit]) -> Result<i64, CoreError> {
     i64::try_from(decode_balanced_int(trits)?).map_err(|_| CoreError::IntegerOutOfRange)
 }
 
+#[inline(always)]
+fn decode3(t: &[Trit]) -> i64 {
+    i64::from(t[0]) + 3 * i64::from(t[1]) + 9 * i64::from(t[2])
+}
+
+#[inline(always)]
+fn decode9(t: &[Trit]) -> i64 {
+    decode3(&t[0..3]) + 27 * decode3(&t[3..6]) + 729 * decode3(&t[6..9])
+}
+
 /// Decodes a validated slice of at most 27 trits.
 pub(crate) fn decode_int_unchecked(trits: &[Trit]) -> i64 {
-    trits
-        .iter()
-        .rev()
-        .fold(0, |value, &trit| value * 3 + i64::from(trit))
+    match trits.len() {
+        1 => i64::from(trits[0]),
+        3 => decode3(trits),
+        9 => decode9(trits),
+        27 => {
+            decode9(&trits[0..9])
+                + 19_683 * decode9(&trits[9..18])
+                + 387_420_489 * decode9(&trits[18..27])
+        }
+        _ => trits
+            .iter()
+            .rev()
+            .fold(0, |value, &trit| value * 3 + i64::from(trit)),
+    }
 }
 
 pub fn pack_5trits(trits: [Trit; 5]) -> u8 {
