@@ -17,6 +17,7 @@ pub(super) struct ImplTable<'ast> {
     attached: HashMap<Type, (ModuleId, &'ast [TypeRef])>,
     extensions: Vec<(ModuleId, &'ast ExtendDecl)>,
     resolved: HashMap<(Type, IfaceId), (ModuleId, bool, Vec<FuncSig>)>,
+    builtin_display: HashSet<Type>,
     generic_methods: HashMap<(Type, IfaceId, usize), MethodTemplate<'ast>>,
     resolving: HashSet<Type>,
     checked: HashSet<Type>,
@@ -87,6 +88,7 @@ impl<'ast> Checker<'ast> {
             span,
         }));
         self.method_targets.insert(id, ty);
+        self.impls.builtin_display.insert(ty);
         self.impls
             .resolved
             .insert((ty, DISPLAY), (mid, true, vec![sig]));
@@ -190,6 +192,7 @@ impl<'ast> Checker<'ast> {
         ty: Type,
         name: &str,
         is_static: bool,
+        arg_count: usize,
         mid: ModuleId,
         scopes: &[ModScope],
         depth: usize,
@@ -197,15 +200,13 @@ impl<'ast> Checker<'ast> {
     ) -> Result<Option<FuncSig>, CompileError> {
         let display_visible = matches!(scopes[mid.0].visible_types.get("Display"),
             Some(Binding::Unique(Type::IfaceView(id, false))) if *id == DISPLAY);
-        if display_visible && name == "fmt" && !is_static {
-            self.ensure_display_method(ty);
-        }
         self.ensure_impls(ty, scopes, depth, span)?;
         let mut found: Option<&FuncSig> = None;
         for ((target, iface), (owner, public, methods)) in &self.impls.resolved {
             if *target != ty
                 || (!*public && *owner != mid)
-                || (*iface == DISPLAY && !display_visible)
+                || (*iface == DISPLAY
+                    && (!display_visible || self.impls.builtin_display.contains(&ty)))
             {
                 continue;
             }
@@ -225,7 +226,23 @@ impl<'ast> Checker<'ast> {
                 found = Some(&methods[idx]);
             }
         }
-        Ok(found.cloned())
+        if let Some(method) = found {
+            if !(display_visible
+                && name == "fmt"
+                && !is_static
+                && arg_count == 1
+                && (method.is_variadic || method.params.len() != 1))
+            {
+                return Ok(Some(method.clone()));
+            }
+        }
+        if display_visible && name == "fmt" && !is_static {
+            self.ensure_display_method(ty);
+            if self.impls.builtin_display.contains(&ty) {
+                return Ok(Some(self.impls.resolved[&(ty, DISPLAY)].2[0].clone()));
+            }
+        }
+        Ok(None)
     }
 
     fn ensure_impls(

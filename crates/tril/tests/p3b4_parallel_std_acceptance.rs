@@ -93,6 +93,89 @@ fn task_handle_and_scope_run_independent_reductions() {
 }
 
 #[test]
+fn copy_receiver_is_evaluated_before_later_arguments() {
+    execute(
+        r#"
+        struct Pair {
+            var a: i27
+            var b: i27
+            func sum(self, n: i27) -> i27 { return self.a + self.b + n }
+        }
+        var pair: Pair = Pair { a: 1, b: 2 }
+        func change() -> i27 { pair.a = 10; return 3 }
+        func update(var p: Pair) -> i27 { p.a = 7; return 0 }
+        func main() -> i27 {
+            if pair.sum(change()) != 6 { return 1 }
+            if pair.sum(3) != 15 { return 2 }
+            var local = Pair { a: 3, b: 4 }
+            if local.sum(update(local)) != 7 { return 3 }
+            if local.a != 7 { return 4 }
+            return 0
+        }
+        "#,
+        |_| {},
+    );
+}
+
+#[test]
+fn worker_cannot_spawn_an_unsupervised_task() {
+    execute(
+        r#"
+        use std.parallel.{Task, TaskHandle, JoinOutcome}
+        use std.sys
+        struct Leaf: Task {
+            val dummy: i27
+            func run(var self) -> i27 { return 42 }
+        }
+        struct Parent: Task {
+            val dummy: i27
+            func run(var self) -> i27 {
+                var leaf = Leaf { dummy: 0 }
+                match TaskHandle.spawn(leaf as var Task) {
+                    Ok(_) -> return 1
+                    Err(e) -> { if e.code != sys.EACCES { return 2 } }
+                }
+                match TaskHandle.spawn_with_stack(leaf as var Task, 0) {
+                    Ok(_) -> return 3
+                    Err(e) -> return e.code - sys.EACCES
+                }
+            }
+        }
+        func main() -> Result<i27, Error> {
+            var parent = Parent { dummy: 0 }
+            var handle = TaskHandle.spawn(parent as var Task)?
+            match handle.join() {
+                JoinOutcome.Completed(n) -> return Ok(n)
+                JoinOutcome.Faulted -> return Ok(4)
+            }
+        }
+        "#,
+        |vm| assert_eq!(vm.controllers().len(), 2),
+    );
+}
+
+#[test]
+fn atomic_writes_require_mutable_storage() {
+    for call in [
+        "store(1)",
+        "swap(1)",
+        "compare_exchange(0, 1)",
+        "fetch_add(1)",
+        "fetch_sub(1)",
+    ] {
+        let src = format!(
+            "use std.parallel.AtomicI27\nfunc main() -> i27 {{ val a = AtomicI27.new(0); a.{call}; return a.load() }}"
+        );
+        let err = tril::check(&src).unwrap_err().to_string();
+        assert!(err.contains("immutable"), "{call}: {err}");
+    }
+    execute(
+        "use std.parallel.AtomicI27\nfunc main() -> i27 { val a = AtomicI27.new(42); return a.load() - 42 }",
+        |_| {},
+    );
+}
+
+#[test]
 fn four_controllers_contend_on_shared_atomics() {
     let src = r#"
         use std.parallel.{AtomicI27, JoinOutcome, Scope, Task, controller_id, yield_now}
@@ -104,7 +187,7 @@ fn four_controllers_contend_on_shared_atomics() {
             var stored: AtomicI27
         }
         struct Worker: Task {
-            val shared: ptr<Shared>
+            val shared: var ptr<Shared>
             func run(var self) -> i27 {
                 unsafe {
                     (*self.shared).ready.fetch_add(1)
@@ -134,7 +217,7 @@ fn four_controllers_contend_on_shared_atomics() {
                 ready: AtomicI27.new(0), count: AtomicI27.new(0),
                 last: AtomicI27.new(0), stored: AtomicI27.new(0)
             }
-            val p = unsafe { ptr_of(shared) }
+            val p = unsafe { var_ptr_of(shared) }
             var a = Worker { shared: p }
             var b = Worker { shared: p }
             var c = Worker { shared: p }
@@ -160,7 +243,7 @@ fn four_controllers_contend_on_shared_atomics() {
             if shared.count.compare_exchange(0, 5) or shared.count.load() != -6 { return Ok(4) }
             if shared.count.fetch_add(9) != -6 or shared.count.fetch_sub(4) != 3 { return Ok(5) }
             if shared.count.swap(7) != -1 or shared.count.load() != 7 { return Ok(6) }
-            val word = unsafe { ptr_of(shared.count) }
+            val word = unsafe { var_ptr_of(shared.count) }
             unsafe {
                 if !(*word).compare_exchange(7, 12) or (*word).load() != 12 { return Ok(7) }
             }
@@ -279,7 +362,7 @@ fn early_try_unwinds_handles_and_scope_before_returning() {
         use std.sys
 
         struct Worker: Task {
-            val done: ptr<AtomicI27>
+            val done: var ptr<AtomicI27>
             var stack: i27
             func run(var self) -> i27 {
                 var fp: i27 = 0
@@ -293,7 +376,7 @@ fn early_try_unwinds_handles_and_scope_before_returning() {
             }
         }
         func fail() -> Result<unit, Error> { return Err(Error { code: sys.EIO }) }
-        func unwind(var a: Worker, var b: Worker, var c: Worker, done: ptr<AtomicI27>) -> Result<unit, Error> {
+        func unwind(var a: Worker, var b: Worker, var c: Worker, done: var ptr<AtomicI27>) -> Result<unit, Error> {
             val handle = TaskHandle.spawn_with_stack(a as var Task, GUARD_TRITS)?
             var scope = Scope.with_stack(GUARD_TRITS)?
             scope.spawn(b as var Task)?
@@ -304,7 +387,7 @@ fn early_try_unwinds_handles_and_scope_before_returning() {
         }
         func main() -> Result<i27, Error> {
             var done = AtomicI27.new(0)
-            val ptr = unsafe { ptr_of(done) }
+            val ptr = unsafe { var_ptr_of(done) }
             var a = Worker { done: ptr, stack: 0 }
             var b = Worker { done: ptr, stack: 0 }
             var c = Worker { done: ptr, stack: 0 }
@@ -376,6 +459,90 @@ fn live_tasks_reject_access_aliases_and_escapes() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("outlive its source's drop"), "{err}");
+
+    let sibling_bad = r#"
+        struct OwningWorker: Task {
+            val text: string
+            func run(var self) -> i27 { return self.text.len() }
+        }
+        struct BadOrder {
+            var scope: Scope
+            var worker: OwningWorker
+        }
+        func main() -> Result<i27, Error> {
+            var b = BadOrder {
+                scope: Scope.new(),
+                worker: OwningWorker { text: "child data" }
+            }
+            b.scope.spawn(b.worker as var Task)?
+            return Ok(0)
+        }
+    "#;
+    let err = tril::check(&format!("{decls}\n{sibling_bad}"))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("outlive its source's drop"), "{err}");
+
+    let conditional_join = r#"
+        func cond_join(flag: bool) -> Result<i27, Error> {
+            var w = Worker { n: 0 }
+            var s = Scope.new()
+            s.spawn(w as var Task)?
+            if flag { s.join_all()?; }
+            return Ok(w.n)
+        }
+        func main() -> i27 { return 0 }
+    "#;
+    let err = tril::check(&format!("{decls}\n{conditional_join}"))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("borrow"), "{err}");
+}
+
+#[test]
+fn sibling_drop_order_and_scope_join_all_reuse() {
+    execute(
+        r#"
+        use std.parallel.{JoinOutcome, Scope, Task}
+
+        struct OwningWorker: Task {
+            val text: string
+            var count: i27
+            func run(var self) -> i27 {
+                self.count += self.text.len()
+                return self.count
+            }
+        }
+        struct GoodOrder {
+            var worker: OwningWorker
+            var scope: Scope
+        }
+        func main() -> Result<i27, Error> {
+            var g = GoodOrder {
+                worker: OwningWorker { text: "abc", count: 1 },
+                scope: Scope.new()
+            }
+            g.scope.spawn(g.worker as var Task)?
+            val out = g.scope.join_all()?
+            if out.len() != 1 or g.worker.count != 4 { return Ok(1) }
+
+            var w = OwningWorker { text: "xy", count: 0 }
+            var s = Scope.new()
+            s.spawn(w as var Task)?
+            val a = s.join_all()?
+            if w.count != 2 or a.len() != 1 { return Ok(2) }
+            s.spawn(w as var Task)?
+            val b = s.join_all()?
+            if w.count != 4 or b.len() != 1 { return Ok(3) }
+            match b[0] {
+                JoinOutcome.Completed(n) -> { if n != 4 { return Ok(4) } }
+                JoinOutcome.Faulted -> return Ok(5)
+            }
+            return Ok(0)
+        }
+        "#,
+        |_| {},
+    );
 }
 
 #[test]
@@ -388,7 +555,7 @@ fn full_tril_cli_vertical_slice() {
         }
         pub struct Worker {
             pub val row: vec<i27, 3>
-            pub val total: ptr<AtomicI27>
+            pub val total: var ptr<AtomicI27>
         }
         pub extend Worker: Task {
             func run(var self) -> i27 {
@@ -437,7 +604,7 @@ fn full_tril_cli_vertical_slice() {
             val text = fs.read_to_string(input)?
             val row = parse(text)?
             var total = AtomicI27.new(0)
-            val p = unsafe { ptr_of(total) }
+            val p = unsafe { var_ptr_of(total) }
             var first = Worker { row: row, total: p }
             var second = Worker { row: [row[2], row[1], row[0]], total: p }
             var scope = Scope.new()
@@ -519,18 +686,63 @@ fn btvm_binary(tric: &Path, scratch: &Path) -> PathBuf {
     // A clean `cargo test -p tril` builds tric, but does not build the StdHost CLI.
     let target = scratch.join("target");
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    assert_status(
-        &Command::new(env!("CARGO"))
-            .current_dir(workspace)
+    let offline_only = std::env::var("CARGO_NET_OFFLINE").as_deref() == Ok("true");
+    build_with_cache_fallback(offline_only, |offline| {
+        let mut cargo = Command::new(env!("CARGO"));
+        cargo
+            .current_dir(&workspace)
             .env("RUSTC_WRAPPER", "")
             .env("CARGO_INCREMENTAL", "0")
-            .args(["build", "--offline", "--bin", "btvm", "--target-dir"])
+            .arg("build");
+        if offline {
+            cargo.arg("--offline");
+        }
+        let output = cargo
+            .args(["--bin", "btvm", "--target-dir"])
             .arg(&target)
             .output()
-            .unwrap(),
-        0,
-    );
+            .unwrap();
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).into_owned())
+        }
+    })
+    .unwrap_or_else(|err| panic!("could not build btvm: {err}"));
     target.join("debug").join(name)
+}
+
+fn build_with_cache_fallback(
+    offline_only: bool,
+    mut build: impl FnMut(bool) -> Result<(), String>,
+) -> Result<(), String> {
+    let cached = build(true);
+    if cached.is_err() && !offline_only {
+        return build(false);
+    }
+    cached
+}
+
+#[test]
+fn cli_build_retries_only_after_a_cache_miss_when_online_is_permitted() {
+    for (offline_only, cache_hit, retry_ok, attempts, success) in [
+        (false, true, false, vec![true], true),
+        (true, false, true, vec![true], false),
+        (false, false, true, vec![true, false], true),
+        (false, false, false, vec![true, false], false),
+    ] {
+        let mut observed = Vec::new();
+        let result = build_with_cache_fallback(offline_only, |offline| {
+            observed.push(offline);
+            if (offline && cache_hit) || (!offline && retry_ok) {
+                Ok(())
+            } else {
+                Err("build failed".into())
+            }
+        });
+        assert_eq!(observed, attempts);
+        assert_eq!(result.is_ok(), success);
+    }
 }
 
 fn assert_status(output: &Output, expected: i32) {

@@ -9,7 +9,9 @@ pub(super) struct BorrowOrigin {
     // Incoming views and expression temporaries have no concrete root in this frame.
     pub(super) path: Option<PlacePath>,
     pub(super) from_call: Option<BorrowCall>,
+    incoming_param: Option<VarId>,
     pub(super) exclusive: bool,
+    pub(super) from_readonly_slice: bool,
     pub(super) min_depth: usize,
 }
 
@@ -24,6 +26,7 @@ pub(super) struct ExprBorrows {
     pub(super) var_scope_depth: HashMap<VarId, usize>,
     // Snapshot each child at evaluation time. A later argument or branch can change its source.
     pub(super) returned_globals: Vec<global_views::GlobalSource>,
+    clears_var_params: Vec<bool>,
     last_borrows: HashMap<(usize, usize, Type), Origins>,
 }
 
@@ -57,18 +60,35 @@ impl InitState {
 
 impl FnChecker<'_, '_> {
     pub(super) fn register_param_borrows(&mut self, id: VarId, ty: Type) {
-        let view = self.checker.types.contains_iface_view(ty);
         self.expr_borrows.var_scope_depth.insert(id, 2);
-        if view {
-            Rc::make_mut(&mut self.init.borrows).var_borrows.insert(
-                (id, false).into(),
-                vec![BorrowOrigin {
-                    path: None,
-                    from_call: None,
-                    exclusive: false,
-                    min_depth: if matches!(ty, Type::Slice(_)) { 2 } else { 1 },
-                }],
-            );
+        let tracked = self.locals[id.0].is_var && self.checker.types.contains_iface_view(ty);
+        self.expr_borrows.clears_var_params.push(tracked);
+        let from_readonly_slice = matches!(ty, Type::Slice(_));
+        let origin = BorrowOrigin {
+            path: None,
+            from_call: None,
+            incoming_param: tracked.then_some(id),
+            from_readonly_slice,
+            exclusive: false,
+            min_depth: if from_readonly_slice { 2 } else { 1 },
+        };
+        // A definite write to one field must kill that field's incoming borrows only.
+        let mut pending = vec![(PlacePath::from((id, false)), ty)];
+        while let Some((path, ty)) = pending.pop() {
+            if !self.checker.types.contains_iface_view(ty) {
+                continue;
+            }
+            if let (true, Type::Struct(sid)) = (tracked, ty) {
+                for (idx, field) in self.checker.types.structs[sid.0].fields.iter().enumerate() {
+                    let mut child = path.clone();
+                    child.steps.push(PathStep::Field(idx));
+                    pending.push((child, field.ty));
+                }
+            } else {
+                Rc::make_mut(&mut self.init.borrows)
+                    .var_borrows
+                    .insert(path, vec![origin.clone()]);
+            }
         }
     }
 
@@ -107,6 +127,7 @@ impl FnChecker<'_, '_> {
     #[inline(never)]
     pub(super) fn propagate_var_argument_borrows(
         &mut self,
+        callee: Option<FuncId>,
         params: &[(ParamMode, String, Type)],
         args: &[TypedExpr],
         span: Span,
@@ -151,14 +172,21 @@ impl FnChecker<'_, '_> {
             if *mode != ParamMode::Var || !self.checker.types.contains_iface_view(*ty) {
                 continue;
             }
+            let clears = callee
+                .and_then(|id| self.checker.func_clears_var_params.get(&id))
+                .and_then(|flags| flags.get(idx))
+                .copied()
+                .unwrap_or(false);
             let mut origins = Vec::new();
-            for (other_idx, other) in args.iter().enumerate() {
-                if other_idx != idx {
-                    union_into(&mut origins, self.expr_origins(other));
+            if !clears {
+                for (other_idx, other) in args.iter().enumerate() {
+                    if other_idx != idx {
+                        union_into(&mut origins, self.expr_origins(other));
+                    }
                 }
             }
             let path = self.extract_path_from_typed_expr(arg);
-            self.store_origins(path, true, origins, span)?;
+            self.store_origins(path, !clears, origins, span)?;
         }
         Ok(())
     }
@@ -268,6 +296,53 @@ impl FnChecker<'_, '_> {
         Ok(())
     }
 
+    fn same_root_drop_conflict(
+        &self,
+        root_ty: Type,
+        dst_steps: &[PathStep],
+        src_steps: &[PathStep],
+    ) -> bool {
+        let mut cur_ty = root_ty;
+        let mut i = 0;
+        loop {
+            if !self.checker.types.needs_drop(cur_ty) {
+                return false;
+            }
+            match (dst_steps.get(i), src_steps.get(i)) {
+                (Some(PathStep::Field(d)), Some(PathStep::Field(s))) => {
+                    let Type::Struct(sid) = cur_ty else {
+                        return true;
+                    };
+                    let fields = &self.checker.types.structs[sid.0].fields;
+                    if d == s {
+                        cur_ty = fields[*d].ty;
+                        i += 1;
+                        continue;
+                    }
+                    if d < s {
+                        return self.checker.types.needs_drop(fields[*s].ty)
+                            && self.checker.types.needs_drop(fields[*d].ty);
+                    }
+                    return false;
+                }
+                (Some(PathStep::ConstIndex(d)), Some(PathStep::ConstIndex(s))) => {
+                    let Type::Vec(vid) = cur_ty else {
+                        return true;
+                    };
+                    let elem = self.checker.types.vecs[vid.0].elem;
+                    if d == s {
+                        cur_ty = elem;
+                        i += 1;
+                        continue;
+                    }
+                    return d < s && self.checker.types.needs_drop(elem);
+                }
+                (None, None) => return false,
+                _ => return true,
+            }
+        }
+    }
+
     fn store_origins(
         &mut self,
         path: Option<PlacePath>,
@@ -286,17 +361,26 @@ impl FnChecker<'_, '_> {
                 depth = 1;
             }
 
-            // Owned locals in one scope drop in reverse declaration order.
+            // Owned locals in one scope drop in reverse declaration order (and fields/vecs too).
             if self.checker.types.needs_drop(self.locals[id.0].ty)
                 && origins.iter().any(|origin| {
                     origin.path.as_ref().is_some_and(|source| {
                         let (source_id, global) = source.root;
-                        !global
-                            && source_id.0 > id.0
-                            && self.root_depth(source.root) == depth
-                            && (!self.locals[source_id.0].is_param
+                        if global || self.root_depth(source.root) != depth {
+                            return false;
+                        }
+                        if source_id.0 > id.0 {
+                            (!self.locals[source_id.0].is_param
                                 || self.locals[source_id.0].is_move_param)
-                            && self.checker.types.needs_drop(self.locals[source_id.0].ty)
+                                && self.checker.types.needs_drop(self.locals[source_id.0].ty)
+                        } else {
+                            source_id == id
+                                && self.same_root_drop_conflict(
+                                    self.locals[id.0].ty,
+                                    &path.steps,
+                                    &source.steps,
+                                )
+                        }
                     })
                 })
             {
@@ -357,6 +441,35 @@ impl FnChecker<'_, '_> {
         }
     }
 
+    fn record_exit_var_param_clears(&mut self, exit_expr: Option<&TypedExpr>) {
+        let exit_origins = exit_expr.map(|e| self.expr_origins(e));
+        for (param_idx, clears) in self.expr_borrows.clears_var_params.iter_mut().enumerate() {
+            if !*clears {
+                continue;
+            }
+            let pid = VarId(param_idx);
+            let still_live = self.init.borrows.var_borrows.iter().any(|(path, origins)| {
+                path.root == (pid, false) || origins.iter().any(|o| o.incoming_param == Some(pid))
+            });
+            let escapes_exit = exit_origins
+                .as_ref()
+                .is_some_and(|origins| origins.iter().any(|o| o.incoming_param == Some(pid)));
+            if still_live || escapes_exit {
+                *clears = false;
+            }
+        }
+    }
+
+    pub(super) fn finish_var_param_clears(&mut self, id: FuncId) {
+        if self.reachable {
+            self.record_exit_var_param_clears(None);
+        }
+        let clears = std::mem::take(&mut self.expr_borrows.clears_var_params);
+        if clears.iter().any(|&c| c) {
+            self.checker.func_clears_var_params.insert(id, clears);
+        }
+    }
+
     #[inline(never)]
     pub(super) fn check_stmt(&mut self, stmt: &Stmt) -> Result<Vec<TypedStmt>, CompileError> {
         let typed = self.type_check_stmt(stmt)?;
@@ -372,10 +485,13 @@ impl FnChecker<'_, '_> {
                     };
                     self.store_value(root.map(PlacePath::from), value)?;
                 }
-                TypedStmt::Return { value: Some(value) } => {
-                    let origins = self.expr_origins(value);
-                    self.validate_escape(&origins, 1, value.span)?;
-                    self.record_global_return(&origins);
+                TypedStmt::Return { value } => {
+                    if let Some(value) = value {
+                        let origins = self.expr_origins(value);
+                        self.validate_escape(&origins, 1, value.span)?;
+                        self.record_global_return(&origins);
+                    }
+                    self.record_exit_var_param_clears(value.as_ref());
                 }
                 _ => {}
             }
@@ -443,7 +559,9 @@ impl FnChecker<'_, '_> {
                         min_depth,
                         path: Some(path),
                         exclusive: true,
+                        from_readonly_slice: false,
                         from_call: None,
+                        incoming_param: None,
                     }],
                 );
             }
@@ -468,8 +586,10 @@ impl FnChecker<'_, '_> {
                     [BorrowOrigin {
                         path,
                         from_call: None,
+                        incoming_param: None,
                         min_depth,
                         exclusive: *is_var,
+                        from_readonly_slice: false,
                     }],
                 );
             }
@@ -516,7 +636,9 @@ impl FnChecker<'_, '_> {
             origins.push(BorrowOrigin {
                 path: None,
                 from_call: Some(call),
+                incoming_param: None,
                 exclusive: !matches!(expr.ty, Type::IfaceView(_, false)),
+                from_readonly_slice: false,
                 min_depth: 0,
             });
         }
@@ -585,10 +707,15 @@ impl FnChecker<'_, '_> {
                 expr: source,
                 err_ty,
                 ..
-            } if self.checker.types.contains_iface_view(*err_ty) => {
-                let origins = self.expr_origins(source);
-                self.validate_escape(&origins, 1, source.span)?;
-                self.record_global_return(&origins);
+            } => {
+                if self.checker.types.contains_iface_view(*err_ty) {
+                    let origins = self.expr_origins(source);
+                    self.validate_escape(&origins, 1, source.span)?;
+                    self.record_global_return(&origins);
+                    self.record_exit_var_param_clears(Some(source.as_ref()));
+                } else {
+                    self.record_exit_var_param_clears(None);
+                }
             }
             _ => {}
         }

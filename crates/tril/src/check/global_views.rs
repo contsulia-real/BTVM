@@ -23,7 +23,7 @@ impl BorrowCall {
         }
     }
 
-    fn targets(self, types: &TypeRegistry) -> impl Iterator<Item = FuncId> + '_ {
+    pub(super) fn targets(self, types: &TypeRegistry) -> impl Iterator<Item = FuncId> + '_ {
         let (direct, dynamic) = match self {
             Self::Direct(id) => (Some(id), None),
             Self::Dynamic(iface, slot) => (None, Some((iface, slot))),

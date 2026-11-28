@@ -352,32 +352,21 @@ impl LowerCtx<'_> {
         });
         self.set_term(MirTerm::Goto(measure));
         self.switch_to(measure);
-        self.write_decimal(magnitude, negative, out, 0);
+        self.write_decimal(magnitude, negative, out, None);
     }
 
-    // Consumes the magnitude temp, writing a sign and decimal digits before any reserved suffix.
-    fn write_decimal(&mut self, magnitude: Place, negative: Place, out: Place, suffix: i64) {
+    fn decimal_width(&mut self, magnitude: Place) -> Place {
         let zero = self.word(0);
         let one = self.word(1);
         let ten = self.word(10);
         let count = self.word(0);
-        let count_sign = self.new_block();
-        let count_start = self.new_block();
-        self.branch(negative, count_sign, count_start);
-        self.switch_to(count_sign);
-        self.emit(MirStmt::ConstInt {
-            dst: count,
-            value: 1,
-        });
-        self.set_term(MirTerm::Goto(count_start));
-        self.switch_to(count_start);
         let remaining = self.new_temp(Type::I27);
         self.emit(MirStmt::Copy {
             dst: remaining,
             src: magnitude,
         });
         let count_loop = self.new_block();
-        let allocate = self.new_block();
+        let done = self.new_block();
         self.set_term(MirTerm::Goto(count_loop));
         self.switch_to(count_loop);
         self.emit(MirStmt::Binary {
@@ -393,27 +382,24 @@ impl LowerCtx<'_> {
             rhs: ten,
         });
         let more = self.binary(BinaryOp::Ne, remaining, zero, Type::Bool);
-        self.branch(more, count_loop, allocate);
-        self.switch_to(allocate);
-        let capacity = if suffix == 0 {
-            count
-        } else {
-            let extra = self.word(suffix);
-            self.binary(BinaryOp::Add, count, extra, Type::I27)
-        };
-        self.alloc_string(out, capacity);
+        self.branch(more, count_loop, done);
+        self.switch_to(done);
+        count
+    }
 
+    // Writes backwards from end, consuming the magnitude temp.
+    fn write_decimal_digits(&mut self, magnitude: Place, out: Place, end: Place) {
+        let zero = self.word(0);
+        let one = self.word(1);
+        let ten = self.word(10);
         let ascii_zero = self.word(48);
-        let digits = self.new_block();
-        let sign = self.new_block();
-        let done = self.new_block();
-        self.branch(negative, sign, digits);
-        self.switch_to(sign);
-        let first = self.byte_place(addr(out), zero);
-        self.emit(MirStmt::ConstInt {
-            dst: first,
-            value: 45,
+        let count = self.new_temp(Type::I27);
+        self.emit(MirStmt::Copy {
+            dst: count,
+            src: end,
         });
+        let digits = self.new_block();
+        let done = self.new_block();
         self.set_term(MirTerm::Goto(digits));
         self.switch_to(digits);
         self.emit(MirStmt::Binary {
@@ -438,6 +424,48 @@ impl LowerCtx<'_> {
         let more = self.binary(BinaryOp::Ne, magnitude, zero, Type::Bool);
         self.branch(more, digits, done);
         self.switch_to(done);
+    }
+
+    // Returns the start of the reserved suffix after the sign and digits.
+    fn write_decimal(
+        &mut self,
+        magnitude: Place,
+        negative: Place,
+        out: Place,
+        suffix: Option<Place>,
+    ) -> Place {
+        let end = self.decimal_width(magnitude);
+        let sign = self.new_block();
+        let allocate = self.new_block();
+        self.branch(negative, sign, allocate);
+        self.switch_to(sign);
+        let one = self.word(1);
+        self.emit(MirStmt::Binary {
+            dst: end,
+            op: BinaryOp::Add,
+            lhs: end,
+            rhs: one,
+        });
+        self.set_term(MirTerm::Goto(allocate));
+        self.switch_to(allocate);
+        let capacity = suffix.map_or(end, |extra| {
+            self.binary(BinaryOp::Add, end, extra, Type::I27)
+        });
+        self.alloc_string(out, capacity);
+        let sign = self.new_block();
+        let digits = self.new_block();
+        self.branch(negative, sign, digits);
+        self.switch_to(sign);
+        let zero = self.word(0);
+        let first = self.byte_place(addr(out), zero);
+        self.emit(MirStmt::ConstInt {
+            dst: first,
+            value: 45,
+        });
+        self.set_term(MirTerm::Goto(digits));
+        self.switch_to(digits);
+        self.write_decimal_digits(magnitude, out, end);
+        end
     }
 
     fn format_float(&mut self, value: Place, out: Place) {
@@ -484,17 +512,44 @@ impl LowerCtx<'_> {
         });
         self.set_term(MirTerm::Goto(measure));
         self.switch_to(measure);
-        let limit = self.word(btvm::core::H);
+        let limit = self.word(btvm::core::H - 1);
         let limit = self.coerce_temp(limit, Type::F54);
-        let too_large = self.binary(BinaryOp::Gt, mag, limit, Type::Bool);
-        let clamp = self.new_block();
+        let scientific = self.binary(BinaryOp::Ge, mag, limit, Type::Bool);
+        let exp = self.word(0);
+        let normalize = self.new_block();
         let convert = self.new_block();
-        self.branch(too_large, clamp, convert);
-        self.switch_to(clamp);
-        self.emit(MirStmt::Copy {
-            dst: mag,
-            src: limit,
-        });
+        self.branch(scientific, normalize, convert);
+        self.switch_to(normalize);
+        for (literal, step) in [("1e100", 100), ("1e10", 10), ("10", 1)] {
+            let factor = self.new_temp(Type::F54);
+            let value =
+                crate::btf_lit::parse_decimal_btf(literal, false, btvm::btf::FloatFormat::Float54)
+                    .expect("valid decimal scaling factor");
+            self.emit(MirStmt::ConstFloat { dst: factor, value });
+            let step = self.word(step);
+            let check = self.new_block();
+            let divide = self.new_block();
+            let next = self.new_block();
+            self.set_term(MirTerm::Goto(check));
+            self.switch_to(check);
+            let large = self.binary(BinaryOp::Ge, mag, factor, Type::Bool);
+            self.branch(large, divide, next);
+            self.switch_to(divide);
+            self.emit(MirStmt::Binary {
+                dst: mag,
+                op: BinaryOp::Div,
+                lhs: mag,
+                rhs: factor,
+            });
+            self.emit(MirStmt::Binary {
+                dst: exp,
+                op: BinaryOp::Add,
+                lhs: exp,
+                rhs: step,
+            });
+            self.set_term(MirTerm::Goto(check));
+            self.switch_to(next);
+        }
         self.set_term(MirTerm::Goto(convert));
 
         self.switch_to(convert);
@@ -522,17 +577,55 @@ impl LowerCtx<'_> {
         let carry = self.binary(BinaryOp::Div, millionths, million, Type::I27);
         let integer = self.binary(BinaryOp::Add, whole, carry, Type::I27);
         let digits = self.binary(BinaryOp::Mod, millionths, million, Type::I27);
-        // Reserve six fractional digits. Keep cap for unmapping and trim len after writing.
-        self.write_decimal(integer, negative, out, 7);
-        let seven = self.word(7);
-        let point = self.binary(BinaryOp::Sub, cap(out), seven, Type::I27);
+        let suffix = self.word(7); // Decimal point and up to six fractional digits.
+        let ten = self.word(10);
+        let exp_width = self.new_temp(Type::I27);
+        let exponent = self.new_block();
+        let carry_exponent = self.new_block();
+        let measure_exponent = self.new_block();
+        let mantissa = self.new_block();
+        self.branch(scientific, exponent, mantissa);
+        self.switch_to(exponent);
+        let overflow = self.binary(BinaryOp::Ge, integer, ten, Type::Bool);
+        self.branch(overflow, carry_exponent, measure_exponent);
+        self.switch_to(carry_exponent);
+        self.emit(MirStmt::Copy {
+            dst: integer,
+            src: one,
+        });
+        self.emit(MirStmt::Copy {
+            dst: digits,
+            src: zero,
+        });
+        self.emit(MirStmt::Binary {
+            dst: exp,
+            op: BinaryOp::Add,
+            lhs: exp,
+            rhs: one,
+        });
+        self.set_term(MirTerm::Goto(measure_exponent));
+        self.switch_to(measure_exponent);
+        let width = self.decimal_width(exp);
+        self.emit(MirStmt::Copy {
+            dst: exp_width,
+            src: width,
+        });
+        let extra = self.binary(BinaryOp::Add, exp_width, one, Type::I27);
+        self.emit(MirStmt::Binary {
+            dst: suffix,
+            op: BinaryOp::Add,
+            lhs: suffix,
+            rhs: extra,
+        });
+        self.set_term(MirTerm::Goto(mantissa));
+        self.switch_to(mantissa);
+        let point = self.write_decimal(integer, negative, out, Some(suffix));
         let dot = self.byte_place(addr(out), point);
         self.emit(MirStmt::ConstInt {
             dst: dot,
             value: 46,
         });
         let ascii_zero = self.word(48);
-        let ten = self.word(10);
         let divisor = self.word(100_000);
         let index = self.binary(BinaryOp::Add, point, one, Type::I27);
         let write = self.new_block();
@@ -571,6 +664,21 @@ impl LowerCtx<'_> {
             dst: len(out),
             src: index,
         });
+        let write_exponent = self.new_block();
+        self.branch(scientific, write_exponent, done);
+        self.switch_to(write_exponent);
+        let marker = self.byte_place(addr(out), index);
+        self.emit(MirStmt::ConstInt {
+            dst: marker,
+            value: i64::from(b'e'),
+        });
+        let start = self.binary(BinaryOp::Add, index, one, Type::I27);
+        let end = self.binary(BinaryOp::Add, start, exp_width, Type::I27);
+        self.emit(MirStmt::Copy {
+            dst: len(out),
+            src: end,
+        });
+        self.write_decimal_digits(exp, out, end);
         self.set_term(MirTerm::Goto(done));
         self.switch_to(done);
     }

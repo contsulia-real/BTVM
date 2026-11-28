@@ -1562,30 +1562,33 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
         ));
     }
 
-    // Pass 2: Check all concrete functions & methods, then drain monomorphization worklist until empty.
-    for pf in pending_top_funcs {
-        checker.check_func_body(
-            &scopes[pf.mod_id.0],
-            &scopes,
-            pf.id,
-            &pf.sig,
-            pf.decl,
-            &[],
-            SubstEnv::empty(),
-            0,
-        )?;
-    }
-    for pm in pending_methods {
-        checker.check_func_body(
-            &scopes[pm.mod_id.0],
-            &scopes,
-            pm.id,
-            &pm.sig,
-            pm.decl,
-            &[],
-            SubstEnv::empty(),
-            0,
-        )?;
+    // Pass 2: Check all concrete methods & top functions module-by-module in topological order,
+    // then drain the monomorphization worklist until empty.
+    for &mid in &graph.topo_order {
+        for pm in pending_methods.iter().filter(|pm| pm.mod_id == mid) {
+            checker.check_func_body(
+                &scopes[pm.mod_id.0],
+                &scopes,
+                pm.id,
+                &pm.sig,
+                pm.decl,
+                &[],
+                SubstEnv::empty(),
+                0,
+            )?;
+        }
+        for pf in pending_top_funcs.iter().filter(|pf| pf.mod_id == mid) {
+            checker.check_func_body(
+                &scopes[pf.mod_id.0],
+                &scopes,
+                pf.id,
+                &pf.sig,
+                pf.decl,
+                &[],
+                SubstEnv::empty(),
+                0,
+            )?;
+        }
     }
     loop {
         checker.check_pending_impls(&scopes)?;
@@ -2952,6 +2955,7 @@ struct Checker<'ast> {
     impls: ImplTable<'ast>,
     global_borrows: Rc<BorrowFacts>,
     global_view_checks: GlobalViewChecks,
+    func_clears_var_params: HashMap<FuncId, Vec<bool>>,
     globals: Vec<TypedGlobal>,
     funcs: Vec<Option<TypedFunc>>,
     methods: HashMap<(Type, String), FuncSig>,
@@ -2985,6 +2989,7 @@ impl<'ast> Checker<'ast> {
             impls: ImplTable::default(),
             global_borrows: Rc::default(),
             global_view_checks: GlobalViewChecks::default(),
+            func_clears_var_params: HashMap::new(),
             globals: Vec::new(),
             funcs: Vec::new(),
             methods: HashMap::new(),
@@ -3808,6 +3813,7 @@ impl<'ast> Checker<'ast> {
             ));
         }
 
+        fn_ctx.finish_var_param_clears(id);
         fn_ctx.finish_global_returns(id);
         let locals = std::mem::take(&mut fn_ctx.locals);
         self.funcs[id.0] = Some(TypedFunc {
@@ -4373,26 +4379,41 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
             if is_variadic {
                 let param = &params[fixed];
                 let tail = &arg_exprs[fixed..];
-                let mut first = None;
-                let elem = if let Some(ty) = try_resolve_type_partial(
-                    &param.ty,
-                    def_mod,
-                    self.all_scopes,
-                    self.checker,
-                    &infer_subst,
-                ) {
-                    ty
-                } else if let Some(arg) = tail.first() {
-                    let (source, spread) = match &arg.kind {
-                        ExprKind::Spread(inner) => (inner.as_ref(), true),
-                        _ => (*arg, false),
+                let exclusive = arg_paths
+                    .iter()
+                    .filter(|p| p.1)
+                    .map(|p| &p.2)
+                    .collect::<Vec<_>>();
+                let resolve_tail_hint = |checker: &mut Checker<'ast>, subst: &SubstEnv| {
+                    try_resolve_type_partial(&param.ty, def_mod, self.all_scopes, checker, subst)
+                        .or_else(|| {
+                            hint_subst_opt.as_ref().and_then(|hs| {
+                                try_resolve_type_partial(
+                                    &param.ty,
+                                    def_mod,
+                                    self.all_scopes,
+                                    checker,
+                                    hs,
+                                )
+                            })
+                        })
+                };
+                if tail.is_empty() {
+                    let elem = resolve_tail_hint(self.checker, &infer_subst).ok_or_else(|| {
+                        CompileError::new(
+                            span,
+                            "cannot infer variadic element type from empty argument list",
+                        )
+                    })?;
+                    let sid = self.checker.types.intern_slice(elem);
+                    packed = Some(self.check_variadic_args(sid, tail, None, &exclusive, span)?);
+                } else if matches!(tail, [arg] if matches!(&arg.kind, ExprKind::Spread(_))) {
+                    let arg = tail[0];
+                    let ExprKind::Spread(inner) = &arg.kind else {
+                        unreachable!();
                     };
-                    let value = self.check_expr(source, None)?;
-                    let actual = if spread {
-                        self.spread_element(&value)?
-                    } else {
-                        value.ty
-                    };
+                    let value = self.check_expr(inner, None)?;
+                    let actual = self.spread_element(&value)?;
                     unify_type_ref(
                         &param.ty,
                         actual,
@@ -4405,8 +4426,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         false,
                         arg.span,
                     )?;
-                    first = Some(value);
-                    resolve_type(
+                    let elem = resolve_type(
                         &param.ty,
                         def_mod,
                         self.all_scopes,
@@ -4414,24 +4434,87 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         &infer_subst,
                         true,
                         self.mono_depth,
-                    )?
-                } else if let Some(ty) = hint_subst_opt.as_ref().and_then(|hs| {
-                    try_resolve_type_partial(&param.ty, def_mod, self.all_scopes, self.checker, hs)
-                }) {
-                    ty
+                    )?;
+                    let sid = self.checker.types.intern_slice(elem);
+                    packed =
+                        Some(self.check_variadic_args(sid, tail, Some(value), &exclusive, span)?);
                 } else {
-                    return Err(CompileError::new(
+                    let mut checked_tail = Vec::with_capacity(tail.len());
+                    for arg in tail {
+                        if matches!(arg.kind, ExprKind::Spread(_)) {
+                            return Err(CompileError::new(
+                                arg.span,
+                                "spread cannot be mixed with other variadic arguments",
+                            ));
+                        }
+                        let arg_hint = resolve_tail_hint(self.checker, &infer_subst);
+                        let value = self.check_expr(arg, arg_hint)?;
+                        unify_type_ref(
+                            &param.ty,
+                            value.ty,
+                            def_mod,
+                            self.all_scopes,
+                            generic_params,
+                            &mut infer_subst,
+                            &mut expandable,
+                            self.checker,
+                            true,
+                            arg.span,
+                        )?;
+                        if self.checker.types.is_move(value.ty)
+                            || matches!(value.ty, Type::IfaceView(..))
+                        {
+                            self.borrow_variadic_place(&value, &exclusive)?;
+                        }
+                        self.hold_expr_borrows(&value);
+                        checked_tail.push(value);
+                    }
+                    let elem = resolve_type(
+                        &param.ty,
+                        def_mod,
+                        self.all_scopes,
+                        self.checker,
+                        &infer_subst,
+                        true,
+                        self.mono_depth,
+                    )?;
+                    let sid = self.checker.types.intern_slice(elem);
+                    let mut elems = Vec::with_capacity(checked_tail.len());
+                    let elem_needs_borrow =
+                        self.checker.types.is_move(elem) || matches!(elem, Type::IfaceView(..));
+                    for (value, arg) in checked_tail.into_iter().zip(tail) {
+                        if elem_needs_borrow
+                            && !(self.checker.types.is_move(value.ty)
+                                || matches!(value.ty, Type::IfaceView(..)))
+                        {
+                            self.borrow_variadic_place(&value, &exclusive)?;
+                        }
+                        let coerced = if let Type::IfaceView(iface, false) = elem {
+                            self.check_iface_cast(value, iface, false, arg.span)?
+                        } else {
+                            self.coerce_to(value, elem, arg.span)?
+                        };
+                        self.hold_expr_borrows(&coerced);
+                        elems.push(coerced);
+                    }
+                    if !elems.is_empty() && self.checker.types.width_trits(elem) != 0 {
+                        let len = u32::try_from(elems.len()).map_err(|_| {
+                            CompileError::new(span, "variadic argument count exceeds u32")
+                        })?;
+                        self.checker
+                            .types
+                            .intern_vec_checked(elem, len)
+                            .map_err(|m| CompileError::new(span, m))?;
+                    }
+                    packed = Some(TypedExpr {
+                        kind: TypedExprKind::MakeSlice {
+                            elems,
+                            slice_id: sid,
+                        },
+                        ty: Type::Slice(sid),
                         span,
-                        "cannot infer variadic element type from empty argument list",
-                    ));
-                };
-                let sid = self.checker.types.intern_slice(elem);
-                let exclusive = arg_paths
-                    .iter()
-                    .filter(|p| p.1)
-                    .map(|p| &p.2)
-                    .collect::<Vec<_>>();
-                packed = Some(self.check_variadic_args(sid, tail, first, &exclusive, span)?);
+                    });
+                }
             }
             Ok(())
         })();
@@ -4542,7 +4625,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         }
 
         final_args.extend(packed);
-        self.propagate_var_argument_borrows(&sig.params, &final_args, span)?;
+        self.propagate_var_argument_borrows(Some(sig.id), &sig.params, &final_args, span)?;
         Ok(TypedExpr {
             kind: TypedExprKind::Call {
                 func: sig.id,
@@ -4742,6 +4825,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         ),
                     ));
                 }
+                nested.finish_var_param_clears(sig.id);
                 nested.finish_global_returns(sig.id);
                 self.checker.funcs[sig.id.0] = Some(TypedFunc {
                     id: sig.id,
@@ -5346,7 +5430,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                                 "variadic slices are read-only; cannot iterate with `for var`",
                             ));
                         }
-                        self.checker.types.slice_def(id).elem
+                        self.checker.types.slice_def(id).readonly_elem()
                     }
                     _ => {
                         return Err(CompileError::new(
@@ -7007,6 +7091,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         span: Span,
     ) -> Result<TypedExpr, CompileError> {
         let typed_args = self.check_call_args(
+            Some(sig.id),
             &sig.params,
             sig.is_variadic,
             display_name,
@@ -7024,9 +7109,11 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn check_call_args(
         &mut self,
+        callee: Option<FuncId>,
         params: &[(ParamMode, String, Type)],
         is_variadic: bool,
         display_name: &str,
@@ -7187,7 +7274,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
             }
         }
 
-        self.propagate_var_argument_borrows(params, &typed_args, span)?;
+        self.propagate_var_argument_borrows(callee, params, &typed_args, span)?;
         Ok(typed_args)
     }
 
@@ -7351,7 +7438,13 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         let is_variadic = method.is_variadic;
         let ty = method.return_type;
         let mut_self = method.self_mode == Some(SelfParam::Var);
-        if mut_self && Self::is_slice_element(&receiver) {
+        if mut_self
+            && (Self::is_slice_element(&receiver)
+                || self
+                    .expr_origins(&receiver)
+                    .iter()
+                    .any(|o| o.from_readonly_slice))
+        {
             return Err(CompileError::new(
                 span,
                 "cannot mutably borrow a variadic slice element",
@@ -7368,7 +7461,8 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         }
         let recv_origins = self.receiver_origins(&receiver);
         self.hold_origins(&recv_origins);
-        let args = self.check_call_args(&params, is_variadic, name, &arg_exprs, None, span)?;
+        let args =
+            self.check_call_args(None, &params, is_variadic, name, &arg_exprs, None, span)?;
         self.propagate_receiver_borrows(&recv_origins, recv_path.as_ref(), mut_self, &args, span)?;
         Ok(TypedExpr {
             kind: TypedExprKind::IfaceCall {
@@ -7699,6 +7793,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
             recv_typed.ty,
             method,
             false,
+            1 + explicit_args.len(),
             ModuleId(self.scope.mod_id),
             self.all_scopes,
             self.mono_depth,
@@ -9651,7 +9746,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                                 index: Box::new(idx_i27),
                                 elem_width_trits: def.elem_width_trits,
                             },
-                            ty: def.elem,
+                            ty: def.readonly_elem(),
                             span: expr.span,
                         }
                     }
@@ -10311,6 +10406,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         recv_ty,
                         member,
                         true,
+                        args.len(),
                         ModuleId(self.scope.mod_id),
                         self.all_scopes,
                         self.mono_depth,
@@ -10488,6 +10584,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         recv_ty,
                         member,
                         true,
+                        args.len(),
                         ModuleId(self.scope.mod_id),
                         self.all_scopes,
                         self.mono_depth,
@@ -11657,7 +11754,7 @@ fn stmt_span(stmt: &Stmt) -> Span {
 #[derive(Default)]
 struct FuncGlobalSummary {
     iface_calls: Vec<(crate::types::IfaceId, usize)>,
-    iface_global_args: Vec<(IfaceId, usize, usize, VarId)>,
+    iface_global_args: Vec<(IfaceId, usize, usize, VarId, Span)>,
     direct_reads: HashSet<VarId>,
     direct_writes: HashSet<VarId>,
     direct_callees: HashSet<FuncId>,
@@ -11675,6 +11772,28 @@ fn extract_global_root(expr: &TypedExpr) -> Option<VarId> {
         | TypedExprKind::SliceIndex { slice: base, .. }
         | TypedExprKind::ListIndex { target: base, .. } => extract_global_root(base),
         _ => None,
+    }
+}
+
+fn visit_argument_globals(arg: &TypedExpr, mut visit: impl FnMut(VarId, Span)) {
+    match &arg.kind {
+        TypedExprKind::SpreadSlice { source, .. } => {
+            if let Some(id) = extract_global_root(source) {
+                visit(id, arg.span);
+            }
+        }
+        TypedExprKind::MakeSlice { elems, .. } => {
+            for elem in elems.iter().filter(|e| e.ty.is_composite()) {
+                if let Some(id) = extract_global_root(elem) {
+                    visit(id, elem.span);
+                }
+            }
+        }
+        _ => {
+            if let Some(id) = extract_global_root(arg) {
+                visit(id, arg.span);
+            }
+        }
     }
 }
 
@@ -11754,10 +11873,11 @@ fn collect_expr_globals(expr: &TypedExpr, funcs: &[TypedFunc], out: &mut FuncGlo
             out.iface_calls.push((*iface_id, *method_idx));
             collect_expr_globals(receiver, funcs, out);
             for (index, arg) in args.iter().enumerate() {
-                if let Some(id) = extract_global_root(arg) {
+                visit_argument_globals(arg, |id, span| {
+                    out.direct_reads.insert(id);
                     out.iface_global_args
-                        .push((*iface_id, *method_idx, index, id));
-                }
+                        .push((*iface_id, *method_idx, index, id, span));
+                });
                 collect_expr_globals(arg, funcs, out);
             }
         }
@@ -11842,15 +11962,14 @@ fn collect_expr_globals(expr: &TypedExpr, funcs: &[TypedFunc], out: &mut FuncGlo
             let callee = &funcs[callee_id.0];
             for (arg, pid) in args.iter().zip(&callee.params) {
                 let pvar = &callee.locals[pid.0];
-                if let Some(gid) = extract_global_root(arg) {
-                    if pvar.is_var {
+                if pvar.is_var || pvar.ty.is_composite() || matches!(pvar.ty, Type::Slice(_)) {
+                    visit_argument_globals(arg, |gid, span| {
                         out.direct_reads.insert(gid);
-                        out.direct_writes.insert(gid);
-                        out.borrow_sites.push((*callee_id, gid, true, arg.span));
-                    } else if pvar.ty.is_composite() {
-                        out.direct_reads.insert(gid);
-                        out.borrow_sites.push((*callee_id, gid, false, arg.span));
-                    }
+                        if pvar.is_var {
+                            out.direct_writes.insert(gid);
+                        }
+                        out.borrow_sites.push((*callee_id, gid, pvar.is_var, span));
+                    });
                 }
                 collect_expr_globals(arg, funcs, out);
             }
@@ -11992,19 +12111,23 @@ fn verify_global_borrow_exclusivity(
     for f in funcs {
         let mut s = FuncGlobalSummary::default();
         collect_block_globals(&f.body, funcs, &mut s);
-        for &(iface, slot, index, id) in &s.iface_global_args {
-            if types.ifaces[iface.0].methods[slot].params[index].0 == ParamMode::Var {
+        for &(iface, slot, index, id, span) in &s.iface_global_args {
+            let (mode, ty) = types.ifaces[iface.0].methods[slot].params[index];
+            let mutable = mode == ParamMode::Var;
+            if mutable {
                 s.direct_writes.insert(id);
+            }
+            if mutable || ty.is_composite() || matches!(ty, Type::Slice(_)) {
+                s.borrow_sites.extend(
+                    BorrowCall::Dynamic(iface, slot)
+                        .targets(types)
+                        .map(|callee| (callee, id, mutable, span)),
+                );
             }
         }
         for (iface, slot) in &s.iface_calls {
-            s.direct_callees.extend(
-                types
-                    .vtables
-                    .iter()
-                    .filter(|v| v.iface_id == *iface)
-                    .map(|v| FuncId(v.methods[*slot])),
-            );
+            s.direct_callees
+                .extend(BorrowCall::Dynamic(*iface, *slot).targets(types));
         }
         summaries.push(s);
     }

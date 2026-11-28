@@ -3906,7 +3906,6 @@ impl<'a> LowerCtx<'a> {
                     }
                     if !is_var
                         && !is_move
-                        && !borrow_self
                         && !self.types.is_move(p.ty)
                         && args[i + 1..]
                             .iter()

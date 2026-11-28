@@ -36,24 +36,24 @@ pub struct AtomicI27 {
         return out
     }
 
-    pub func store(self, desired: i27) -> unit {
+    pub func store(var self, desired: i27) -> unit {
         self.swap(desired)
     }
 
-    pub func swap(self, desired: i27) -> i27 {
+    pub func swap(var self, desired: i27) -> i27 {
         var old: i27 = 0
         unsafe { asm { XCHG [old], [self.value], [desired] } }
         return old
     }
 
-    pub func compare_exchange(self, expected: i27, desired: i27) -> bool {
+    pub func compare_exchange(var self, expected: i27, desired: i27) -> bool {
         var old: i27 = 0
         var status: trit = 0t0
         unsafe { asm { CAS [old], [status], [self.value], [expected], [desired] } }
         return status == 0t+
     }
 
-    pub func fetch_add(self, delta: i27) -> i27 {
+    pub func fetch_add(var self, delta: i27) -> i27 {
         var old = self.load()
         while !self.compare_exchange(old, old + delta) {
             old = self.load()
@@ -61,7 +61,7 @@ pub struct AtomicI27 {
         return old
     }
 
-    pub func fetch_sub(self, delta: i27) -> i27 {
+    pub func fetch_sub(var self, delta: i27) -> i27 {
         return self.fetch_add(-delta)
     }
 }
@@ -103,6 +103,9 @@ pub struct TaskHandle {
     }
 
     pub func spawn_with_stack(task: var Task, stack_trits: i27) -> Result<TaskHandle, Error> {
+        if controller_id() != 0 {
+            return Err(Error { code: sys.EACCES })
+        }
         if stack_trits < GUARD_TRITS or stack_trits > -sys.NULL_ADDR - GUARD_TRITS {
             return Err(Error { code: sys.EINVAL })
         }
@@ -192,13 +195,27 @@ pub struct Scope {
 
     pub func join_all(var self) -> Result<list<JoinOutcome>, Error> {
         val count = self.handles.len()
-        var outcomes = list<JoinOutcome>.with_capacity(count)?
+        var outcomes = list<JoinOutcome>.new()
+        var failed = false
+        var err_code: i27 = 0
         var i: i27 = 0
         while i < count {
-            outcomes.push(self.handles[i].join())
+            val outcome = self.handles[i].join()
+            if !failed {
+                match outcomes.try_push(outcome) {
+                    Ok -> {}
+                    Err(err) -> {
+                        failed = true
+                        err_code = err.code
+                    }
+                }
+            }
             i += 1
         }
         self.handles.clear()
+        if failed {
+            return Err(Error { code: err_code })
+        }
         return Ok(move outcomes)
     }
 }

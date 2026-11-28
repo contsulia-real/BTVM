@@ -18,6 +18,15 @@ pub struct SliceDef {
     pub elem_width_trits: u32,
 }
 
+impl SliceDef {
+    pub fn readonly_elem(&self) -> Type {
+        match self.elem {
+            Type::IfaceView(iface, _) => Type::IfaceView(iface, false),
+            elem => elem,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ListDef {
     pub id: ListId,

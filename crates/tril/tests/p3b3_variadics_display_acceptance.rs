@@ -280,3 +280,170 @@ fn zero_width_elements_are_evaluated_and_counted() {
         22,
     );
 }
+
+#[test]
+fn variadic_spread_and_elements_track_global_borrows() {
+    let bad_call_spread = r#"
+        var nums: vec<i27, 2> = [1, 2]
+        func peek(...xs: i27) -> i27 {
+            nums[0] = 9
+            return xs[0]
+        }
+        func main() -> i27 { return peek(...nums) }
+    "#;
+    assert!(tril::check(bad_call_spread).is_err());
+
+    let bad_iface_spread = r#"
+        var nums: vec<i27, 2> = [1, 2]
+        interface Peeker { func peek(self, ...xs: i27) -> i27 }
+        extend i27: Peeker {
+            func peek(self, ...xs: i27) -> i27 {
+                nums[0] = 9
+                return self + xs[0]
+            }
+        }
+        func main() -> i27 {
+            val k: i27 = 1
+            val p = k as Peeker
+            return p.peek(...nums)
+        }
+    "#;
+    assert!(tril::check(bad_iface_spread).is_err());
+
+    let bad_elem_spread = r#"
+        struct Box { val x: i27 }
+        var boxes: vec<Box, 1> = [Box { x: 4 }]
+        func peek(...xs: Box) -> i27 {
+            boxes[0] = Box { x: 9 }
+            return xs[0].x
+        }
+        func main() -> i27 { return peek(boxes[0]) }
+    "#;
+    assert!(tril::check(bad_elem_spread).is_err());
+
+    execute(
+        r#"
+        var nums: vec<i27, 2> = [3, 5]
+        func peek(...xs: i27) -> i27 {
+            return xs[0] + nums[1]
+        }
+        func main() -> i27 { return peek(...nums) }
+        "#,
+        8,
+    );
+}
+
+#[test]
+fn variadic_view_slice_elements_stay_readonly_after_binding() {
+    let prelude = r#"
+        interface Inc {
+            func inc(var self) -> i27
+            func get(self) -> i27
+        }
+        struct Counter: Inc {
+            var n: i27
+            func inc(var self) -> i27 { self.n += 1; return self.n }
+            func get(self) -> i27 { return self.n }
+        }
+        struct Holder { var v: var Inc }
+    "#;
+    for bad in [
+        "func f(...xs: var Inc) -> i27 { val x = xs[0]; return x.inc() }",
+        "func f(...xs: var Inc) -> i27 { for x in xs { return x.inc() }; return 0 }",
+        "func f(...hs: Holder) -> i27 { val h = hs[0]; return h.v.inc() }",
+        "func f(...hs: Holder) -> i27 { for h in hs { return h.v.inc() }; return 0 }",
+    ] {
+        let src = format!("{prelude}\n{bad}\nfunc main() -> i27 {{ return 0 }}");
+        assert!(tril::check(&src).is_err(), "accepted {bad}");
+    }
+
+    execute(
+        &format!(
+            r#"{prelude}
+            func sum(...xs: var Inc) -> i27 {{
+                val first = xs[0]
+                var total = first.get()
+                for x in xs {{ total += x.get() }}
+                return total
+            }}
+            func main() -> i27 {{
+                var a = Counter {{ n: 4 }}
+                var b = Counter {{ n: 6 }}
+                return sum(a as var Inc, b as var Inc)
+            }}"#
+        ),
+        14,
+    );
+}
+
+#[test]
+fn large_finite_floats_format_with_exponents() {
+    let src = r#"
+        use std.io.print
+        func main() -> Result<i27, Error> {
+            val a: f54 = 1.0e20
+            val b: f54 = 2.0e20
+            val c: f54 = -3.5e20
+            val d: f54 = 1.0e120
+            if (a to string) == (b to string) { return Ok(1) }
+            print(a, "|", b, "|", c, "|", d)?
+            return Ok(0)
+        }
+    "#;
+    let (code, state, capture, _) = execute_with_mem(src, MemoryHost::new);
+    assert_eq!(state, ExecState::Halted);
+    assert_eq!(code, 0);
+    let out = String::from_utf8(capture.stdout).unwrap();
+    let parts: Vec<&str> = out.split('|').collect();
+    assert_eq!(parts.len(), 4, "unexpected output: {out:?}");
+    assert_ne!(parts[0], parts[1]);
+    assert!(parts[0].ends_with("e20"), "{out:?}");
+    assert!(parts[1].ends_with("e20"), "{out:?}");
+    assert!(
+        parts[2].starts_with('-') && parts[2].ends_with("e20"),
+        "{out:?}"
+    );
+    assert!(parts[3].ends_with("e120"), "{out:?}");
+}
+
+#[test]
+fn generic_variadic_inference_considers_all_tail_args_and_return_hint() {
+    execute(
+        r#"
+        func count<T>(...xs: T) -> i27 { return xs.len() }
+        func first<T>(...xs: T) -> T { return xs[0] }
+        func main() -> i27 {
+            val a: i9 = 7
+            val b: i27 = 100000
+            val n: i9 = first(1)
+            val m: i27 = first(a, b)
+            return count(a, b) + n + m
+        }"#,
+        10,
+    );
+}
+
+#[test]
+fn user_fmt_methods_are_not_masked_by_builtin_display() {
+    execute(
+        r#"
+        use std.io.println
+        interface FlagFmt { func fmt(self, flag: bool) -> i27 }
+        extend i27: FlagFmt {
+            func fmt(self, flag: bool) -> i27 {
+                if flag { return self + 1 }
+                return self
+            }
+        }
+        func main() -> Result<i27, Error> {
+            val s = (12).fmt()
+            if s != "12" { return Ok(1) }
+            val n: i27 = 5
+            if n.fmt(true) != 6 { return Ok(2) }
+            println(1)?
+            if n.fmt(false) != 5 { return Ok(3) }
+            return Ok(0)
+        }"#,
+        0,
+    );
+}
