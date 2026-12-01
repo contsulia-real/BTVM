@@ -436,6 +436,15 @@ pub fn unpack_5trits(mut byte: u8) -> Result<[Trit; 5], CoreError> {
     Ok(trits)
 }
 
+pub fn trit_chars(trits: &[Trit]) -> impl Iterator<Item = char> + '_ {
+    trits.iter().map(|&trit| match trit {
+        -1 => '-',
+        0 => '0',
+        1 => '+',
+        _ => unreachable!("invalid trit {trit}"),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

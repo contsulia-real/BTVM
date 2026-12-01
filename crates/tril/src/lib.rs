@@ -107,7 +107,7 @@ pub fn compile_file_to_tasm(entry_path: &Path) -> Result<String, CompileError> {
 }
 
 fn assemble_tasm(tasm: &str) -> Result<TefProgram, CompileError> {
-    btvm::assembler::assemble(tasm).map_err(|err| {
+    tasm::assemble(tasm).map_err(|err| {
         CompileError::new(
             span::Span::default(),
             format!("internal assembler error: {err}\n--- emitted TASM ---\n{tasm}"),

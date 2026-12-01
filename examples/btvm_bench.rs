@@ -1,12 +1,12 @@
 use std::fmt::Write;
 use std::time::{Duration, Instant};
 
-use btvm::assembler::assemble_to_bytes;
 use btvm::btf::{self, FloatFormat::Float54};
 use btvm::core::{encode_balanced_i64, Trit, Width, BANK_SIZE, H};
 use btvm::memory::Memory;
 use btvm::tef::TefProgram;
 use btvm::vm::{ExecState, ScheduleMode, Vm};
+use tasm::assemble_to_bytes;
 
 const DATA: i64 = 1_000_000;
 const LEFT: i64 = 734_153;

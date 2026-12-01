@@ -1611,7 +1611,8 @@ mod tests {
 
     fn commit_vector(memory: &mut Memory, instruction: &str, shared: bool) {
         let source = format!(".entry {PC}\n.segment code, {PC}, x\n{instruction}");
-        let program = crate::assembler::assemble(&source).unwrap();
+        let bytes = tasm::assemble_to_bytes(&source).unwrap();
+        let program = crate::tef::TefProgram::from_bytes(&bytes).unwrap();
         let code = &program.segments[0];
         memory
             .load_region(

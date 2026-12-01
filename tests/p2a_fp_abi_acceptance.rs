@@ -1,9 +1,8 @@
-use btvm::assembler::assemble;
 use btvm::core::{decode_balanced_i64, encode_balanced_i64, Width, H};
-use btvm::disassembler::disassemble;
 use btvm::isa::{decode_instruction, DecodeError};
 use btvm::tef::TefProgram;
 use btvm::vm::{ExecState, FaultDetail, FaultKind, ScheduleMode, Vm};
+use tasm::{assemble, disassemble};
 
 const MODES: [ScheduleMode; 2] = [ScheduleMode::RoundRobin, ScheduleMode::BankParallel];
 const RECURSIVE: &str = include_str!("../examples/ati_recursive_parallel.tasm");

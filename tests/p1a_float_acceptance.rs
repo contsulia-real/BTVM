@@ -5,13 +5,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use btvm::assembler::assemble_to_bytes;
 use btvm::btf::FloatFormat::{self, Float27, Float54};
 use btvm::core::{decode_balanced_i64, encode_balanced_int, h_bound, pow3, Trit, BANK_SIZE, H};
-use btvm::disassembler::disassemble_bytes;
 use btvm::isa::{Opcode, OpcodeGroup, OPCODE_SPECS};
 use btvm::tef::TefProgram;
 use btvm::vm::{ExecState, Fault, FaultDetail, FaultKind, Vm};
+use tasm::{assemble_to_bytes, disassemble_bytes};
 
 fn load(source: &str) -> (TefProgram, String, Vm) {
     let bytes = assemble_to_bytes(source).unwrap_or_else(|error| panic!("{error}\n{source}"));
@@ -602,20 +601,18 @@ fn cli(args: &[&OsStr]) -> Output {
         .unwrap()
 }
 
-fn cli_file(command: &str, input: &Path, output: &Path) {
-    let result = cli(&[
-        command.as_ref(),
-        input.as_os_str(),
-        "-o".as_ref(),
-        output.as_os_str(),
-    ]);
-    assert_eq!(
-        result.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    assert!(result.stderr.is_empty());
+fn tasm_file(disassemble: bool, input: &Path, output: &Path) {
+    let mut args: Vec<&OsStr> = Vec::new();
+    if disassemble {
+        args.push("--disassemble".as_ref());
+    }
+    args.extend([input.as_os_str(), "-o".as_ref(), output.as_os_str()]);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let status = tasm::cli::run_args(args, &mut out, &mut err);
+    assert_eq!(status, 0, "{}", String::from_utf8_lossy(&err));
+    assert!(out.is_empty());
+    assert!(err.is_empty());
 }
 
 #[test]
@@ -632,9 +629,9 @@ fn real_cli_round_trips_and_prints_memory_and_conversion_faults() {
          src: .word 7\ndst: .reserve 27\ntmp: .reserve 54\n"
     );
     fs::write(&source_path, &source).unwrap();
-    cli_file("assemble", &source_path, &image);
-    cli_file("disassemble", &image, &disassembly);
-    cli_file("assemble", &disassembly, &round);
+    tasm_file(false, &source_path, &image);
+    tasm_file(true, &image, &disassembly);
+    tasm_file(false, &disassembly, &round);
     let bytes = fs::read(&round).unwrap();
     assert_eq!(bytes, fs::read(&image).unwrap());
     assert_eq!(bytes, assemble_to_bytes(&source).unwrap());
@@ -675,7 +672,7 @@ fn real_cli_round_trips_and_prints_memory_and_conversion_faults() {
         Some(FaultDetail::ElementIndex(1)),
     );
     fs::write(&source_path, &source).unwrap();
-    cli_file("assemble", &source_path, &image);
+    tasm_file(false, &source_path, &image);
     let result = cli(&[
         "run".as_ref(),
         image.as_os_str(),

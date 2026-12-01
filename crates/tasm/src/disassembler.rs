@@ -2,13 +2,13 @@
 
 use std::fmt::Write;
 
-use crate::btf::FloatFormat::Float27;
-use crate::core::{decode_balanced_i64, Trit};
-use crate::isa::{
+use btvm::btf::FloatFormat::Float27;
+use btvm::core::{decode_balanced_i64, trit_chars, Trit};
+use btvm::isa::{
     decode_instruction, AddrDesc, DecodeError, Instruction, InstructionMode, Opcode, Operand,
     QtyDesc, TargetDesc, CONCURRENCY_OPCODE_ID, FLOAT_OPCODE_ID,
 };
-use crate::tef::{TefError, TefProgram};
+use btvm::tef::{TefError, TefProgram};
 
 /// Renders a valid TEF program, retaining segment order and every initialized trit.
 pub fn disassemble(program: &TefProgram) -> String {
@@ -45,15 +45,6 @@ pub fn disassemble(program: &TefProgram) -> String {
 
 pub fn disassemble_bytes(bytes: &[u8]) -> Result<String, TefError> {
     Ok(disassemble(&TefProgram::from_bytes(bytes)?))
-}
-
-pub(crate) fn trit_chars(trits: &[Trit]) -> impl Iterator<Item = char> + '_ {
-    trits.iter().map(|&trit| match trit {
-        -1 => '-',
-        0 => '0',
-        1 => '+',
-        _ => unreachable!("invalid trit {trit}"),
-    })
 }
 
 fn write_raw(output: &mut String, trits: &[Trit]) {
@@ -167,11 +158,11 @@ fn write_address(output: &mut String, addr: AddrDesc, target: bool) {
 mod tests {
     use super::*;
     use crate::assembler::{assemble, assemble_to_bytes};
-    use crate::btf::FloatFormat::Float54;
-    use crate::core::{encode_balanced_i64, Width, H, M};
-    use crate::isa::{encode_instruction, OpcodeGroup, OperandKind, OPCODE_SPECS};
-    use crate::memory::Permissions;
-    use crate::tef::TefSegment;
+    use btvm::btf::FloatFormat::Float54;
+    use btvm::core::{encode_balanced_i64, Width, H, M};
+    use btvm::isa::{encode_instruction, OpcodeGroup, OperandKind, OPCODE_SPECS};
+    use btvm::memory::Permissions;
+    use btvm::tef::TefSegment;
 
     #[test]
     fn round_trips_every_opcode_mode_and_descriptor_from_encoded_trits() {
@@ -234,7 +225,10 @@ mod tests {
                                     _ => QtyDesc::Indirect(addr),
                                 }),
                                 OperandKind::ModeImmediate => {
-                                    Operand::Immediate(-mode.int_width().half_bound())
+                                    let InstructionMode::Int(width) = mode else {
+                                        unreachable!("integer width requested for a float mode")
+                                    };
+                                    Operand::Immediate(-width.half_bound())
                                 }
                                 OperandKind::WordImmediate => Operand::Immediate(H),
                             }

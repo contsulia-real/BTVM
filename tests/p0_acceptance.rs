@@ -5,12 +5,11 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use btvm::assembler::assemble_to_bytes;
 use btvm::core::{decode_balanced_i64, Trit};
-use btvm::disassembler::disassemble_bytes;
 use btvm::isa::OPCODE_SPECS;
 use btvm::tef::TefProgram;
 use btvm::vm::{ExecState, Fault, FaultDetail, FaultKind, Vm};
+use tasm::{assemble_to_bytes, disassemble_bytes};
 
 const RADIX: i64 = 3_i64.pow(27);
 const HALF_WORD: i64 = (RADIX - 1) / 2;
@@ -688,6 +687,15 @@ fn cli_ok(args: &[&OsStr]) -> String {
     String::from_utf8(result.stdout).unwrap()
 }
 
+fn tasm_cli_ok(args: &[&OsStr]) {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let status = tasm::cli::run_args(args.iter().copied(), &mut out, &mut err);
+    assert_eq!(status, 0, "{}", String::from_utf8_lossy(&err));
+    assert!(out.is_empty());
+    assert!(err.is_empty());
+}
+
 #[test]
 fn real_cli_assembles_round_trips_and_prints_memory_and_exit_codes() {
     let dir = TempDir::new();
@@ -706,24 +714,33 @@ result: .reserve 27
 .trits "+-"
 "#;
     fs::write(&source, tasm).unwrap();
-    cli_ok(&[
-        "assemble".as_ref(),
-        "-o".as_ref(),
-        image.as_os_str(),
-        source.as_os_str(),
-    ]);
-    cli_ok(&[
-        "disassemble".as_ref(),
+    tasm_cli_ok(&["-o".as_ref(), image.as_os_str(), source.as_os_str()]);
+    tasm_cli_ok(&[
+        "-d".as_ref(),
         image.as_os_str(),
         "-o".as_ref(),
         text.as_os_str(),
     ]);
-    cli_ok(&[
-        "assemble".as_ref(),
-        text.as_os_str(),
-        "-o".as_ref(),
-        round.as_os_str(),
-    ]);
+    tasm_cli_ok(&[text.as_os_str(), "-o".as_ref(), round.as_os_str()]);
+
+    for removed in [
+        &[
+            "assemble".as_ref(),
+            source.as_os_str(),
+            "-o".as_ref(),
+            image.as_os_str(),
+        ][..],
+        &[
+            "disassemble".as_ref(),
+            image.as_os_str(),
+            "-o".as_ref(),
+            text.as_os_str(),
+        ][..],
+    ] {
+        let rejected = cli(removed);
+        assert_eq!(rejected.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("unknown command"));
+    }
 
     let bytes = fs::read(&image).unwrap();
     let round_bytes = fs::read(&round).unwrap();

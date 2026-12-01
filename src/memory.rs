@@ -1139,13 +1139,13 @@ mod tests {
 
     #[test]
     fn batched_zero_fill_clears_existing_banks_without_allocating_missing_banks() {
-        use crate::assembler::assemble;
+        use crate::tef::TefProgram;
         use crate::vm::{ExecState, ScheduleMode, Vm};
 
         let root = 3 * BANK_SIZE - BANK_SIZE / 2 - 1;
         let child = 5 * BANK_SIZE - BANK_SIZE / 2 - 1;
         let len = 27 * 45;
-        let program = assemble(&format!(
+        let bytes = tasm::assemble_to_bytes(&format!(
             ".entry 0
              .segment code, 0, x
              SPAWN [1000], worker, [0]
@@ -1164,6 +1164,7 @@ mod tests {
             len + 1,
         ))
         .unwrap();
+        let program = TefProgram::from_bytes(&bytes).unwrap();
         for mode in [ScheduleMode::RoundRobin, ScheduleMode::BankParallel] {
             let mut vm = Vm::load(&program).unwrap();
             vm.set_schedule_mode(mode);
@@ -1338,7 +1339,7 @@ mod tests {
 
     #[test]
     fn sharded_zero_vectors_keep_missing_banks_sparse_and_padding_zero() {
-        use crate::assembler::assemble;
+        use crate::tef::TefProgram;
         use crate::vm::{ExecState, ScheduleMode, Vm};
         let len = 3 * BANK_SIZE;
         let dst = -H + 2 * BANK_SIZE + 2;
@@ -1351,7 +1352,7 @@ mod tests {
             format!("OR [{dst}], [{src}], [{src}], {len}"),
             format!("XOR [{dst}], [{src}], [{src}], {len}"),
         ] {
-            let program = assemble(&format!(
+            let bytes = tasm::assemble_to_bytes(&format!(
                 ".entry 0
 .segment code, 0, x
 {instruction}
@@ -1362,6 +1363,7 @@ HALT
 .reserve {len}"
             ))
             .unwrap();
+            let program = TefProgram::from_bytes(&bytes).unwrap();
             for mode in [ScheduleMode::RoundRobin, ScheduleMode::BankParallel] {
                 let mut vm = Vm::load(&program).unwrap();
                 vm.set_schedule_mode(mode);

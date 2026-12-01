@@ -3,14 +3,14 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use crate::btf::FloatFormat::{Float27, Float54};
-use crate::core::{decode_balanced_int, encode_balanced_i64, Trit, Width, H, M};
-use crate::isa::{
+use btvm::btf::FloatFormat::{Float27, Float54};
+use btvm::core::{decode_balanced_int, encode_balanced_i64, Trit, Width, H, M};
+use btvm::isa::{
     encode_instruction, AddrDesc, Instruction, InstructionMode, Opcode, OpcodeGroup, OpcodeSpec,
     Operand, OperandKind, QtyDesc, TargetDesc, OPCODE_SPECS,
 };
-use crate::memory::Permissions;
-use crate::tef::{TefError, TefProgram, TefSegment};
+use btvm::memory::Permissions;
+use btvm::tef::{TefError, TefProgram, TefSegment};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AsmError {
@@ -485,8 +485,10 @@ impl<'a> OperandPlan<'a> {
             OperandKind::ModeImmediate | OperandKind::WordImmediate => {
                 let width = if kind == OperandKind::WordImmediate {
                     Width::W27
+                } else if let InstructionMode::Int(width) = mode {
+                    width
                 } else {
-                    mode.int_width()
+                    unreachable!("integer width requested for a float mode")
                 };
                 Self::Immediate(Field::new(Expr::parse(input, symbols)?, Some(width)))
             }
@@ -979,9 +981,9 @@ pub fn assemble_to_bytes(source: &str) -> Result<Vec<u8>, AsmError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::decode_balanced_i64;
-    use crate::isa::{decode_instruction, Opcode};
-    use crate::vm::ExecState;
+    use btvm::core::decode_balanced_i64;
+    use btvm::isa::{decode_instruction, Opcode};
+    use btvm::vm::ExecState;
 
     fn code(source: &str) -> Result<TefProgram, AsmError> {
         assemble(&format!(".entry 100\n.segment code, 100, x\n{source}"))
@@ -1004,7 +1006,7 @@ mod tests {
 
     #[test]
     fn specification_examples_execute() {
-        let spec = include_str!("../docs/BTVM-Specification.md");
+        let spec = include_str!("../../../docs/BTVM-Specification.md");
         let (_, section) = spec.split_once("### 9.6 ").unwrap();
         let (section, _) = section.split_once("## 10. ").unwrap();
         let examples: Vec<_> = section

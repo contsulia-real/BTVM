@@ -8,8 +8,8 @@ use crate::core::{decode_int_unchecked, encode_balanced_i64, validate_trit, Trit
 pub const MIN_INSTRUCTION_TRITS: usize = 6;
 pub const MAX_INSTRUCTION_TRITS: usize = 193;
 pub(crate) const MAX_OPERANDS: usize = 6;
-pub(crate) const FLOAT_OPCODE_ID: u8 = 78;
-pub(crate) const CONCURRENCY_OPCODE_ID: u8 = 79;
+pub const FLOAT_OPCODE_ID: u8 = 78;
+pub const CONCURRENCY_OPCODE_ID: u8 = 79;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OpcodeGroup {

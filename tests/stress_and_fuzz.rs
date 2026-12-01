@@ -1,17 +1,16 @@
 //! Deterministic integration properties. Each group has its own replay seed.
 #![forbid(unsafe_code)]
 
-use btvm::assembler::{assemble, assemble_to_bytes};
 use btvm::btf::*;
 use btvm::core::{
     decode_balanced_int, encode_balanced_i64, encode_balanced_into, h_bound, pack_5trits,
     unpack_5trits, Width, BANK_SIZE, H, M,
 };
-use btvm::disassembler::{disassemble, disassemble_bytes};
 use btvm::isa::*;
 use btvm::tef::{TefProgram, TEF_HEADER_TRITS, TEF_SEGMENT_HEADER_TRITS};
 use btvm::vm::{ExecState, ScheduleMode, Vm};
 use std::fmt::Write;
+use tasm::{assemble, assemble_to_bytes, disassemble, disassemble_bytes};
 
 struct SplitMix64(u64);
 

@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 btvm = { path = "../..", default-features = false }
+tasm = { path = "../tasm" }
 
 [[bin]]
 name = "tric"

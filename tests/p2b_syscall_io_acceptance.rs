@@ -1,12 +1,11 @@
 //! P2-B acceptance tests: SYSCALL, dynamic memory, sandboxed I/O, Host trait, and CLI.
 
-use btvm::assembler::assemble;
 use btvm::core::{pack_5trits, Width, BANK_SIZE, H};
-use btvm::disassembler::disassemble;
 use btvm::host::{MemoryHost, OpenFlags, SysError};
 use btvm::memory::DYNAMIC_MAP_BASE;
 use btvm::tef::TefProgram;
 use btvm::vm::{ExecState, FaultDetail, FaultKind, ScheduleMode, Vm};
+use tasm::{assemble, disassemble};
 
 const MODES: [ScheduleMode; 2] = [ScheduleMode::RoundRobin, ScheduleMode::BankParallel];
 
@@ -664,7 +663,7 @@ fn cli_std_host_sandbox_escape_readonly_args_pure_stdout_and_exit_codes() {
     // 1. Run real p2_sandbox_io.tasm through CLI with --dir and -- --help (must pass "--help" to guest!).
     let demo_tef = root.join("demo.tef");
     let demo_bytes =
-        btvm::assembler::assemble_to_bytes(include_str!("../examples/p2_sandbox_io.tasm")).unwrap();
+        tasm::assemble_to_bytes(include_str!("../examples/p2_sandbox_io.tasm")).unwrap();
     fs::write(&demo_tef, demo_bytes).unwrap();
     let mut out = Vec::new();
     let mut err = Vec::new();
@@ -727,11 +726,7 @@ fn cli_std_host_sandbox_escape_readonly_args_pure_stdout_and_exit_codes() {
         p_note: .utf8 \"note.txt\"
         p_esc: .utf8 \"../outside.txt\"";
     let sec_tef = root.join("sec.tef");
-    fs::write(
-        &sec_tef,
-        btvm::assembler::assemble_to_bytes(sec_src).unwrap(),
-    )
-    .unwrap();
+    fs::write(&sec_tef, tasm::assemble_to_bytes(sec_src).unwrap()).unwrap();
     let mut out = Vec::new();
     let mut err = Vec::new();
     let status = run_args(
@@ -1174,11 +1169,7 @@ fn cli_sys_exit_zero_not_masked_by_memory_error_and_rejects_non_utf8_args() {
         .word 0
         .word 0";
     let exit0_tef = root.join("exit0.tef");
-    fs::write(
-        &exit0_tef,
-        btvm::assembler::assemble_to_bytes(exit0_src).unwrap(),
-    )
-    .unwrap();
+    fs::write(&exit0_tef, tasm::assemble_to_bytes(exit0_src).unwrap()).unwrap();
 
     // 1. SYS_EXIT(0) + unmapped --memory MUST still return 0 while logging diagnostic to stderr.
     let mut out = Vec::new();

@@ -1,13 +1,12 @@
-use btvm::assembler::assemble_to_bytes;
 use btvm::btf::{
     self,
     DecodedFloat::Finite,
     FloatFormat::{Float27, Float54},
 };
 use btvm::core::{encode_balanced_i64, encode_balanced_int, Trit, H};
-use btvm::disassembler::disassemble_bytes;
 use btvm::tef::TefProgram;
 use btvm::vm::{ExecState, ScheduleMode, Vm};
+use tasm::{assemble_to_bytes, disassemble_bytes};
 
 use ScheduleMode::{BankParallel, RoundRobin};
 

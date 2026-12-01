@@ -7,30 +7,23 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::assembler::assemble_to_bytes;
-use crate::core::decode_balanced_int;
-use crate::disassembler::{disassemble_bytes, trit_chars};
+use crate::core::{decode_balanced_int, trit_chars};
 use crate::host::{MountedDir, StdHost};
 use crate::tef::TefProgram;
 use crate::vm::{ExecState, Fault, FaultDetail, ScheduleMode, Vm};
 
 const HELP: &str = "\
 Usage:
-  btvm assemble <input.tasm> -o <output.tef>
-  btvm disassemble <input.tef> -o <output.tasm>
   btvm run <input.tef> [--schedule <round-robin|parallel>] [--dir <path>]... [--ro-dir <path>]... [--memory <address>:<length>]... [-- <prog_args>...]
   btvm --help
 ";
 
 enum Command {
-    Assemble,
-    Disassemble,
     Run,
 }
 
 struct Options {
     input: PathBuf,
-    output: Option<PathBuf>,
     memory: Vec<(i128, usize)>,
     schedule: ScheduleMode,
     dirs: Vec<(PathBuf, bool)>,
@@ -54,8 +47,6 @@ impl Write for SharedBuffer {
 impl Command {
     fn parse(arg: &OsStr) -> Result<Self, String> {
         match arg.to_str() {
-            Some("assemble") => Ok(Self::Assemble),
-            Some("disassemble") => Ok(Self::Disassemble),
             Some("run") => Ok(Self::Run),
             _ => Err(format!("unknown command '{}'", arg.to_string_lossy())),
         }
@@ -63,13 +54,12 @@ impl Command {
 
     fn options(&self, mut args: impl Iterator<Item = OsString>) -> Result<Options, String> {
         let mut input = None;
-        let mut output = None;
         let mut memory = Vec::new();
         let mut schedule = None;
         let mut dirs = Vec::new();
         let mut prog_args = Vec::new();
         while let Some(arg) = args.next() {
-            if matches!(self, Self::Run) && arg == "--" {
+            if arg == "--" {
                 for rest in args {
                     let utf8 = rest
                         .into_string()
@@ -79,35 +69,25 @@ impl Command {
                 break;
             }
             match arg.to_str() {
-                Some("-o") if !matches!(self, Self::Run) => {
-                    if output.is_some() {
-                        return Err("-o can only be specified once".into());
-                    }
-                    let path = args
-                        .next()
-                        .filter(|path| !looks_like_option(path))
-                        .ok_or("-o requires an output file")?;
-                    output = Some(PathBuf::from(path));
-                }
-                Some("--memory") if matches!(self, Self::Run) => {
+                Some("--memory") => {
                     let range = args.next().ok_or("--memory requires <address>:<length>")?;
                     memory.push(parse_range(&range)?);
                 }
-                Some("--dir") if matches!(self, Self::Run) => {
+                Some("--dir") => {
                     let path = args
                         .next()
                         .filter(|path| !looks_like_option(path))
                         .ok_or("--dir requires a directory path")?;
                     dirs.push((PathBuf::from(path), false));
                 }
-                Some("--ro-dir") if matches!(self, Self::Run) => {
+                Some("--ro-dir") => {
                     let path = args
                         .next()
                         .filter(|path| !looks_like_option(path))
                         .ok_or("--ro-dir requires a directory path")?;
                     dirs.push((PathBuf::from(path), true));
                 }
-                Some("--schedule") if matches!(self, Self::Run) => {
+                Some("--schedule") => {
                     if schedule.is_some() {
                         return Err("--schedule can only be specified once".into());
                     }
@@ -125,12 +105,8 @@ impl Command {
             }
         }
         let input = input.ok_or("missing input file")?;
-        if !matches!(self, Self::Run) && output.is_none() {
-            return Err("missing -o <output file>".into());
-        }
         Ok(Options {
             input,
-            output,
             memory,
             schedule: schedule.unwrap_or_default(),
             dirs,
@@ -148,23 +124,12 @@ impl Command {
     ) -> Result<i32, Box<dyn Error>> {
         let Options {
             input,
-            output,
             memory,
             schedule,
             dirs,
             prog_args,
         } = options;
         match self {
-            Self::Assemble => {
-                let source =
-                    fs::read_to_string(&input).map_err(|e| file_error("read", &input, e))?;
-                let bytes = assemble_to_bytes(&source)?;
-                write_file(&output.unwrap(), bytes)?;
-            }
-            Self::Disassemble => {
-                let source = disassemble_bytes(&read_file(&input)?)?;
-                write_file(&output.unwrap(), source)?;
-            }
             Self::Run => {
                 let program = TefProgram::from_bytes(&read_file(&input)?)?;
                 let mut mounted = Vec::with_capacity(dirs.len());
@@ -220,10 +185,9 @@ impl Command {
                     let mapped = (code & 0xFF) as i32;
                     return Ok(if mapped == 0 { 1 } else { mapped });
                 }
-                return Ok(i32::from(vm.any_faulted() || memory_failed));
+                Ok(i32::from(vm.any_faulted() || memory_failed))
             }
         }
-        Ok(0)
     }
 }
 
@@ -329,10 +293,6 @@ fn read_file(path: &Path) -> Result<Vec<u8>, String> {
     fs::read(path).map_err(|error| file_error("read", path, error))
 }
 
-fn write_file(path: &Path, data: impl AsRef<[u8]>) -> Result<(), String> {
-    fs::write(path, data).map_err(|error| file_error("write", path, error))
-}
-
 fn parse_cli<I, S>(args: I) -> Result<Option<(Command, Options)>, String>
 where
     I: IntoIterator<Item = S>,
@@ -347,13 +307,10 @@ where
     }
     let command = Command::parse(&first)?;
     let rest: Vec<_> = args.collect();
-    let check_help_until = if matches!(command, Command::Run) {
-        rest.iter()
-            .position(|arg| arg == "--")
-            .unwrap_or(rest.len())
-    } else {
-        rest.len()
-    };
+    let check_help_until = rest
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(rest.len());
     if rest[..check_help_until].iter().any(|arg| arg == "--help") {
         return Ok(None);
     }
@@ -477,44 +434,16 @@ mod tests {
     }
 
     #[test]
-    fn assemble_disassemble_and_run_with_multiple_memory_views() {
+    fn run_prints_diagnostics_and_multiple_memory_views() {
         let directory = TempDir::new();
-        let source = directory.0.join("source file.tasm");
         let image = directory.0.join("program.tef");
-        let disassembled = directory.0.join("output.tasm");
-        let round_trip = directory.0.join("round-trip.tef");
-        fs::write(
-            &source,
+        let bytes = tasm::assemble_to_bytes(
             ".entry 0\n.segment code, 0, rx\nFILL [value], 12, 1\nHALT\n\
              .segment result, -27, rw\nvalue: .reserve 27\n\
              .segment hidden, 100, none\n.trits \"+-\"",
         )
         .unwrap();
-        let (status, _, err) = invoke([
-            "assemble".as_ref(),
-            source.as_os_str(),
-            "-o".as_ref(),
-            image.as_os_str(),
-        ]);
-        assert_eq!(status, 0, "{err}");
-        let (status, _, err) = invoke([
-            "disassemble".as_ref(),
-            "-o".as_ref(),
-            disassembled.as_os_str(),
-            image.as_os_str(),
-        ]);
-        assert_eq!(status, 0, "{err}");
-        assert!(fs::read_to_string(&disassembled)
-            .unwrap()
-            .contains("FILL.27 [abs27(-27)], 12, q9(1)"));
-        let (status, _, err) = invoke([
-            "assemble".as_ref(),
-            "-o".as_ref(),
-            round_trip.as_os_str(),
-            disassembled.as_os_str(),
-        ]);
-        assert_eq!(status, 0, "{err}");
-        assert_eq!(fs::read(&round_trip).unwrap(), fs::read(&image).unwrap());
+        fs::write(&image, bytes).unwrap();
 
         let (status, out, err) = invoke([
             "run".as_ref(),
@@ -548,21 +477,17 @@ mod tests {
 
     #[test]
     fn help_usage_errors_and_runtime_failures_return_status_codes() {
-        for args in [
-            vec!["--help"],
-            vec!["disassemble", "--help"],
-            vec!["run", "any.tef", "--help"],
-        ] {
+        for args in [vec!["--help"], vec!["run", "any.tef", "--help"]] {
             let (status, out, err) = invoke(args);
             assert_eq!(status, 0, "{err}");
-            assert!(out.contains("btvm assemble") && out.contains("--memory"));
+            assert!(out.contains("btvm run") && out.contains("--memory"));
+            assert!(!out.contains("btvm assemble"));
         }
         for args in [
             vec![],
             vec!["unknown"],
-            vec!["assemble", "input.tasm"],
-            vec!["assemble", "input.tasm", "-o"],
-            vec!["disassemble", "-o", "a.tasm", "-o", "b.tasm", "input.tef"],
+            vec!["assemble", "input.tasm", "-o", "out.tef"],
+            vec!["disassemble", "input.tef", "-o", "out.tasm"],
             vec!["run", "input.tef", "-o", "out"],
             vec!["run", "input.tef", "--memory"],
             vec!["run", "input.tef", "--memory", "one:3"],
@@ -579,23 +504,12 @@ mod tests {
         }
 
         let directory = TempDir::new();
-        let source = directory.0.join("bad.tasm");
         let output = directory.0.join("bad.tef");
         let run = || invoke(["run".as_ref(), output.as_os_str()]);
         let (status, _, err) = run();
         assert_eq!(status, 1);
         assert!(err.contains("could not read"), "{err}");
 
-        fs::write(&source, ".entry PC").unwrap();
-        let (status, _, err) = invoke([
-            "assemble".as_ref(),
-            source.as_os_str(),
-            "-o".as_ref(),
-            output.as_os_str(),
-        ]);
-        assert_eq!(status, 1);
-        assert!(err.contains("line 1"), "{err}");
-        assert!(!output.exists());
         fs::write(&output, [121]).unwrap();
         let (status, _, err) = run();
         assert_eq!(status, 1);
@@ -609,7 +523,7 @@ mod tests {
             ),
             ("JMP 1000", "UnmappedMemory at PC=1000 address=1000"),
         ] {
-            let bytes = assemble_to_bytes(&format!(
+            let bytes = tasm::assemble_to_bytes(&format!(
                 ".entry 0\n.segment code, 0, rx\n{instruction}\n\
                  .segment data, 100, rw\n.reserve 3"
             ))

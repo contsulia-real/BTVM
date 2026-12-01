@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/tril"]
+members = [".", "crates/tasm", "crates/tril"]
 resolver = "2"
 
 [package]
@@ -13,6 +13,9 @@ std-host = ["dep:cap-std"]
 
 [dependencies]
 cap-std = { version = "4.0.3", optional = true }
+
+[dev-dependencies]
+tasm = { path = "crates/tasm" }
 
 [lib]
 path = "src/lib.rs"

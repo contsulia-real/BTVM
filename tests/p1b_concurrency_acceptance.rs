@@ -4,11 +4,10 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use btvm::assembler::{assemble, assemble_to_bytes};
 use btvm::core::{decode_balanced_i64, encode_balanced_i64, Trit, BANK_SIZE, H};
-use btvm::disassembler::disassemble_bytes;
 use btvm::tef::TefProgram;
 use btvm::vm::{ExecState, Fault, FaultDetail, FaultKind, ScheduleMode, Vm};
+use tasm::{assemble, assemble_to_bytes, disassemble_bytes};
 
 const MODES: [ScheduleMode; 2] = [ScheduleMode::RoundRobin, ScheduleMode::BankParallel];
 
@@ -843,6 +842,26 @@ fn btvm(dir: &TempDir, args: &[&str], code: i32) -> Output {
     result
 }
 
+fn tasm_run(dir: &TempDir, disassemble: bool, input: &str, output: &str) {
+    let input_path = dir.0.join(input);
+    let output_path = dir.0.join(output);
+    let mut args = Vec::new();
+    if disassemble {
+        args.push(std::ffi::OsStr::new("-d"));
+    }
+    args.extend([
+        input_path.as_os_str(),
+        std::ffi::OsStr::new("-o"),
+        output_path.as_os_str(),
+    ]);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let status = tasm::cli::run_args(args, &mut out, &mut err);
+    assert_eq!(status, 0, "{}", String::from_utf8_lossy(&err));
+    assert!(out.is_empty());
+    assert!(err.is_empty());
+}
+
 #[test]
 fn cli_runs_real_binaries_and_reports_child_faults() {
     let dir = TempDir::new();
@@ -860,9 +879,9 @@ fn cli_runs_real_binaries_and_reports_child_faults() {
         self_id: .word 0
         status: .trit 1";
     fs::write(dir.0.join("p.tasm"), source).unwrap();
-    btvm(&dir, &["assemble", "p.tasm", "-o", "p.tef"], 0);
-    btvm(&dir, &["disassemble", "p.tef", "-o", "round.tasm"], 0);
-    btvm(&dir, &["assemble", "round.tasm", "-o", "round.tef"], 0);
+    tasm_run(&dir, false, "p.tasm", "p.tef");
+    tasm_run(&dir, true, "p.tef", "round.tasm");
+    tasm_run(&dir, false, "round.tasm", "round.tef");
     assert_eq!(
         fs::read(dir.0.join("p.tef")).unwrap(),
         fs::read(dir.0.join("round.tef")).unwrap()
@@ -894,7 +913,7 @@ fn cli_runs_real_binaries_and_reports_child_faults() {
     }
 
     fs::write(dir.0.join("p.tasm"), source.replace("TRAP -7", "HALT")).unwrap();
-    btvm(&dir, &["assemble", "p.tasm", "-o", "p.tef"], 0);
+    tasm_run(&dir, false, "p.tasm", "p.tef");
     let default = btvm(&dir, &["run", "p.tef"], 0);
     let robin = btvm(&dir, &["run", "p.tef", "--schedule", "round-robin"], 0);
     let parallel = btvm(&dir, &["run", "--schedule", "parallel", "p.tef"], 0);

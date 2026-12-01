@@ -19,6 +19,7 @@ name = "btvm"
 version = "0.1.0"
 dependencies = [
  "cap-std",
+ "tasm",
 ]
 
 [[package]]
@@ -148,10 +149,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tasm"
+version = "0.1.0"
+dependencies = [
+ "btvm",
+]
+
+[[package]]
 name = "tril"
 version = "0.1.0"
 dependencies = [
  "btvm",
+ "tasm",
 ]
 
 [[package]]
