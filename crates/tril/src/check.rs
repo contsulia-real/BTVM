@@ -4868,88 +4868,110 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         })
     }
 
+    fn type_has_interior_mut(ty: Type) -> bool {
+        matches!(ty, Type::Struct(_) | Type::List(_) | Type::Vec(_))
+    }
+
+    fn root_allows_interior_mut(&self, id: VarId, is_global: bool) -> bool {
+        if is_global {
+            let g = &self.checker.globals[id.0];
+            g.is_var || Self::type_has_interior_mut(g.ty)
+        } else {
+            let local = &self.locals[id.0];
+            local.is_var
+                || ((!local.is_param || local.is_move_param)
+                    && Self::type_has_interior_mut(local.ty))
+        }
+    }
+
     fn resolve_assign_place(
         &mut self,
         target: &AssignTarget,
-    ) -> Result<(TypedPlace, Option<PlacePath>, bool, String), CompileError> {
+    ) -> Result<(TypedPlace, Option<PlacePath>, bool, bool, String), CompileError> {
         let mut path_steps = Vec::new();
         let mut place_steps = Vec::new();
-        let (place_root, var_root_pair, root_is_var, mut cur_ty, label_name) = match &target.root {
-            AssignRoot::Ident(base) => {
-                if let Some(entry) = self.lookup_local_only(base) {
+        let (place_root, var_root_pair, root_is_var, interior_root_var, mut cur_ty, label_name) =
+            match &target.root {
+                AssignRoot::Ident(base) => {
+                    if let Some(entry) = self.lookup_local_only(base) {
+                        let interior_ok = self.root_allows_interior_mut(entry.id, false);
+                        (
+                            TypedPlaceRoot::Var {
+                                id: entry.id,
+                                is_global: false,
+                            },
+                            Some((entry.id, false)),
+                            entry.is_var,
+                            interior_ok,
+                            entry.ty,
+                            base.clone(),
+                        )
+                    } else if let Some(entry) = self.lookup_global(base, target.span)? {
+                        let interior_ok = self.root_allows_interior_mut(entry.id, true);
+                        (
+                            TypedPlaceRoot::Var {
+                                id: entry.id,
+                                is_global: true,
+                            },
+                            Some((entry.id, true)),
+                            entry.is_var,
+                            interior_ok,
+                            entry.ty,
+                            base.clone(),
+                        )
+                    } else {
+                        return Err(CompileError::new(
+                            target.span,
+                            format!("unknown variable '{base}'"),
+                        ));
+                    }
+                }
+                AssignRoot::Deref(ptr_expr) => {
+                    if !self.in_unsafe {
+                        return Err(CompileError::new(
+                            target.span,
+                            "pointer dereference write requires an `unsafe { ... }` block",
+                        ));
+                    }
+                    let ptr_typed = self.check_expr(ptr_expr, None)?;
+                    let Type::Ptr(pid) = ptr_typed.ty else {
+                        return Err(CompileError::new(
+                            ptr_expr.span,
+                            format!(
+                                "cannot dereference non-pointer type `{}`",
+                                self.checker.types.type_name(ptr_typed.ty)
+                            ),
+                        ));
+                    };
+                    let pdef = self.checker.types.ptr_def(pid).clone();
+                    if pdef.nullable {
+                        return Err(CompileError::new(
+                            ptr_expr.span,
+                            "cannot dereference nullable pointer `ptr<T>?` directly",
+                        ));
+                    }
+                    if !pdef.is_var {
+                        return Err(CompileError::new(
+                            target.span,
+                            "cannot write through read-only `ptr<T>` (requires `var ptr<T>`)",
+                        ));
+                    }
+                    if pdef.elem == Type::Unit {
+                        return Err(CompileError::new(
+                            ptr_expr.span,
+                            "cannot dereference `ptr<unit>`",
+                        ));
+                    }
                     (
-                        TypedPlaceRoot::Var {
-                            id: entry.id,
-                            is_global: false,
-                        },
-                        Some((entry.id, false)),
-                        entry.is_var,
-                        entry.ty,
-                        base.clone(),
+                        TypedPlaceRoot::Deref(Box::new(ptr_typed)),
+                        None,
+                        true,
+                        true,
+                        pdef.elem,
+                        "*ptr".to_string(),
                     )
-                } else if let Some(entry) = self.lookup_global(base, target.span)? {
-                    (
-                        TypedPlaceRoot::Var {
-                            id: entry.id,
-                            is_global: true,
-                        },
-                        Some((entry.id, true)),
-                        entry.is_var,
-                        entry.ty,
-                        base.clone(),
-                    )
-                } else {
-                    return Err(CompileError::new(
-                        target.span,
-                        format!("unknown variable '{base}'"),
-                    ));
                 }
-            }
-            AssignRoot::Deref(ptr_expr) => {
-                if !self.in_unsafe {
-                    return Err(CompileError::new(
-                        target.span,
-                        "pointer dereference write requires an `unsafe { ... }` block",
-                    ));
-                }
-                let ptr_typed = self.check_expr(ptr_expr, None)?;
-                let Type::Ptr(pid) = ptr_typed.ty else {
-                    return Err(CompileError::new(
-                        ptr_expr.span,
-                        format!(
-                            "cannot dereference non-pointer type `{}`",
-                            self.checker.types.type_name(ptr_typed.ty)
-                        ),
-                    ));
-                };
-                let pdef = self.checker.types.ptr_def(pid).clone();
-                if pdef.nullable {
-                    return Err(CompileError::new(
-                        ptr_expr.span,
-                        "cannot dereference nullable pointer `ptr<T>?` directly",
-                    ));
-                }
-                if !pdef.is_var {
-                    return Err(CompileError::new(
-                        target.span,
-                        "cannot write through read-only `ptr<T>` (requires `var ptr<T>`)",
-                    ));
-                }
-                if pdef.elem == Type::Unit {
-                    return Err(CompileError::new(
-                        ptr_expr.span,
-                        "cannot dereference `ptr<unit>`",
-                    ));
-                }
-                (
-                    TypedPlaceRoot::Deref(Box::new(ptr_typed)),
-                    None,
-                    true,
-                    pdef.elem,
-                    "*ptr".to_string(),
-                )
-            }
-        };
+            };
 
         let mut all_fields_var = true;
         for step in &target.steps {
@@ -5067,6 +5089,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
             typed_place,
             path_opt,
             root_is_var && all_fields_var,
+            interior_root_var && all_fields_var,
             label_name,
         ))
     }
@@ -5187,7 +5210,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 value,
                 span,
             } => {
-                let (place, path_opt, is_fully_var, label_name) =
+                let (place, path_opt, is_fully_var, can_mutate_interior, label_name) =
                     self.resolve_assign_place(target)?;
                 let has_projection = !place.steps.is_empty();
                 let list_guard_path = if place
@@ -5203,7 +5226,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 if *op == AssignOp::Assign {
                     match &place.root {
                         TypedPlaceRoot::Deref(_) => {
-                            if !is_fully_var {
+                            if !can_mutate_interior {
                                 return Err(CompileError::new(
                                     *span,
                                     "cannot mutate immutable `val` field through dereference",
@@ -5231,7 +5254,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                                         ),
                                     ));
                                 }
-                                if !is_fully_var {
+                                if !can_mutate_interior {
                                     return Err(CompileError::new(
                                         *span,
                                         format!(
@@ -5261,6 +5284,16 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                                     value: coerced,
                                 }])
                             } else {
+                                if !is_global
+                                    && self.locals[id.0].is_param
+                                    && self.locals[id.0].name == "self"
+                                    && self.locals[id.0].ty.is_composite()
+                                {
+                                    return Err(CompileError::new(
+                                        *span,
+                                        "cannot reassign composite method receiver `self`; mutate its `var` fields instead",
+                                    ));
+                                }
                                 if !is_fully_var && (is_global || self.init.may.contains(&id)) {
                                     return Err(CompileError::new(
                                         *span,
@@ -5290,7 +5323,25 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         }
                     }
                 } else {
-                    if !is_fully_var {
+                    if let TypedPlaceRoot::Var { id, is_global } = &place.root {
+                        if !has_projection
+                            && !*is_global
+                            && self.locals[id.0].is_param
+                            && self.locals[id.0].name == "self"
+                            && self.locals[id.0].ty.is_composite()
+                        {
+                            return Err(CompileError::new(
+                                *span,
+                                "cannot reassign composite method receiver `self`; mutate its `var` fields instead",
+                            ));
+                        }
+                    }
+                    let allowed = if has_projection {
+                        can_mutate_interior
+                    } else {
+                        is_fully_var
+                    };
+                    if !allowed {
                         return Err(CompileError::new(
                             *span,
                             format!("cannot compound-assign immutable `val` '{label_name}'"),
@@ -6803,7 +6854,8 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
             steps: ast_steps,
             span: expr.span,
         };
-        let (place, path_opt, is_fully_var, label_name) = self.resolve_assign_place(&target)?;
+        let (place, path_opt, is_fully_var, can_mutate_interior, label_name) =
+            self.resolve_assign_place(&target)?;
         if let Some(ref p) = path_opt {
             self.check_exclusive_borrow(p, expr.span, "mutably borrow")?;
         }
@@ -6843,7 +6895,12 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 }
             }
         };
-        if !is_fully_var {
+        let allowed = if place.steps.is_empty() {
+            is_fully_var
+        } else {
+            can_mutate_interior
+        };
+        if !allowed {
             return Err(CompileError::new(
                 expr.span,
                 "cannot pass immutable `val` variable or field to `var` parameter",
@@ -7008,12 +7065,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         loop {
             match &cur.kind {
                 TypedExprKind::Var { id, is_global } => {
-                    let root_is_var = if *is_global {
-                        self.checker.globals[id.0].is_var
-                    } else {
-                        self.locals[id.0].is_var
-                    };
-                    if !root_is_var {
+                    if !self.root_allows_interior_mut(*id, *is_global) {
                         return Err(CompileError::new(
                             expr.span,
                             "cannot pass immutable `val` variable or field to `var` parameter",
@@ -7627,6 +7679,33 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         } else {
             self.check_expr(recv_expr, None)?
         };
+        self.check_method_call_on_receiver(
+            recv_expr,
+            recv_typed,
+            recv_is_move,
+            method,
+            explicit_args,
+            generics,
+            hint,
+            span,
+            is_infix,
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn check_method_call_on_receiver(
+        &mut self,
+        recv_expr: &Expr,
+        recv_typed: TypedExpr,
+        recv_is_move: bool,
+        method: &str,
+        explicit_args: &[Expr],
+        generics: &[TypeArg],
+        hint: Option<Type>,
+        span: Span,
+        is_infix: bool,
+    ) -> Result<TypedExpr, CompileError> {
         if let Type::IfaceView(iface_id, is_var) = recv_typed.ty {
             if !generics.is_empty() || (is_infix && explicit_args.len() != 1) {
                 return Err(CompileError::new(
@@ -8902,13 +8981,34 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         )?;
                     }
                     if consume && self.checker.types.is_move(entry.ty) {
-                        return Err(CompileError::new(
+                        if self.in_global_init {
+                            return Err(CompileError::new(
+                                expr.span,
+                                "`move` is not allowed in global initializers",
+                            ));
+                        }
+                        if self.locals[entry.id.0].is_param && !entry.is_move_param {
+                            return Err(CompileError::new(
+                                expr.span,
+                                format!("cannot `move` out of borrowed parameter '{name}'"),
+                            ));
+                        }
+                        self.check_exclusive_borrow(
+                            &PlacePath {
+                                root: (entry.id, false),
+                                steps: Vec::new(),
+                            },
                             expr.span,
-                            format!(
-                                "cannot implicitly copy non-Copy type `{}`; use `move {name}`",
-                                self.checker.types.type_name(entry.ty)
-                            ),
-                        ));
+                            "move",
+                        )?;
+                        if self.reachable {
+                            self.init.mark_moved(entry.id);
+                        }
+                        return Ok(TypedExpr {
+                            kind: TypedExprKind::Move { id: entry.id },
+                            ty: entry.ty,
+                            span: expr.span,
+                        });
                     }
                     return Ok(TypedExpr {
                         kind: TypedExprKind::Var {
@@ -9239,58 +9339,68 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         }
                     }
                 }
-                let base = self.check_expr_base(target, None)?;
-                let Type::Struct(sid) = base.ty else {
-                    return Err(CompileError::new(
-                        expr.span,
-                        format!(
-                            "cannot access field '{member}' on non-struct type `{}`",
-                            self.checker.types.type_name(base.ty)
-                        ),
-                    ));
+                let recv_is_move = matches!(unwrap_parens(target).kind, ExprKind::Move(_));
+                let base = if recv_is_move {
+                    self.check_expr_consume(target, None)?
+                } else {
+                    self.check_expr_base(target, None)?
                 };
-                let sdef = &self.checker.types.structs[sid.0];
-                let Some((fidx, fdef)) = sdef
-                    .fields
-                    .iter()
-                    .enumerate()
-                    .find(|(_, f)| &f.name == member)
-                else {
-                    return Err(CompileError::new(
-                        expr.span,
-                        format!("struct `{}` has no field '{member}'", sdef.name),
-                    ));
-                };
-                if sdef.owner_mod != self.scope.mod_id && !fdef.is_pub {
-                    return Err(CompileError::new(
-                        expr.span,
-                        format!("field '{member}' of struct `{}` is private", sdef.name),
-                    ));
-                }
-                if consume && self.checker.types.is_move(fdef.ty) {
-                    return Err(CompileError::new(
-                        expr.span,
-                        format!(
-                            "cannot move non-Copy field '{member}' out of struct `{}`",
-                            sdef.name
-                        ),
-                    ));
-                }
-                let out = TypedExpr {
-                    kind: TypedExprKind::FieldAccess {
-                        field_idx: fidx,
-                        offset_trits: fdef.offset_trits,
-                        base: Box::new(base),
-                    },
-                    ty: fdef.ty,
-                    span: expr.span,
-                };
-                if check_borrow {
-                    if let Some(path) = self.extract_path_from_typed_expr(&out) {
-                        self.check_shared_borrow(&path, expr.span)?;
+                if let Type::Struct(sid) = base.ty {
+                    let sdef = &self.checker.types.structs[sid.0];
+                    if let Some((fidx, fdef)) = sdef
+                        .fields
+                        .iter()
+                        .enumerate()
+                        .find(|(_, f)| &f.name == member)
+                    {
+                        if sdef.owner_mod != self.scope.mod_id && !fdef.is_pub {
+                            return Err(CompileError::new(
+                                expr.span,
+                                format!("field '{member}' of struct `{}` is private", sdef.name),
+                            ));
+                        }
+                        if consume && self.checker.types.is_move(fdef.ty) {
+                            return Err(CompileError::new(
+                                expr.span,
+                                format!(
+                                    "cannot move non-Copy field '{member}' out of struct `{}`",
+                                    sdef.name
+                                ),
+                            ));
+                        }
+                        let out = TypedExpr {
+                            kind: TypedExprKind::FieldAccess {
+                                field_idx: fidx,
+                                offset_trits: fdef.offset_trits,
+                                base: Box::new(base),
+                            },
+                            ty: fdef.ty,
+                            span: expr.span,
+                        };
+                        if check_borrow {
+                            if let Some(path) = self.extract_path_from_typed_expr(&out) {
+                                self.check_shared_borrow(&path, expr.span)?;
+                            }
+                        }
+                        return Ok(out);
                     }
                 }
-                Ok(out)
+                if check_borrow && !recv_is_move {
+                    if let Some(path) = self.extract_path_from_typed_expr(&base) {
+                        self.check_shared_borrow(&path, target.span)?;
+                    }
+                }
+                self.check_method_call_on_receiver(
+                    target,
+                    base,
+                    recv_is_move,
+                    member,
+                    &[],
+                    &[],
+                    hint,
+                    expr.span,
+                    false,
+                )
             }
             ExprKind::MemberCall {
                 target,
@@ -9817,6 +9927,102 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 ty: Type::String,
                 span: expr.span,
             }),
+            ExprKind::StringInterp(parts) => {
+                let saved_borrows = self.active_borrows.len();
+                let res = (|| -> Result<TypedExpr, CompileError> {
+                    let mut pieces: Vec<TypedExpr> = Vec::with_capacity(parts.len());
+                    for part in parts {
+                        let piece = match part {
+                            StringInterpPart::Literal(s, sp) => TypedExpr {
+                                kind: TypedExprKind::StringLit(s.as_bytes().to_vec()),
+                                ty: Type::String,
+                                span: *sp,
+                            },
+                            StringInterpPart::Expr(e) => {
+                                let checked = self.check_expr(e, None)?;
+                                let formatted = match checked.ty {
+                                    Type::String => checked,
+                                    Type::IfaceView(iface_id, _) if iface_id == DISPLAY => {
+                                        TypedExpr {
+                                            kind: TypedExprKind::IfaceCall {
+                                                receiver: Box::new(checked),
+                                                iface_id: DISPLAY,
+                                                method_idx: 0,
+                                                args: Vec::new(),
+                                            },
+                                            ty: Type::String,
+                                            span: e.span,
+                                        }
+                                    }
+                                    other => {
+                                        let methods = self.checker.require_iface_impl(
+                                            other,
+                                            DISPLAY,
+                                            ModuleId(self.scope.mod_id),
+                                            self.all_scopes,
+                                            self.mono_depth,
+                                            e.span,
+                                        )?;
+                                        TypedExpr {
+                                            kind: TypedExprKind::Call {
+                                                func: methods[0].id,
+                                                args: vec![checked],
+                                            },
+                                            ty: Type::String,
+                                            span: e.span,
+                                        }
+                                    }
+                                };
+                                self.hold_expr_borrows(&formatted);
+                                formatted
+                            }
+                        };
+                        pieces.push(piece);
+                    }
+                    if pieces.is_empty() {
+                        return Ok(TypedExpr {
+                            kind: TypedExprKind::StringLit(Vec::new()),
+                            ty: Type::String,
+                            span: expr.span,
+                        });
+                    }
+                    let mut iter = pieces.into_iter();
+                    let first = iter.next().unwrap();
+                    let mut acc = if iter.len() == 0
+                        && !matches!(
+                            first.kind,
+                            TypedExprKind::StringLit(_)
+                                | TypedExprKind::StringOp { .. }
+                                | TypedExprKind::Call { .. }
+                                | TypedExprKind::IfaceCall { .. }
+                        ) {
+                        TypedExpr {
+                            kind: TypedExprKind::StringOp {
+                                op: StringOp::Clone,
+                                args: vec![first],
+                            },
+                            ty: Type::String,
+                            span: expr.span,
+                        }
+                    } else {
+                        first
+                    };
+                    for piece in iter {
+                        let span = acc.span.merge(piece.span);
+                        acc = TypedExpr {
+                            kind: TypedExprKind::StringOp {
+                                op: StringOp::Concat,
+                                args: vec![acc, piece],
+                            },
+                            ty: Type::String,
+                            span,
+                        };
+                    }
+                    Ok(acc)
+                })();
+                self.active_borrows.truncate(saved_borrows);
+                res
+            }
             ExprKind::IfExpr {
                 cond,
                 then_block,
@@ -11139,7 +11345,8 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
             steps: ast_steps,
             span: arg.span,
         };
-        let (place, path_opt, is_fully_var, label_name) = self.resolve_assign_place(&target)?;
+        let (place, path_opt, is_fully_var, can_mutate_interior, label_name) =
+            self.resolve_assign_place(&target)?;
         if let Some(ref p) = path_opt {
             if is_var {
                 self.check_exclusive_borrow(p, arg.span, "take `var_ptr_of`")?;
@@ -11155,7 +11362,12 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 ));
             }
         }
-        if is_var && !is_fully_var {
+        let ptr_mut_ok = if place.steps.is_empty() {
+            is_fully_var
+        } else {
+            can_mutate_interior
+        };
+        if is_var && !ptr_mut_ok {
             return Err(CompileError::new(
                 arg.span,
                 "cannot take mutable `var_ptr_of` to immutable `val` variable or field",

@@ -509,7 +509,7 @@ fn p3a_full_vertical_slice_memory_host_and_cli_stdhost() {
     assert!(tasm.contains("TDOT.27"), "expected TDOT.27:\n{tasm}");
     assert!(tasm.contains("SUM.27"), "expected SUM.27:\n{tasm}");
 
-    // Verify `?` error propagation path writes `"Error\n"` to stderr, exits `1`, and leaks 0 FDs.
+    // Verify `?` error propagation path writes `"Error: ENOENT (-5)\n"` to stderr, exits `1`, and leaks 0 FDs.
     let (err_code, err_exec, err_state, _) = execute_with_mem(program, || {
         let mut host = MemoryHost::new();
         host.set_args(vec!["missing.txt".into(), "result.txt".into()]);
@@ -518,7 +518,7 @@ fn p3a_full_vertical_slice_memory_host_and_cli_stdhost() {
     });
     assert_eq!(err_exec, ExecState::Halted);
     assert_eq!(err_code, 1);
-    assert_eq!(err_state.stderr, b"Error\n");
+    assert_eq!(err_state.stderr, b"Error: ENOENT (-5)\n");
     assert!(err_state.open_fds.is_empty());
 
     // End-to-end real `tric` + `btvm --schedule parallel --dir <tmp>` subprocess verification with StdHost.
@@ -589,7 +589,7 @@ fn p3a_full_vertical_slice_memory_host_and_cli_stdhost() {
             .output()
             .expect("run btvm err");
         assert_eq!(run_err.status.code(), Some(1));
-        assert_eq!(run_err.stderr, b"Error\n");
+        assert_eq!(run_err.stderr, b"Error: ENOENT (-5)\n");
 
         let _ = fs::remove_dir_all(&dir);
     }

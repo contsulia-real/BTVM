@@ -2,10 +2,10 @@ use std.io.println
 use std.parallel.{AtomicI27, JoinOutcome, Scope, Task, yield_now}
 
 struct NeuronWorker: Task {
-    val neuron_id: i27
-    val inputs: vec<i27, 4>
-    val weights: vec<trit, 4>
-    val completed: var ptr<AtomicI27>
+    neuron_id: i27
+    inputs: vec<i27, 4>
+    weights: vec<trit, 4>
+    completed: var ptr<AtomicI27>
     var dot_out: i27
     var activation: f54
 
@@ -25,35 +25,35 @@ struct NeuronWorker: Task {
 }
 
 func main() -> Result<i27, Error> {
-    val inputs: vec<i27, 4> = [12, -5, 9, 3]
+    inputs: vec<i27, 4> = [12, -5, 9, 3]
     var done = AtomicI27.new(0)
-    val done_ptr = unsafe { var_ptr_of(done) }
+    done_ptr: var ptr<AtomicI27> = unsafe { var_ptr_of(done) }
 
-    var n0 = NeuronWorker {
+    n0: NeuronWorker = NeuronWorker {
         neuron_id: 0, inputs: inputs, weights: [0t+, 0t-, 0t+, 0t0],
         completed: done_ptr, dot_out: 0, activation: 0.0
     }
-    var n1 = NeuronWorker {
+    n1: NeuronWorker = NeuronWorker {
         neuron_id: 1, inputs: inputs, weights: [0t+, 0t+, 0t0, 0t-],
         completed: done_ptr, dot_out: 0, activation: 0.0
     }
-    var n2 = NeuronWorker {
+    n2: NeuronWorker = NeuronWorker {
         neuron_id: 2, inputs: inputs, weights: [0t-, 0t+, 0t+, 0t0],
         completed: done_ptr, dot_out: 0, activation: 0.0
     }
-    var n3 = NeuronWorker {
+    n3: NeuronWorker = NeuronWorker {
         neuron_id: 3, inputs: inputs, weights: [0t0, 0t-, 0t+, 0t+],
         completed: done_ptr, dot_out: 0, activation: 0.0
     }
 
-    var scope = Scope.new()
+    scope: Scope = Scope.new()
     scope.spawn(n0 as var Task)?
     scope.spawn(n1 as var Task)?
     scope.spawn(n2 as var Task)?
     scope.spawn(n3 as var Task)?
     val outcomes = scope.join_all()?
 
-    if outcomes.len() != 4 or done.load() != 4 {
+    if outcomes.len != 4 or done.load != 4 {
         return Ok(1)
     }
     var id_sum: i27 = 0
@@ -68,8 +68,7 @@ func main() -> Result<i27, Error> {
     }
 
     println(
-        "nn dots=", n0.dot_out, ",", n1.dot_out, ",", n2.dot_out, ",", n3.dot_out,
-        " act0=", n0.activation, " act1=", n1.activation, " act2=", n2.activation, " act3=", n3.activation
-    )?
+        "nn dots=${n0.dot_out},${n1.dot_out},${n2.dot_out},${n3.dot_out} act0=${n0.activation} act1=${n1.activation} act2=${n2.activation} act3=${n3.activation}"
+    )
     return Ok(0)
 }

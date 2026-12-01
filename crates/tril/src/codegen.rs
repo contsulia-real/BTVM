@@ -224,20 +224,111 @@ impl<'a> Emitter<'a> {
         writeln!(self.code, "    JAL [FP+0], __fn_{}", main_fn.symbol).unwrap();
         writeln!(self.code, "    SETFP [[FP+27]]").unwrap();
         if main_fn.has_sret {
-            let message = self.intern_string(b"Error\n");
+            let err_off = result_width - 1;
+            let base = result_width;
+            let c_cmp = fp_offset(-(base + 27));
+            let c_val = fp_offset(-(base + 54));
+            let c_rem = fp_offset(-(base + 81));
+            let c_ptr = fp_offset(-(base + 108));
+            let c_end = fp_offset(-(base + 135));
+            let c_cnt = fp_offset(-(base + 162));
+            let c_tmp = fp_offset(-(base + 189));
+            let buf_end_off = base + 189;
+
+            let std_errs: [(i64, &str, &[u8]); 11] = [
+                (-1, "enosys", b"Error: ENOSYS (-1)\n"),
+                (-2, "einval", b"Error: EINVAL (-2)\n"),
+                (-3, "efault", b"Error: EFAULT (-3)\n"),
+                (-4, "ebadf", b"Error: EBADF (-4)\n"),
+                (-5, "enoent", b"Error: ENOENT (-5)\n"),
+                (-6, "eacces", b"Error: EACCES (-6)\n"),
+                (-7, "eexist", b"Error: EEXIST (-7)\n"),
+                (-8, "enomem", b"Error: ENOMEM (-8)\n"),
+                (-9, "eio", b"Error: EIO (-9)\n"),
+                (-10, "espipe", b"Error: ESPIPE (-10)\n"),
+                (-11, "eoverflow", b"Error: EOVERFLOW (-11)\n"),
+            ];
+            let err_labels: Vec<(i64, String, String, usize)> = std_errs
+                .iter()
+                .map(|&(code, tag, msg)| {
+                    (code, tag.to_string(), self.intern_string(msg), msg.len())
+                })
+                .collect();
+            let prefix_label = self.intern_string(b"Error: code ");
+
             writeln!(
                 self.code,
                 "    BRS.1 [FP-{result_width}], __main_ok, __main_err, __main_err"
             )
             .unwrap();
             writeln!(self.code, "__main_err:").unwrap();
+            for (code, tag, _, _) in &err_labels {
+                writeln!(self.code, "    FILL.27 {c_cmp}, {code}, 1").unwrap();
+                writeln!(
+                    self.code,
+                    "    BRCMP.27 [FP-{err_off}], {c_cmp}, next, __main_err_{tag}, next"
+                )
+                .unwrap();
+            }
+            writeln!(self.code, "__main_err_custom:").unwrap();
             for (off, value) in [
                 (0, "10"),
                 (27, "2"),
-                (54, message.as_str()),
-                (81, "6"),
+                (54, prefix_label.as_str()),
+                (81, "12"),
                 (108, "0"),
             ] {
+                writeln!(self.code, "    FILL.27 [__sys_blk+{off}], {value}, 1").unwrap();
+            }
+            writeln!(self.code, "    SYSCALL [__sys_blk], [__sys_blk]").unwrap();
+            writeln!(self.code, "    FILL.27 {c_tmp}, {buf_end_off}, 1").unwrap();
+            writeln!(self.code, "    SUB.27 {c_end}, [__root_fp], {c_tmp}, 1").unwrap();
+            writeln!(self.code, "    FILL.27 {c_tmp}, 9, 1").unwrap();
+            writeln!(self.code, "    SUB.27 {c_ptr}, {c_end}, {c_tmp}, 1").unwrap();
+            writeln!(self.code, "    FILL.9 [{c_ptr}], 10, 1").unwrap();
+            writeln!(self.code, "    ABS.27 {c_val}, [FP-{err_off}], 1").unwrap();
+            writeln!(self.code, "    FILL.27 {c_cmp}, 10, 1").unwrap();
+            writeln!(self.code, "__main_err_digit_loop:").unwrap();
+            writeln!(
+                self.code,
+                "    DIVR.27 {c_val}, {c_rem}, {c_val}, {c_cmp}, 1"
+            )
+            .unwrap();
+            writeln!(self.code, "    FILL.27 {c_tmp}, 9, 1").unwrap();
+            writeln!(self.code, "    SUB.27 {c_ptr}, {c_ptr}, {c_tmp}, 1").unwrap();
+            writeln!(self.code, "    FILL.27 {c_tmp}, 48, 1").unwrap();
+            writeln!(self.code, "    ADD.27 {c_rem}, {c_rem}, {c_tmp}, 1").unwrap();
+            writeln!(self.code, "    COPY [{c_ptr}], {c_rem}, 9").unwrap();
+            writeln!(
+                self.code,
+                "    BRS.27 {c_val}, __main_err_digit_done, __main_err_digit_done, __main_err_digit_loop"
+            )
+            .unwrap();
+            writeln!(self.code, "__main_err_digit_done:").unwrap();
+            writeln!(
+                self.code,
+                "    BRS.27 [FP-{err_off}], __main_err_neg, __main_err_send_num, __main_err_send_num"
+            )
+            .unwrap();
+            writeln!(self.code, "__main_err_neg:").unwrap();
+            writeln!(self.code, "    FILL.27 {c_tmp}, 9, 1").unwrap();
+            writeln!(self.code, "    SUB.27 {c_ptr}, {c_ptr}, {c_tmp}, 1").unwrap();
+            writeln!(self.code, "    FILL.9 [{c_ptr}], 45, 1").unwrap();
+            writeln!(self.code, "__main_err_send_num:").unwrap();
+            writeln!(self.code, "    SUB.27 {c_cnt}, {c_end}, {c_ptr}, 1").unwrap();
+            writeln!(self.code, "    FILL.27 {c_tmp}, 9, 1").unwrap();
+            writeln!(self.code, "    DIV.27 {c_cnt}, {c_cnt}, {c_tmp}, 1").unwrap();
+            writeln!(self.code, "    COPY [__sys_blk+54], {c_ptr}, 27").unwrap();
+            writeln!(self.code, "    COPY [__sys_blk+81], {c_cnt}, 27").unwrap();
+            writeln!(self.code, "    JMP __main_err_write").unwrap();
+            for (_, tag, ro_label, byte_len) in &err_labels {
+                writeln!(self.code, "__main_err_{tag}:").unwrap();
+                writeln!(self.code, "    FILL.27 [__sys_blk+54], {ro_label}, 1").unwrap();
+                writeln!(self.code, "    FILL.27 [__sys_blk+81], {byte_len}, 1").unwrap();
+                writeln!(self.code, "    JMP __main_err_write").unwrap();
+            }
+            writeln!(self.code, "__main_err_write:").unwrap();
+            for (off, value) in [(0, "10"), (27, "2"), (108, "0")] {
                 writeln!(self.code, "    FILL.27 [__sys_blk+{off}], {value}, 1").unwrap();
             }
             writeln!(self.code, "    SYSCALL [__sys_blk], [__sys_blk]").unwrap();

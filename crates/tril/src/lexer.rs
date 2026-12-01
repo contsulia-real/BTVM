@@ -53,6 +53,9 @@ pub enum TokenKind {
     TritLit { raw: String, single_trit: bool },
     FloatLit(String),
     StringLit(String),
+    StringInterpStart(String),
+    StringInterpMid(String),
+    StringInterpEnd(String),
     AsmBody(String),
     Kw(Kw),
     LParen,
@@ -147,6 +150,151 @@ fn keyword_of(ident: &str) -> Option<Kw> {
     }
 }
 
+struct InterpFrame {
+    quote: u8,
+    brace_depth: usize,
+    start: usize,
+    start_line: usize,
+    start_col: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_string_segment(
+    src: &str,
+    quote: u8,
+    continuing: bool,
+    seg_start: usize,
+    seg_line: usize,
+    seg_col: usize,
+    i: &mut usize,
+    line: &mut usize,
+    col: &mut usize,
+    tokens: &mut Vec<Token>,
+    interp_stack: &mut Vec<InterpFrame>,
+) -> Result<(), CompileError> {
+    let bytes = src.as_bytes();
+    let advance_char = |idx: &mut usize, l: &mut usize, c: &mut usize| -> Option<char> {
+        if *idx >= bytes.len() {
+            return None;
+        }
+        let ch = src[*idx..].chars().next()?;
+        *idx += ch.len_utf8();
+        if ch == '\n' {
+            *l += 1;
+            *c = 1;
+        } else {
+            *c += 1;
+        }
+        Some(ch)
+    };
+
+    let mut value = String::new();
+    while *i < bytes.len() {
+        let ch = bytes[*i];
+        if ch == b'\n' || ch == b'\r' {
+            return Err(CompileError::new(
+                Span::new(seg_start, *i, seg_line, seg_col),
+                "unterminated string literal",
+            ));
+        }
+        if ch == quote {
+            advance_char(i, line, col);
+            let kind = if continuing {
+                TokenKind::StringInterpEnd(value)
+            } else {
+                TokenKind::StringLit(value)
+            };
+            tokens.push(Token {
+                kind,
+                span: Span::new(seg_start, *i, seg_line, seg_col),
+            });
+            return Ok(());
+        }
+        if ch == b'$' && bytes.get(*i + 1) == Some(&b'{') {
+            advance_char(i, line, col);
+            advance_char(i, line, col);
+            let kind = if continuing {
+                TokenKind::StringInterpMid(value)
+            } else {
+                TokenKind::StringInterpStart(value)
+            };
+            tokens.push(Token {
+                kind,
+                span: Span::new(seg_start, *i, seg_line, seg_col),
+            });
+            interp_stack.push(InterpFrame {
+                quote,
+                brace_depth: 0,
+                start: seg_start,
+                start_line: seg_line,
+                start_col: seg_col,
+            });
+            return Ok(());
+        }
+        if ch == b'\\' {
+            let esc_start = *i;
+            let esc_line = *line;
+            let esc_col = *col;
+            advance_char(i, line, col);
+            if *i >= bytes.len() {
+                return Err(CompileError::new(
+                    Span::new(esc_start, *i, esc_line, esc_col),
+                    "incomplete escape sequence",
+                ));
+            }
+            let esc = bytes[*i];
+            advance_char(i, line, col);
+            match esc {
+                b'n' => value.push('\n'),
+                b'r' => value.push('\r'),
+                b't' => value.push('\t'),
+                b'\\' => value.push('\\'),
+                b'\'' => value.push('\''),
+                b'"' => value.push('"'),
+                b'$' => value.push('$'),
+                b'0' => value.push('\0'),
+                b'x' => {
+                    if *i + 2 > bytes.len() {
+                        return Err(CompileError::new(
+                            Span::new(esc_start, *i, esc_line, esc_col),
+                            "incomplete \\xNN hex escape",
+                        ));
+                    }
+                    let hex = &src[*i..*i + 2];
+                    let byte = u8::from_str_radix(hex, 16).map_err(|_| {
+                        CompileError::new(
+                            Span::new(esc_start, *i + 2, esc_line, esc_col),
+                            format!("invalid \\xNN escape '\\x{hex}'"),
+                        )
+                    })?;
+                    advance_char(i, line, col);
+                    advance_char(i, line, col);
+                    if byte >= 0x80 {
+                        return Err(CompileError::new(
+                            Span::new(esc_start, *i, esc_line, esc_col),
+                            "\\xNN escape must be valid UTF-8 byte (< 0x80)",
+                        ));
+                    }
+                    value.push(byte as char);
+                }
+                other => {
+                    return Err(CompileError::new(
+                        Span::new(esc_start, *i, esc_line, esc_col),
+                        format!("invalid escape '\\{}'", other as char),
+                    ));
+                }
+            }
+        } else if let Some(ch) = advance_char(i, line, col) {
+            value.push(ch);
+        }
+    }
+
+    Err(CompileError::new(
+        Span::new(seg_start, *i, seg_line, seg_col),
+        "unterminated string literal",
+    ))
+}
+
 pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
     let bytes = src.as_bytes();
     let mut i = 0usize;
@@ -155,6 +303,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
     let mut tokens: Vec<Token> = Vec::new();
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
+    let mut interp_stack: Vec<InterpFrame> = Vec::new();
 
     let advance_char = |idx: &mut usize, l: &mut usize, c: &mut usize| -> Option<char> {
         if *idx >= bytes.len() {
@@ -185,6 +334,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
             advance_char(&mut i, &mut line, &mut col);
             if paren_depth == 0
                 && bracket_depth == 0
+                && interp_stack.is_empty()
                 && !matches!(
                     tokens.last().map(|t| &t.kind),
                     None | Some(TokenKind::Newline)
@@ -225,91 +375,23 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
             continue;
         }
 
-        // String literal ('...' or "...")
+        // String literal ('...' or "...") with optional `${expr}` interpolation
         if b == b'"' || b == b'\'' {
             let quote = b;
             advance_char(&mut i, &mut line, &mut col);
-            let mut value = String::new();
-            let mut closed = false;
-            while i < bytes.len() {
-                let ch = bytes[i];
-                if ch == b'\n' || ch == b'\r' {
-                    return Err(CompileError::new(
-                        Span::new(start, i, start_line, start_col),
-                        "unterminated string literal",
-                    ));
-                }
-                if ch == quote {
-                    advance_char(&mut i, &mut line, &mut col);
-                    closed = true;
-                    break;
-                }
-                if ch == b'\\' {
-                    let esc_start = i;
-                    let esc_line = line;
-                    let esc_col = col;
-                    advance_char(&mut i, &mut line, &mut col);
-                    if i >= bytes.len() {
-                        return Err(CompileError::new(
-                            Span::new(esc_start, i, esc_line, esc_col),
-                            "incomplete escape sequence",
-                        ));
-                    }
-                    let esc = bytes[i];
-                    advance_char(&mut i, &mut line, &mut col);
-                    match esc {
-                        b'n' => value.push('\n'),
-                        b'r' => value.push('\r'),
-                        b't' => value.push('\t'),
-                        b'\\' => value.push('\\'),
-                        b'\'' => value.push('\''),
-                        b'"' => value.push('"'),
-                        b'0' => value.push('\0'),
-                        b'x' => {
-                            if i + 2 > bytes.len() {
-                                return Err(CompileError::new(
-                                    Span::new(esc_start, i, esc_line, esc_col),
-                                    "incomplete \\xNN hex escape",
-                                ));
-                            }
-                            let hex = &src[i..i + 2];
-                            let byte = u8::from_str_radix(hex, 16).map_err(|_| {
-                                CompileError::new(
-                                    Span::new(esc_start, i + 2, esc_line, esc_col),
-                                    format!("invalid \\xNN escape '\\x{hex}'"),
-                                )
-                            })?;
-                            advance_char(&mut i, &mut line, &mut col);
-                            advance_char(&mut i, &mut line, &mut col);
-                            if byte >= 0x80 {
-                                return Err(CompileError::new(
-                                    Span::new(esc_start, i, esc_line, esc_col),
-                                    "\\xNN escape must be valid UTF-8 byte (< 0x80)",
-                                ));
-                            }
-                            value.push(byte as char);
-                        }
-                        other => {
-                            return Err(CompileError::new(
-                                Span::new(esc_start, i, esc_line, esc_col),
-                                format!("invalid escape '\\{}'", other as char),
-                            ));
-                        }
-                    }
-                } else if let Some(ch) = advance_char(&mut i, &mut line, &mut col) {
-                    value.push(ch);
-                }
-            }
-            if !closed {
-                return Err(CompileError::new(
-                    Span::new(start, i, start_line, start_col),
-                    "unterminated string literal",
-                ));
-            }
-            tokens.push(Token {
-                kind: TokenKind::StringLit(value),
-                span: Span::new(start, i, start_line, start_col),
-            });
+            scan_string_segment(
+                src,
+                quote,
+                false,
+                start,
+                start_line,
+                start_col,
+                &mut i,
+                &mut line,
+                &mut col,
+                &mut tokens,
+                &mut interp_stack,
+            )?;
             continue;
         }
 
@@ -628,8 +710,36 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
                 bracket_depth = bracket_depth.saturating_sub(1);
                 (TokenKind::RBracket, 1)
             }
-            (b'{', _) => (TokenKind::LBrace, 1),
-            (b'}', _) => (TokenKind::RBrace, 1),
+            (b'{', _) => {
+                if let Some(top) = interp_stack.last_mut() {
+                    top.brace_depth += 1;
+                }
+                (TokenKind::LBrace, 1)
+            }
+            (b'}', _) => {
+                if let Some(top) = interp_stack.last_mut() {
+                    if top.brace_depth == 0 {
+                        let frame = interp_stack.pop().unwrap();
+                        advance_char(&mut i, &mut line, &mut col);
+                        scan_string_segment(
+                            src,
+                            frame.quote,
+                            true,
+                            start,
+                            start_line,
+                            start_col,
+                            &mut i,
+                            &mut line,
+                            &mut col,
+                            &mut tokens,
+                            &mut interp_stack,
+                        )?;
+                        continue;
+                    }
+                    top.brace_depth -= 1;
+                }
+                (TokenKind::RBrace, 1)
+            }
             (b',', _) => (TokenKind::Comma, 1),
             (b':', _) => (TokenKind::Colon, 1),
             (b';', _) => (TokenKind::Semi, 1),
@@ -669,6 +779,13 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
             kind,
             span: Span::new(start, i, start_line, start_col),
         });
+    }
+
+    if let Some(frame) = interp_stack.last() {
+        return Err(CompileError::new(
+            Span::new(frame.start, i, frame.start_line, frame.start_col),
+            "unterminated string interpolation",
+        ));
     }
 
     tokens.push(Token {

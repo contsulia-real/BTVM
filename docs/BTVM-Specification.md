@@ -572,8 +572,9 @@ TDOT.27 [sum], [values], [weights], 729
 ### 9.5 命令行入口
 
 ```sh
-btvm assemble program.tasm -o program.tef
-btvm disassemble program.tef -o program.tasm
+tasm program.tasm -o program.tef
+tasm -d program.tef -o program.tasm
+tasm --disassemble program.tef -o program.tasm
 btvm run program.tef [--schedule <round-robin|parallel>] [--dir <path>]... [--ro-dir <path>]... [--memory <addr>:<len>]... [-- <prog_args>...]
 ```
 
@@ -881,7 +882,7 @@ len >= 1  ∧  addr >= -H  ∧  addr + len <= H + 1
 
 Rust 引擎新增 `src/host.rs` 定义 `pub trait Host`，将宿主 I/O、时钟与参数解耦为可替换后端，并对安全与依赖边界作如下分层约束：
 
-- **核心库零依赖、零 `unsafe`**：BTVM 核心计算与执行模块（`core`、`btf`、`memory`、`tcim`、`isa`、`vm`、`worker_pool`、`tef`、`assembler`、`disassembler`、`Host` trait 与 `MemoryHost`）**严格保持零第三方依赖、零 `unsafe`**。
+- **核心库与开发工具零依赖、零 `unsafe`**：BTVM 核心执行库（`core`、`btf`、`memory`、`tcim`、`isa`、`vm`、`worker_pool`、`tef`、`Host` trait 与 `MemoryHost`）、独立汇编/反汇编工具箱 `crates/tasm`（`assembler`、`disassembler` 与 `tasm` CLI）以及 `crates/tril`（`tric` 编译器）**严格保持零第三方依赖、零 `unsafe`**；`btvm` CLI 仅负责 `btvm run` 运行时执行。
 - **`MemoryHost`（纯内存确定性后端）**：完全基于标准库内存缓冲实现，支持预置输入流、捕获 `stdout`/`stderr`、内存虚拟目录树、固定/可步进虚拟时钟与自定义参数，无路径 TOCTOU 风险，用于全部 P2 确定性单元测试与嵌入式场景。
 - **`StdHost`（CLI 标准宿主沙箱后端）**：绑定宿主 `stdin`/`stdout`/`stderr`、系统时钟、命令行参数与 `--dir`/`--ro-dir` 挂载目录。为消除普通 `canonicalize + open` 之间的文件系统 TOCTOU 竞态窗口，`StdHost` 层（通过可选 Cargo feature 或 CLI 层启用，项目源码自身仍保持零 `unsafe`）采用经安全审计的能力式文件系统库 **`cap-std = "4.0.3"`**（Cargo 4.x 语义版本约束，即 `>= 4.0.3, < 5.0.0`，明确避开安全公告 `RUSTSEC-2026-0482` 影响版本并允许后续 4.x 补丁更新），基于操作系统目录句柄原语执行沙箱内文件打开与操作；其底层沙箱安全性仍以所选安全库的正确实现为前提。
 - **宿主防护限额声明**：单次 `SYS_READ`/`SYS_WRITE`/`SYS_ARGV` 的 `64 KiB` 分块上限、`SYS_OPEN` 的 `64 KiB` 相对路径上限以及 `MemoryHost` 默认 `64 MiB` 单文件容量上限均为防宿主资源耗尽的实现级保护策略，而非 ISA 架构级硬限制。
@@ -919,4 +920,4 @@ Rust 引擎新增 `src/host.rs` 定义 `pub trait Host`，将宿主 I/O、时钟
 
 ### 13.5 当前状态
 
-P0、P1、P2（61 条原生语义指令、统一 12 态 `FP` 寻址、ATI v1、13 个原生系统调用、动态内存与 Bank 回收、`Host`/`MemoryHost`/`StdHost` + `cap-std = "4.0.3"` 沙箱 I/O、持久线程池、单指令跨 Bank 并行、5T 压缩块直算与 64 路按需稀疏 Bank，并新增特化编解码与 O(1) `code_epoch` 失效 `DecodeCache` / 栈内联零分配解码路径）以及 P3（Tril v0.1 原生高级语言、`tric` 编译器、块内 `TCIM-MIR` 保守优化器 `opt`、3 个 `.tril` 端到端示范程序）均已在 Rust 中完整实现并通过全量验收测试（工作区共 **329 项测试**：`btvm` 185 项 + `tril` 144 项，全部零警告通过，核心库与 `tril` 零外部依赖、全工作区 Rust 源码零 `unsafe`），当前版本号保持 `0.1.0`（TEF Version `+1`）不变。
+P0、P1、P2（61 条原生语义指令、统一 12 态 `FP` 寻址、ATI v1、13 个原生系统调用、动态内存与 Bank 回收、`Host`/`MemoryHost`/`StdHost` + `cap-std = "4.0.3"` 沙箱 I/O、持久线程池、单指令跨 Bank 并行、5T 压缩块直算与 64 路按需稀疏 Bank，并新增特化编解码与 O(1) `code_epoch` 失效 `DecodeCache` / 栈内联零分配解码路径、独立 `tasm` 工具箱 `crates/tasm`）以及 P3（Tril v0.1 原生高级语言、`tric` 编译器、块内 `TCIM-MIR` 保守优化器 `opt`、4 个 `.tril` 端到端示范程序）均已在 Rust 中完整实现并通过全量验收测试（工作区共 **340 项测试**：`btvm` 173 项 + `tasm` 16 项 + `tril` 151 项，全部零警告通过，核心库、`tasm` 与 `tril` 零外部依赖、全工作区 Rust 源码零 `unsafe`），当前版本号保持 `0.1.0`（TEF Version `+1`）不变。

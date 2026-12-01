@@ -381,22 +381,33 @@ fn generic_ownership_raii_drop_and_try_unwinding() {
         3124,
     );
 
-    let err_copy = check_err(
+    let err_moved = check_err(
         "
         struct Res { val id: i27, func drop(var self) -> unit {} }
         struct Box<T> { val inner: T }
-        func take<T>(move x: T) -> T { return move x }
+        func take<T>(move x: T) -> T { return x }
         func main() -> i27 {
             val b = Box { inner: Res { id: 1 } }
             val b2 = take(b)
-            return 0
+            return b.inner.id + b2.inner.id
         }
         ",
     );
-    assert!(
-        err_copy.contains("cannot implicitly copy non-Copy type"),
-        "{err_copy}"
+    assert!(err_moved.contains("moved"), "{err_moved}");
+    let err_borrow_move = check_err(
+        "
+        struct Res { val id: i27, func drop(var self) -> unit {} }
+        struct Box<T> { val inner: T }
+        func take<T>(move x: T) -> T { return x }
+        func bad<T>(x: T) -> T { return take(x) }
+        func main() -> i27 {
+            val b = Box { inner: Res { id: 1 } }
+            val b2 = bad(b)
+            return b2.inner.id
+        }
+        ",
     );
+    assert!(err_borrow_move.contains("borrowed"), "{err_borrow_move}");
 
     let err_var_widen = check_err(
         "

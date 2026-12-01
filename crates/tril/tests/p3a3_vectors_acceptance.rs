@@ -2,9 +2,9 @@
 //! static temp-slot liveness reuse, native TCIM arithmetic/reductions/`select3`, `N=0` safety,
 //! indexing with bounds checking, and vector borrow/type validation.
 
-use btvm::assembler::assemble;
-use btvm::disassembler::disassemble;
 use btvm::vm::{ExecState, FaultKind, ScheduleMode, Vm};
+use tasm::assemble;
+use tasm::disassemble;
 use tril::mir::MirStmt;
 use tril::types::Type;
 
@@ -372,9 +372,10 @@ fn rejects_a3_invalid_vector_programs() {
         "func main() -> i27 { val a: vec<f27, 2> = [1.0, 2.0]; val s = a.sum(); return 0 }",
         "func main() -> i27 { val a: vec<f27, 2> = [1.0, 2.0]; val s = a dot a; return 0 }",
         "func main() -> i27 { val a: vec<f27, 2> = [1.0, 2.0]; val w: vec<trit, 2> = [0t+; 2]; val s = a tdot w; return 0 }",
-        // Mutating immutable `val` vector element
-        "func main() -> i27 { val v: vec<i27, 3> = [1, 2, 3]; v[0] = 9; return 0 }",
-        "func main() -> i27 { val v: vec<i27, 3> = [1, 2, 3]; v[0] += 1; return 0 }",
+        // Mutating borrowed `val` param vector element or whole-rebinding `val` vector
+        "func f(v: vec<i27, 3>) -> unit { v[0] = 9 }\nfunc main() -> i27 { val v: vec<i27, 3> = [1, 2, 3]; f(v); return 0 }",
+        "func f(v: vec<i27, 3>) -> unit { v[0] += 1 }\nfunc main() -> i27 { val v: vec<i27, 3> = [1, 2, 3]; f(v); return 0 }",
+        "func main() -> i27 { val v: vec<i27, 3> = [1, 2, 3]; v = [4, 5, 6]; return 0 }",
         // Overlapping `var` borrows on vector elements
         "func swap(var a: i27, var b: i27) -> unit {}\nfunc main() -> i27 { var v: vec<i27, 3> = [1, 2, 3]; swap(v[1], v[1]); return 0 }",
         "func swap(var a: i27, var b: i27) -> unit {}\nfunc main() -> i27 { var v: vec<i27, 3> = [1, 2, 3]; val i: i27 = 0; val j: i27 = 1; swap(v[i], v[j]); return 0 }",
@@ -387,8 +388,8 @@ fn rejects_a3_invalid_vector_programs() {
         "func main() -> i27 { val v: vec<i27, -1> = []; return 0 }",
         // Verify PlaceRoot import used cleanly
         "func main() -> i27 { val x: vec<i27, 2> = [1, 2, 3]; return 0 }",
-        // Immutable value cannot invoke `var self` method even with indexed/complex receiver
-        "func i27.bump(var self, n: i27) -> unit { self += n }\nfunc main() -> i27 { val v: vec<i27, 2> = [1, 2]; v[0].bump(1); return 0 }",
+        // Borrowed `val` param cannot invoke `var self` method even with indexed receiver
+        "func i27.bump(var self, n: i27) -> unit { self += n }\nfunc f(v: vec<i27, 2>) -> unit { v[0].bump(1) }\nfunc main() -> i27 { val v: vec<i27, 2> = [1, 2]; f(v); return 0 }",
     ];
     for bad in invalid_cases {
         assert!(

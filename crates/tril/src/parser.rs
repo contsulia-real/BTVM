@@ -128,7 +128,13 @@ impl Parser {
                 TokenKind::Kw(Kw::Func) => {
                     items.push(TopItem::Func(self.parse_func(true, is_pub, pub_span)?))
                 }
-                TokenKind::Kw(Kw::Val) | TokenKind::Kw(Kw::Var) => {
+                TokenKind::Kw(Kw::Val | Kw::Var) => {
+                    items.push(TopItem::Binding(self.parse_binding(is_pub, pub_span)?));
+                    self.consume_stmt_sep()?;
+                }
+                TokenKind::Ident(_)
+                    if matches!(self.peek_at(1).kind, TokenKind::Colon | TokenKind::Eq) =>
+                {
                     items.push(TopItem::Binding(self.parse_binding(is_pub, pub_span)?));
                     self.consume_stmt_sep()?;
                 }
@@ -312,21 +318,22 @@ impl Parser {
     }
 
     fn parse_field_decl(&mut self, pub_span: Option<Span>) -> Result<FieldDecl, CompileError> {
-        let kw_tok = self.advance();
-        let mutability = match kw_tok.kind {
-            TokenKind::Kw(Kw::Val) => Mutability::Val,
-            TokenKind::Kw(Kw::Var) => Mutability::Var,
-            _ => {
-                return Err(CompileError::new(
-                    kw_tok.span,
-                    "struct and enum fields must explicitly specify `val` or `var`",
-                ));
+        let mut kw_span = None;
+        let mutability = match self.peek().kind {
+            TokenKind::Kw(Kw::Val) => {
+                kw_span = Some(self.advance().span);
+                Mutability::Val
             }
+            TokenKind::Kw(Kw::Var) => {
+                kw_span = Some(self.advance().span);
+                Mutability::Var
+            }
+            _ => Mutability::Val,
         };
-        let (name, _) = self.expect_ident("expected field name")?;
+        let (name, name_span) = self.expect_ident("expected field name")?;
         self.expect(TokenKind::Colon, "expected ':' before field type")?;
         let ty = self.parse_type()?;
-        let start = pub_span.map_or(kw_tok.span, |s| s.merge(kw_tok.span));
+        let start = pub_span.or(kw_span).unwrap_or(name_span);
         let span = start.merge(ty.span);
         Ok(FieldDecl {
             is_pub: pub_span.is_some(),
@@ -463,13 +470,13 @@ impl Parser {
                 TokenKind::Kw(Kw::Func) => {
                     methods.push(self.parse_func(false, m_pub_span.is_some(), m_pub_span)?);
                 }
-                TokenKind::Kw(Kw::Val | Kw::Var) => {
+                TokenKind::Kw(Kw::Val | Kw::Var) | TokenKind::Ident(_) => {
                     fields.push(self.parse_field_decl(m_pub_span)?);
                 }
                 _ => {
                     return Err(CompileError::new(
                         self.peek().span,
-                        "expected field (`val`/`var`) or method (`func`) in struct",
+                        "expected field (`val`/`var` or `name: Type`) or method (`func`) in struct",
                     ));
                 }
             }
@@ -737,10 +744,15 @@ impl Parser {
             }
             TokenKind::Kw(Kw::Val) if matches!(&self.peek_at(1).kind, TokenKind::Ident(s) if s == "self") =>
             {
-                return Err(CompileError::new(
-                    self.peek().span,
-                    "method receivers default to `self`; omit `val` or use `var self`",
-                ));
+                self.advance();
+                let stok = self.advance();
+                if self.peek().kind == TokenKind::Colon {
+                    return Err(CompileError::new(
+                        stok.span,
+                        "method receiver `val self` must omit explicit `: Type`",
+                    ));
+                }
+                self_param = Some(SelfParam::Val);
             }
             _ => {}
         }
@@ -767,10 +779,8 @@ impl Parser {
                     ParamMode::Move
                 }
                 TokenKind::Kw(Kw::Val) => {
-                    return Err(CompileError::new(
-                        self.peek().span,
-                        "function parameters default to `val`; omit `val` or use `var` / `move`",
-                    ));
+                    self.advance();
+                    ParamMode::Val
                 }
                 _ => ParamMode::Val,
             };
@@ -918,11 +928,17 @@ impl Parser {
         is_pub: bool,
         pub_span: Option<Span>,
     ) -> Result<BindingStmt, CompileError> {
-        let kw_tok = self.advance();
-        let mutability = match kw_tok.kind {
-            TokenKind::Kw(Kw::Val) => Mutability::Val,
-            TokenKind::Kw(Kw::Var) => Mutability::Var,
-            _ => unreachable!(),
+        let mut kw_span = None;
+        let mutability = match self.peek().kind {
+            TokenKind::Kw(Kw::Val) => {
+                kw_span = Some(self.advance().span);
+                Mutability::Val
+            }
+            TokenKind::Kw(Kw::Var) => {
+                kw_span = Some(self.advance().span);
+                Mutability::Var
+            }
+            _ => Mutability::Val,
         };
         let (name, name_span) = self.expect_ident("expected variable name")?;
         let mut end_span = name_span;
@@ -948,7 +964,7 @@ impl Parser {
         } else {
             None
         };
-        let start = pub_span.map_or(kw_tok.span, |s| s.merge(kw_tok.span));
+        let start = pub_span.or(kw_span).unwrap_or(name_span);
         Ok(BindingStmt {
             is_pub,
             mutability,
@@ -1001,17 +1017,25 @@ impl Parser {
 
     fn parse_stmt(&mut self) -> Result<Stmt, CompileError> {
         match self.peek().kind {
-            TokenKind::Kw(Kw::Val) | TokenKind::Kw(Kw::Var) => {
+            TokenKind::Kw(Kw::Val | Kw::Var) => Ok(Stmt::Binding(self.parse_binding(false, None)?)),
+            TokenKind::Ident(_) if self.peek_at(1).kind == TokenKind::Colon => {
                 Ok(Stmt::Binding(self.parse_binding(false, None)?))
             }
             TokenKind::Kw(Kw::Func) => Ok(Stmt::LocalFunc(self.parse_func(false, false, None)?)),
             TokenKind::Kw(Kw::If) => self.parse_if_stmt(),
             TokenKind::Kw(Kw::For) => {
                 let start = self.advance().span;
-                let is_var = self.peek().kind == TokenKind::Kw(Kw::Var);
-                if is_var {
-                    self.advance();
-                }
+                let is_var = match self.peek().kind {
+                    TokenKind::Kw(Kw::Var) => {
+                        self.advance();
+                        true
+                    }
+                    TokenKind::Kw(Kw::Val) => {
+                        self.advance();
+                        false
+                    }
+                    _ => false,
+                };
                 let (var_name, _) = self.expect_ident("expected loop variable")?;
                 self.expect(TokenKind::Kw(Kw::In), "expected 'in'")?;
                 let iter = self.parse_expr(true)?;
@@ -1439,6 +1463,7 @@ impl Parser {
             | TokenKind::TritLit { .. }
             | TokenKind::FloatLit(_)
             | TokenKind::StringLit(_)
+            | TokenKind::StringInterpStart(_)
             | TokenKind::Kw(Kw::True | Kw::False | Kw::Null) => {
                 let ExprKind::Ident(callee) = first.kind else {
                     return Err(CompileError::new(
@@ -1470,6 +1495,7 @@ impl Parser {
                 | TokenKind::TritLit { .. }
                 | TokenKind::FloatLit(_)
                 | TokenKind::StringLit(_)
+                | TokenKind::StringInterpStart(_)
                 | TokenKind::Kw(Kw::True | Kw::False | Kw::Null | Kw::Unsafe)
                 | TokenKind::LParen
                 | TokenKind::LBracket
@@ -1709,6 +1735,54 @@ impl Parser {
                 kind: ExprKind::StringLit(s),
                 span: tok.span,
             },
+            TokenKind::StringInterpStart(head) => {
+                let mut parts = Vec::new();
+                if !head.is_empty() {
+                    parts.push(StringInterpPart::Literal(head, tok.span));
+                }
+                let end_span = loop {
+                    if matches!(
+                        self.peek().kind,
+                        TokenKind::StringInterpMid(_) | TokenKind::StringInterpEnd(_)
+                    ) {
+                        return Err(CompileError::new(
+                            self.peek().span,
+                            "empty string interpolation `${}`",
+                        ));
+                    }
+                    let expr = self.parse_expr(false)?;
+                    parts.push(StringInterpPart::Expr(expr));
+                    match self.advance() {
+                        Token {
+                            kind: TokenKind::StringInterpMid(mid),
+                            span,
+                        } => {
+                            if !mid.is_empty() {
+                                parts.push(StringInterpPart::Literal(mid, span));
+                            }
+                        }
+                        Token {
+                            kind: TokenKind::StringInterpEnd(tail),
+                            span,
+                        } => {
+                            if !tail.is_empty() {
+                                parts.push(StringInterpPart::Literal(tail, span));
+                            }
+                            break span;
+                        }
+                        other => {
+                            return Err(CompileError::new(
+                                other.span,
+                                "expected '}' to close string interpolation",
+                            ));
+                        }
+                    }
+                };
+                Expr {
+                    kind: ExprKind::StringInterp(parts),
+                    span: tok.span.merge(end_span),
+                }
+            }
             TokenKind::Kw(Kw::True) => Expr {
                 kind: ExprKind::BoolLit(true),
                 span: tok.span,

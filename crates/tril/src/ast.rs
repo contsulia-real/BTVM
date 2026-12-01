@@ -397,6 +397,12 @@ pub struct Expr {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StringInterpPart {
+    Literal(String, Span),
+    Expr(Expr),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExprKind {
     Spread(Box<Expr>),
     Try(Box<Expr>),
@@ -413,6 +419,7 @@ pub enum ExprKind {
     FloatLit(String),
     BoolLit(bool),
     StringLit(String),
+    StringInterp(Vec<StringInterpPart>),
     NullLit,
     StructLit {
         type_path: Vec<String>,

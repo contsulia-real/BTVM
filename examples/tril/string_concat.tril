@@ -1,0 +1,27 @@
+use std.io.println
+
+struct Person {
+    var name: string
+
+    func set_name(var self, move name: string) -> unit {
+        self.name = name
+    }
+
+    func get_name(self) -> string {
+        return self.name.clone
+    }
+}
+
+func main() -> i27 {
+    greetings_1: string = "hello"
+    greetings_full: string = "${greetings_1} world,"
+
+    Jason: Person = Person { name: "" }
+    Jason set_name "Jason"
+
+    println(
+        '${greetings_full} ${Jason.get_name}.' // 双引号和单引号都支持插值
+    )
+
+    return 0
+}

@@ -5,9 +5,27 @@ use btvm::host::MemoryHost;
 use btvm::vm::ExecState;
 use memory_host::execute_with_mem;
 
+fn assert_tasm_roundtrip(src: &str) {
+    let tef_bytes = tril::compile_to_tef(src).unwrap().to_bytes().unwrap();
+    let disasm = tasm::disassemble_bytes(&tef_bytes).unwrap();
+    let reassembled = tasm::assemble_to_bytes(&disasm).unwrap();
+    assert_eq!(reassembled, tef_bytes);
+}
+
+#[test]
+fn string_concat_example() {
+    let src = include_str!("../../../examples/tril/string_concat.tril");
+    assert_tasm_roundtrip(src);
+    let (code, state, capture, _) = execute_with_mem(src, MemoryHost::new);
+    assert_eq!(state, ExecState::Halted);
+    assert_eq!(code, 0);
+    assert_eq!(capture.stdout, b"hello world, Jason.\n");
+}
+
 #[test]
 fn ternary_nn_parallel_example() {
     let src = include_str!("../../../examples/tril/ternary_nn_parallel.tril");
+    assert_tasm_roundtrip(src);
     let (code, state, capture, _) = execute_with_mem(src, MemoryHost::new);
     assert_eq!(state, ExecState::Halted);
     assert_eq!(code, 0);
@@ -20,6 +38,7 @@ fn ternary_nn_parallel_example() {
 #[test]
 fn matrix_reduction_example() {
     let src = include_str!("../../../examples/tril/matrix_reduction.tril");
+    assert_tasm_roundtrip(src);
     let (code, state, capture, _) = execute_with_mem(src, MemoryHost::new);
     assert_eq!(state, ExecState::Halted);
     assert_eq!(code, 0);
@@ -29,6 +48,7 @@ fn matrix_reduction_example() {
 #[test]
 fn sandbox_wordcount_example() {
     let src = include_str!("../../../examples/tril/sandbox_wordcount.tril");
+    assert_tasm_roundtrip(src);
     let (code, state, capture, _) = execute_with_mem(src, || {
         let mut h = MemoryHost::new();
         h.set_args(vec!["input.txt".into(), "out.txt".into()]);

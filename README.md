@@ -3,7 +3,7 @@
 **BTVM（Balanced Ternary Virtual Machine）** 是一套采用纯平衡三进制与存算一体（TCIM, Ternary Computing-in-Memory）架构的独立计算系统及 Rust 参考实现。
 
 - 当前版本：`0.1.0`（Rust 2021）
-- 依赖分层：核心执行库（`--no-default-features`）与 Tril 编译器（`crates/tril`）**0 外部依赖**；`std-host`（CLI/`StdHost` 默认特性）仅引入 `cap-std = "4.0.3"` 提供 OS 句柄级目录沙箱（规避 `RUSTSEC-2026-0482`）
+- 依赖分层：核心执行库（`--no-default-features`）、TASM 汇编/反汇编工具链（`crates/tasm`）与 Tril 编译器（`crates/tril`）**0 外部依赖**；`std-host`（`btvm` CLI/`StdHost` 默认特性）仅引入 `cap-std = "4.0.3"` 提供 OS 句柄级目录沙箱（规避 `RUSTSEC-2026-0482`）
 - 安全性：全工作区 Rust 源码零 `unsafe`（`clippy --workspace --all-targets -- -F unsafe_code`）
 - 架构与语言规范：[docs/BTVM-Specification.md](docs/BTVM-Specification.md) · [docs/Tril-Specification.md](docs/Tril-Specification.md)
 
@@ -21,7 +21,7 @@
   - **P2 系统接口、统一 `FP` 寻址与 ATI v1（新增 3 条：`SYSCALL`/`GETFP`/`SETFP` + 13 个原生系统调用）**：全指令对称支持 12 态寻址（Abs / PC 相对 / FP 相对各 4 态 + 4T `next`）、ATI v1 分离调用帧 ABI（天然支持独立编译、递归与多控制器重入）、内存消息块 `SYSCALL [D_resp], [A_req]`（9T UTF-8 字节流 + 1T 5T/Byte 原始 Trit 块流、能力沙箱文件 I/O、动态内存、时钟与命令行参数）及可插拔 `Host` / `MemoryHost` / `StdHost`。
 - **高性能解码与内存到内存执行引擎**：支持特化 5T/Byte 查表解包、栈内联零堆分配指令解码、O(1) `code_epoch` 失效直接映射指令解码缓存（`DecodeCache`），以及同相位 5T 压缩块直算（`COPY`/`FILL.1`/`NOT`/`AND`/`OR`/`XOR`）。
 - **P3 原生高级语言 Tril 与 `tric` 编译器（`crates/tril`）**：目标驱动 `TCIM-MIR` 及保守块内常量/代数/死写/控制流优化器（`opt`）、明确 `Move`/`Borrow`/`Drop` 与编译期 RAII、全量单态化泛型、`interface` 静/动双态多态、栈打包可变参数与 `Display`、`std.parallel` 结构化并发原语（`Scope`/`Task`/原子类型），以及直通 BTVM 硬件的 `unsafe { asm { ... } }`，全编译器 0 外部依赖、0 `unsafe`。
-- **完整无损工具链**：`tric` 编译器（`check`/`build`）、双遍 TASM 汇编器（含 `.utf8` 与 `FP` 语法）、原生 TEF（`.tef`）可执行映像格式、严格满足 `assemble(disassemble(P)) == P` 的无损反汇编器与 `btvm` CLI。
+- **完整无损工具链**：`tric` 编译器（`check`/`build`）、独立 `tasm` 双遍汇编与无损反汇编器（含 `.utf8` 与 `FP` 语法，严格满足 `assemble(disassemble(P)) == P`）、原生 TEF（`.tef`）可执行映像格式与 `btvm run` 虚拟机运行时 CLI。
 
 ---
 
@@ -38,9 +38,10 @@ src/
   vm.rs            # 无通用寄存器多控制器状态（ID/PC/FP）、O(1) epoch 解码缓存、SYSCALL 与双模式调度器
   worker_pool.rs   # 零 unsafe 持久常驻线程池（惰性启停、支持多控制器批次与单指令跨 Bank 分片）
   tef.rs           # TEF v1 流式序列化、防 OOM 校验与装载器
-  assembler.rs     # 双遍 TASM 汇编器（含 FP 相对寻址与 .utf8）
-  disassembler.rs  # 无损 TEF 反汇编器
-  cli.rs / main.rs # btvm 命令行入口（支持 --dir / --ro-dir / -- <args>）
+  cli.rs / main.rs # btvm 运行时命令行入口（btvm run，支持 --dir / --ro-dir / -- <args>）
+crates/tasm/
+  src/             # 独立零依赖 TASM/TEF 工具箱（assembler/disassembler/tasm CLI）
+  tests/           # tasm 二进制 CLI 往返与错误码验收测试
 crates/tril/
   src/             # Tril 编译器与标准库注入（lexer/parser/check/lower/mir/opt/codegen/tric）
   tests/           # P3-A1 ~ P3-B4 全量语言/并发验收与 tril_examples_verify 示范程序校验
@@ -53,6 +54,7 @@ examples/
   ati_recursive_parallel.tasm # ATI v1 分离调用帧递归与多控制器共享代码重入并发
   p2_sandbox_io.tasm        # 动态内存、沙箱文件双模式（9T UTF-8 + 1T 5T 块流）I/O 与命令行参数
   tril/
+    string_concat.tril       # 默认 val 绑定、var 字段内部可变、隐式 Move、无参省括号调用与字符串插值
     ternary_nn_parallel.tril # Tril 结构化并发（Scope + AtomicI27）三值神经元向量 TDOT 与 f54 激活
     matrix_reduction.tril    # 常量泛型定长向量融合计算、select3 与 Display 格式化输出
     sandbox_wordcount.tril   # Result<i27, Error> + std.env/std.fs 沙箱文本行/词/字节统计
@@ -74,23 +76,24 @@ tests/
 ### 构建与命令行用法
 
 ```sh
-cargo build --release
+cargo build --workspace --release
 ```
 
-CLI 子命令：
+工具链命令行用法：
 
 ```sh
-btvm assemble <input.tasm> -o <output.tef>
-btvm disassemble <input.tef> -o <output.tasm>
+tasm <input.tasm> -o <output.tef>
+tasm -d <input.tef> -o <output.tasm>
+tasm --disassemble <input.tef> -o <output.tasm>
 btvm run <input.tef> [--schedule <round-robin|parallel>] [--dir <path>]... [--ro-dir <path>]... [--memory <address>:<length>]... [-- <prog_args>...]
 ```
 
 运行内置示范程序（以 4 控制器独立 Bank 并行三值神经网络为例）：
 
 ```sh
-cargo run --release -- assemble examples/ternary_nn_parallel.tasm -o target/nn.tef
+cargo run --release -p tasm -- examples/ternary_nn_parallel.tasm -o target/nn.tef
 cargo run --release -- run target/nn.tef --schedule parallel --memory 2000:54 --memory 2054:54
-cargo run --release -- disassemble target/nn.tef -o target/nn_roundtrip.tasm
+cargo run --release -p tasm -- -d target/nn.tef -o target/nn_roundtrip.tasm
 ```
 
 编译并运行 Tril 高级语言示范程序：
@@ -110,7 +113,7 @@ cargo test --workspace --release
 cargo run --release --example btvm_bench
 ```
 
-当前全工作区共包含 **329 项测试**（130 项单元测试 + 199 项集成/验收/示范/压测：其中 `btvm` 185 项、`tril` 144 项），全部零警告、零 Rust `unsafe` 通过。
+当前全工作区共包含 **340 项测试**（132 项单元测试 + 208 项集成/验收/示范/压测：其中 `btvm` 173 项、`tasm` 16 项、`tril` 151 项），全部零警告、零 Rust `unsafe` 通过。
 
 ---
 

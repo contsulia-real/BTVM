@@ -1,9 +1,9 @@
 //! P3-A2 acceptance tests: structs, enums, full match, `var` params, methods/extensions/infix,
 //! unified indirect composite ABI & aliased `sret`, recursion, and guard-aware stack probing.
 
-use btvm::assembler::assemble;
-use btvm::disassembler::disassemble;
 use btvm::vm::{ExecState, FaultKind, ScheduleMode, Vm};
+use tasm::assemble;
+use tasm::disassemble;
 
 fn run_tril(src: &str) -> (i64, ExecState, Vm, String) {
     let tasm = tril::compile_to_tasm(src).unwrap_or_else(|e| panic!("compile failed: {e}\n{src}"));
@@ -386,9 +386,10 @@ fn rejects_a2_cycle_borrow_mutability_match_and_header_errors() {
         "func swap(var a: i27, var b: i27) -> unit {}\nfunc main() -> i27 { var x: i27 = 1; swap(x, x); return x }",
         "struct P { var x: i27, var y: i27 }\nfunc f(var p: P, q: i27) -> unit {}\nfunc main() -> i27 { var r: P = P { x: 1, y: 2 }; f(r, r.x); return 0 }",
         "struct C { var v: i27 }\nstruct R { var c: C, func set_c(var self, nc: C) -> unit { self.c = nc } }\nfunc main() -> i27 { var r: R = R { c: C { v: 1 } }; r.set_c(r.c); return 0 }",
-        // Mutating immutable `val` field / calling `var self` method on `val` receiver / mutating field inside `self` method / omitting `self.`
+        // Mutating immutable `val` field / calling `var self` method on borrowed `val` param / whole-rebinding `val` composite / mutating field inside `self` method / omitting `self.`
         "struct P { val x: i27 }\nfunc main() -> i27 { var p: P = P { x: 1 }; p.x = 2; return 0 }",
-        "struct P { var x: i27, func bump(var self) -> unit { self.x += 1 } }\nfunc main() -> i27 { val p: P = P { x: 1 }; p.bump(); return 0 }",
+        "struct P { var x: i27, func bump(var self) -> unit { self.x += 1 } }\nfunc f(p: P) -> unit { p.bump() }\nfunc main() -> i27 { val p: P = P { x: 1 }; f(p); return 0 }",
+        "struct P { var x: i27 }\nfunc main() -> i27 { val p: P = P { x: 1 }; p = P { x: 2 }; return 0 }",
         "struct P { var x: i27, func bad(self) -> unit { self.x += 1 } }\nfunc main() -> i27 { return 0 }",
         "struct P { var x: i27, func bad_implicit(self) -> i27 { return x } }\nfunc main() -> i27 { return 0 }",
         "struct P { var x: i27, var func legacy() -> unit {} }\nfunc main() -> i27 { return 0 }",

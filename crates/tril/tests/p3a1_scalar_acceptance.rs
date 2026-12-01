@@ -1,9 +1,9 @@
 //! P3-A1 acceptance tests: Lexer, LL+Pratt Parser, Type/Init Checker, Place-based TCIM-MIR,
 //! ATI v1 scalar codegen, BTVM execution, lossless TASM/disassembler round-trip, and `tric` CLI.
 
-use btvm::assembler::assemble;
-use btvm::disassembler::disassemble;
 use btvm::vm::{ExecState, FaultKind, ScheduleMode, Vm};
+use tasm::assemble;
+use tasm::disassemble;
 
 fn run_tril(src: &str) -> (i64, ExecState, Vm) {
     let tasm = tril::compile_to_tasm(src).unwrap_or_else(|e| panic!("compile failed: {e}\n{src}"));
@@ -241,8 +241,6 @@ fn rejects_type_init_isolation_and_syntax_violations() {
         "func main() -> i27 { var x: i27; if true { x = 1 }; return x }",
         "func main() -> i27 { val x: i27; if true { x = 1 } else { x = 2 }; x = 3; return x }",
         "func f(a: i27) -> i27 { if a > 0 { return 1 } }\nfunc main() -> i27 { return f(1) }",
-        // explicit `val` in function params forbidden
-        "func f(val a: i27) -> i27 { return a }\nfunc main() -> i27 { return f(1) }",
         // reserved word operator cannot be a variable
         "func main() -> i27 { val div: i27 = 1; return div }",
         // chained comparisons forbidden

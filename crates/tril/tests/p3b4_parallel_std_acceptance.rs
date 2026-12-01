@@ -164,13 +164,19 @@ fn atomic_writes_require_mutable_storage() {
         "fetch_sub(1)",
     ] {
         let src = format!(
-            "use std.parallel.AtomicI27\nfunc main() -> i27 {{ val a = AtomicI27.new(0); a.{call}; return a.load() }}"
+            "use std.parallel.AtomicI27\nfunc f(a: AtomicI27) -> i27 {{ a.{call}; return a.load() }}\nfunc main() -> i27 {{ val a = AtomicI27.new(0); return f(a) }}"
         );
         let err = tril::check(&src).unwrap_err().to_string();
         assert!(err.contains("immutable"), "{call}: {err}");
     }
+    let rebind_err = tril::check(
+        "use std.parallel.AtomicI27\nfunc main() -> i27 { val a = AtomicI27.new(0); a = AtomicI27.new(1); return a.load() }",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(rebind_err.contains("immutable"), "{rebind_err}");
     execute(
-        "use std.parallel.AtomicI27\nfunc main() -> i27 { val a = AtomicI27.new(42); return a.load() - 42 }",
+        "use std.parallel.AtomicI27\nfunc main() -> i27 { val a = AtomicI27.new(0); a.store(42); return a.load() - 42 }",
         |_| {},
     );
 }
@@ -670,7 +676,7 @@ fn full_tril_cli_vertical_slice() {
 
         let invalid = run(schedule, "invalid.txt", "unused.txt");
         assert_status(&invalid, 1);
-        assert_eq!(invalid.stderr, b"Error\n");
+        assert_eq!(invalid.stderr, b"Error: EINVAL (-2)\n");
         assert!(invalid.stdout.is_empty());
         assert!(!sandbox.join("unused.txt").exists());
     }

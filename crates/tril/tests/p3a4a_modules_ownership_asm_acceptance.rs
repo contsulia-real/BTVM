@@ -7,11 +7,10 @@ use std::fs;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use btvm::assembler::assemble;
 use btvm::core::H;
-use btvm::disassembler::disassemble;
 use btvm::host::{ClockId, Host, MemoryHost, OpenFlags, SeekWhence, Stat, SysError, Timestamp};
 use btvm::vm::{ExecState, ScheduleMode, Vm};
+use tasm::{assemble, disassemble};
 
 fn run_modules(entry_src: &str, mods: &[(&str, &str)]) -> (i64, ExecState, String) {
     let tasm = tril::compile_modules_to_tasm(entry_src, mods)
@@ -126,7 +125,7 @@ fn result_main_writes_error_to_stderr() {
     let src = "func main() -> Result<i27, Error> { return Err(Error { code: 42 }) }";
     let (exit, stderr, _) = run_tril_with_host(src, 2);
     assert_eq!(exit, 1);
-    assert_eq!(stderr, b"Error\n");
+    assert_eq!(stderr, b"Error: code 42\n");
 }
 
 #[test]
@@ -567,9 +566,13 @@ fn rejects_invalid_ownership_moves_and_manual_drop() {
         enum E { A(val r: Res), B }
     ";
 
-    // Implicit copy of Move struct forbidden.
+    // Use after implicit move and moving out of a borrowed `val` param are forbidden.
     assert!(tril::check(&format!(
-        "{res_def}\nfunc main() -> i27 {{ val a = Res {{ id: 1 }}; val b = a; return b.id }}"
+        "{res_def}\nfunc main() -> i27 {{ val a = Res {{ id: 1 }}; val b = a; return a.id + b.id }}"
+    ))
+    .is_err());
+    assert!(tril::check(&format!(
+        "{res_def}\nfunc bad(a: Res) -> i27 {{ val b = a; return b.id }}\nfunc main() -> i27 {{ val a = Res {{ id: 1 }}; return bad(a) }}"
     ))
     .is_err());
 
