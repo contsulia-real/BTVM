@@ -62,14 +62,14 @@ where
                         0
                     }
                     Err(e) => {
-                        let _ = writeln!(err, "compile error: {e}");
+                        report_compile_error(in_file, &e, err);
                         1
                     }
                 },
                 _ => match tril::check_file(in_file) {
                     Ok(_) => 0,
                     Err(e) => {
-                        let _ = writeln!(err, "compile error: {e}");
+                        report_compile_error(in_file, &e, err);
                         1
                     }
                 },
@@ -116,14 +116,14 @@ where
                 EmitKind::Mir => match tril::compile_file_to_mir(in_file) {
                     Ok(mir) => write_or_stdout(output, format!("{mir}").as_bytes(), out, err),
                     Err(e) => {
-                        let _ = writeln!(err, "compile error: {e}");
+                        report_compile_error(in_file, &e, err);
                         1
                     }
                 },
                 EmitKind::Tasm => match tril::compile_file_to_tasm(in_file) {
                     Ok(tasm) => write_or_stdout(output, tasm.as_bytes(), out, err),
                     Err(e) => {
-                        let _ = writeln!(err, "compile error: {e}");
+                        report_compile_error(in_file, &e, err);
                         1
                     }
                 },
@@ -145,7 +145,7 @@ where
                             }
                         },
                         Err(e) => {
-                            let _ = writeln!(err, "compile error: {e}");
+                            report_compile_error(in_file, &e, err);
                             1
                         }
                     }
@@ -156,6 +156,15 @@ where
             let _ = writeln!(err, "{}", usage());
             2
         }
+    }
+}
+
+fn report_compile_error(in_file: &Path, e: &tril::diag::CompileError, err: &mut dyn Write) {
+    if let Ok(source) = fs::read_to_string(in_file) {
+        let rendered = e.render_with_source(&in_file.display().to_string(), &source);
+        let _ = writeln!(err, "{rendered}");
+    } else {
+        let _ = writeln!(err, "compile error: {e}");
     }
 }
 
@@ -186,4 +195,37 @@ fn main() {
     let mut stderr = std::io::stderr();
     let code = run_args(env::args_os().skip(1), &mut stdout, &mut stderr);
     process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn tric_check_emits_source_annotated_diagnostics() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("tric-diag-{}-{stamp}.tril", process::id()));
+        fs::write(&path, "func main() -> i27 {\n    val x: i27 = \"bad\"\n}\n").unwrap();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_args(
+            [OsString::from("check"), path.as_os_str().to_os_string()],
+            &mut out,
+            &mut err,
+        );
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        let text = String::from_utf8(err).unwrap();
+        assert!(text.contains("error:"), "{text}");
+        assert!(text.contains("--> "), "{text}");
+        assert!(text.contains("val x: i27 = \"bad\""), "{text}");
+        assert!(text.contains('^'), "{text}");
+    }
 }

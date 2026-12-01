@@ -58,18 +58,148 @@ fn locals_overlap(a: LocalId, b: LocalId, ranges: &[(i64, i64)]) -> bool {
 fn optimize_func(func: &mut MirFunc, types: &TypeRegistry) {
     let ranges = compute_local_ranges(func, types);
     let addr_taken = collect_addr_taken(func, &ranges);
-    for bb in &mut func.blocks {
-        optimize_block(bb, &addr_taken, &ranges);
-        eliminate_intra_block_dead_writes(bb, &addr_taken, &ranges);
-    }
-    compact_unreachable_blocks(func);
-    if merge_linear_gotos(func) {
+    for _pass in 0..4 {
+        let mut changed = false;
+        let entry_consts = compute_block_entry_consts(func, &addr_taken, &ranges);
+        for (idx, bb) in func.blocks.iter_mut().enumerate() {
+            if let Some(in_consts) = &entry_consts[idx] {
+                changed |= optimize_block(bb, in_consts, &addr_taken, &ranges);
+            }
+        }
+        changed |= simplify_trivial_branches(func);
+        changed |= thread_empty_gotos(func);
         compact_unreachable_blocks(func);
-        for bb in &mut func.blocks {
-            optimize_block(bb, &addr_taken, &ranges);
-            eliminate_intra_block_dead_writes(bb, &addr_taken, &ranges);
+
+        let live_out = compute_live_out(func, &addr_taken, &ranges);
+        for (idx, bb) in func.blocks.iter_mut().enumerate() {
+            changed |=
+                eliminate_dead_writes_with_live_out(bb, &live_out[idx], &addr_taken, &ranges);
+        }
+        if merge_linear_gotos(func) {
+            compact_unreachable_blocks(func);
+            changed = true;
+        }
+        if !changed {
+            break;
         }
     }
+}
+
+fn term_succs(term: &MirTerm) -> Vec<usize> {
+    match term {
+        MirTerm::Goto(t) => vec![t.0],
+        MirTerm::BranchBool {
+            true_bb, false_bb, ..
+        } => {
+            if true_bb == false_bb {
+                vec![true_bb.0]
+            } else {
+                vec![true_bb.0, false_bb.0]
+            }
+        }
+        MirTerm::BranchTrit {
+            neg_bb,
+            zero_bb,
+            pos_bb,
+            ..
+        } => {
+            let mut v = vec![neg_bb.0];
+            if !v.contains(&zero_bb.0) {
+                v.push(zero_bb.0);
+            }
+            if !v.contains(&pos_bb.0) {
+                v.push(pos_bb.0);
+            }
+            v
+        }
+        MirTerm::Return => Vec::new(),
+    }
+}
+
+fn rewrite_term_targets(term: &mut MirTerm, mut map_bb: impl FnMut(BlockId) -> BlockId) -> bool {
+    let mut changed = false;
+    let mut update = |target: &mut BlockId| {
+        let next = map_bb(*target);
+        if next != *target {
+            *target = next;
+            changed = true;
+        }
+    };
+    match term {
+        MirTerm::Goto(t) => update(t),
+        MirTerm::BranchBool {
+            true_bb, false_bb, ..
+        } => {
+            update(true_bb);
+            update(false_bb);
+        }
+        MirTerm::BranchTrit {
+            neg_bb,
+            zero_bb,
+            pos_bb,
+            ..
+        } => {
+            update(neg_bb);
+            update(zero_bb);
+            update(pos_bb);
+        }
+        MirTerm::Return => {}
+    }
+    changed
+}
+
+fn simplify_trivial_branches(func: &mut MirFunc) -> bool {
+    let mut changed = false;
+    for bb in &mut func.blocks {
+        match bb.term {
+            MirTerm::BranchBool {
+                true_bb, false_bb, ..
+            } if true_bb == false_bb => {
+                bb.term = MirTerm::Goto(true_bb);
+                changed = true;
+            }
+            MirTerm::BranchTrit {
+                neg_bb,
+                zero_bb,
+                pos_bb,
+                ..
+            } if neg_bb == zero_bb && zero_bb == pos_bb => {
+                bb.term = MirTerm::Goto(zero_bb);
+                changed = true;
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
+fn thread_empty_gotos(func: &mut MirFunc) -> bool {
+    let n = func.blocks.len();
+    let mut redirect: Vec<BlockId> = (0..n).map(BlockId).collect();
+    for (start, slot) in redirect.iter_mut().enumerate().skip(1) {
+        let mut cur = start;
+        let mut steps = 0usize;
+        while cur != 0
+            && steps < n
+            && func.blocks[cur].stmts.is_empty()
+            && matches!(func.blocks[cur].term, MirTerm::Goto(_))
+        {
+            let MirTerm::Goto(next) = func.blocks[cur].term else {
+                unreachable!();
+            };
+            if next.0 == cur {
+                break;
+            }
+            cur = next.0;
+            steps += 1;
+        }
+        *slot = BlockId(cur);
+    }
+    let mut changed = false;
+    for bb in &mut func.blocks {
+        changed |= rewrite_term_targets(&mut bb.term, |b| redirect[b.0]);
+    }
+    changed
 }
 
 fn mark_place(place: Place, out: &mut HashSet<LocalId>) {
@@ -299,8 +429,237 @@ fn get_const(
     trackable(place, addr_taken).and_then(|id| consts.get(&id).copied())
 }
 
-fn optimize_block(bb: &mut BasicBlock, addr_taken: &HashSet<LocalId>, ranges: &[(i64, i64)]) {
-    let mut consts: HashMap<LocalId, ConstVal> = HashMap::new();
+fn update_const_copy_state(
+    stmt: &MirStmt,
+    consts: &mut HashMap<LocalId, ConstVal>,
+    copies: &mut HashMap<LocalId, Place>,
+    addr_taken: &HashSet<LocalId>,
+    ranges: &[(i64, i64)],
+) {
+    match stmt {
+        MirStmt::AsmBlock { .. } => {
+            consts.clear();
+            copies.clear();
+            return;
+        }
+        MirStmt::LifetimeStart(id) => {
+            invalidate_local(*id, consts, copies, ranges);
+            return;
+        }
+        _ => {}
+    }
+    invalidate_written_places(stmt, consts, copies, ranges);
+    match stmt {
+        MirStmt::ConstInt { dst, value } => {
+            if let Some(id) = trackable(*dst, addr_taken) {
+                consts.insert(id, ConstVal::Int(*value, dst.ty));
+            }
+        }
+        MirStmt::ConstBool { dst, value } => {
+            if let Some(id) = trackable(*dst, addr_taken) {
+                consts.insert(id, ConstVal::Bool(*value));
+            }
+        }
+        MirStmt::ConstTrit { dst, value } => {
+            if let Some(id) = trackable(*dst, addr_taken) {
+                consts.insert(id, ConstVal::Trit(*value));
+            }
+        }
+        MirStmt::Copy { dst, src } => {
+            if let (Some(dst_id), Some(_src_id)) =
+                (trackable(*dst, addr_taken), trackable(*src, addr_taken))
+            {
+                if dst.ty == src.ty {
+                    copies.insert(dst_id, *src);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn try_fold_stmt(
+    stmt: &MirStmt,
+    consts: &HashMap<LocalId, ConstVal>,
+    addr_taken: &HashSet<LocalId>,
+) -> Option<MirStmt> {
+    match stmt {
+        MirStmt::Copy { dst, src } => get_const(*src, consts, addr_taken)
+            .filter(|_| dst.ty == src.ty)
+            .map(|c| c.to_stmt(*dst)),
+        MirStmt::Unary { dst, op, src } => get_const(*src, consts, addr_taken)
+            .and_then(|v| eval_unary(*op, v))
+            .filter(|c| match c {
+                ConstVal::Int(_, ty) => *ty == dst.ty,
+                ConstVal::Bool(_) => dst.ty == Type::Bool,
+                ConstVal::Trit(_) => dst.ty == Type::Trit,
+            })
+            .map(|c| c.to_stmt(*dst)),
+        MirStmt::Binary { dst, op, lhs, rhs } => {
+            let lc = get_const(*lhs, consts, addr_taken);
+            let rc = get_const(*rhs, consts, addr_taken);
+            if let (Some(l), Some(r)) = (lc, rc) {
+                eval_binary(*op, l, r)
+                    .filter(|c| match c {
+                        ConstVal::Int(_, ty) => *ty == dst.ty,
+                        ConstVal::Bool(_) => dst.ty == Type::Bool,
+                        ConstVal::Trit(_) => dst.ty == Type::Trit,
+                    })
+                    .map(|c| c.to_stmt(*dst))
+            } else if int_width(lhs.ty).is_some() && lhs.ty == dst.ty && rhs.ty == dst.ty {
+                match (op, lc, rc) {
+                    (BinaryOp::Add, _, Some(ConstVal::Int(0, _)))
+                    | (BinaryOp::Sub, _, Some(ConstVal::Int(0, _)))
+                    | (BinaryOp::Mul, _, Some(ConstVal::Int(1, _))) => Some(MirStmt::Copy {
+                        dst: *dst,
+                        src: *lhs,
+                    }),
+                    (BinaryOp::Add, Some(ConstVal::Int(0, _)), _)
+                    | (BinaryOp::Mul, Some(ConstVal::Int(1, _)), _) => Some(MirStmt::Copy {
+                        dst: *dst,
+                        src: *rhs,
+                    }),
+                    (BinaryOp::Mul, Some(ConstVal::Int(0, _)), _)
+                    | (BinaryOp::Mul, _, Some(ConstVal::Int(0, _))) => Some(MirStmt::ConstInt {
+                        dst: *dst,
+                        value: 0,
+                    }),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        MirStmt::WidenInt { dst, src } => {
+            if let Some(ConstVal::Int(v, _)) = get_const(*src, consts, addr_taken) {
+                int_width(dst.ty).map(|_| MirStmt::ConstInt {
+                    dst: *dst,
+                    value: v,
+                })
+            } else {
+                None
+            }
+        }
+        MirStmt::BoolToTrit { dst, src } => {
+            if let Some(ConstVal::Bool(b)) = get_const(*src, consts, addr_taken) {
+                if dst.ty == Type::Trit {
+                    Some(MirStmt::ConstTrit {
+                        dst: *dst,
+                        value: if b { 1 } else { -1 },
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        MirStmt::Cmp3 { dst, lhs, rhs } => {
+            if dst.ty == Type::Trit {
+                match (
+                    get_const(*lhs, consts, addr_taken),
+                    get_const(*rhs, consts, addr_taken),
+                ) {
+                    (Some(ConstVal::Int(a, ty)), Some(ConstVal::Int(b, rty)))
+                        if ty == rty && int_width(ty).is_some() =>
+                    {
+                        Some(MirStmt::ConstTrit {
+                            dst: *dst,
+                            value: a.cmp(&b) as i8,
+                        })
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn simulate_block_consts(
+    bb: &BasicBlock,
+    in_consts: &HashMap<LocalId, ConstVal>,
+    addr_taken: &HashSet<LocalId>,
+    ranges: &[(i64, i64)],
+) -> HashMap<LocalId, ConstVal> {
+    let mut consts = in_consts.clone();
+    let mut copies = HashMap::new();
+    for stmt in &bb.stmts {
+        if let Some(folded) = try_fold_stmt(stmt, &consts, addr_taken) {
+            update_const_copy_state(&folded, &mut consts, &mut copies, addr_taken, ranges);
+        } else {
+            update_const_copy_state(stmt, &mut consts, &mut copies, addr_taken, ranges);
+        }
+    }
+    consts
+}
+
+fn compute_block_entry_consts(
+    func: &MirFunc,
+    addr_taken: &HashSet<LocalId>,
+    ranges: &[(i64, i64)],
+) -> Vec<Option<HashMap<LocalId, ConstVal>>> {
+    let n = func.blocks.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut preds = vec![Vec::new(); n];
+    for (idx, bb) in func.blocks.iter().enumerate() {
+        for s in term_succs(&bb.term) {
+            preds[s].push(idx);
+        }
+    }
+    let mut entry: Vec<Option<HashMap<LocalId, ConstVal>>> = vec![None; n];
+    let mut exit: Vec<Option<HashMap<LocalId, ConstVal>>> = vec![None; n];
+    entry[0] = Some(HashMap::new());
+    let mut queue = VecDeque::new();
+    let mut in_queue = vec![false; n];
+    queue.push_back(0);
+    in_queue[0] = true;
+
+    while let Some(idx) = queue.pop_front() {
+        in_queue[idx] = false;
+        let in_map = if idx == 0 {
+            HashMap::new()
+        } else {
+            let mut reach_preds = preds[idx].iter().filter_map(|&p| exit[p].as_ref());
+            let Some(first) = reach_preds.next() else {
+                continue;
+            };
+            let mut meet = first.clone();
+            for other in reach_preds {
+                meet.retain(|k, v| other.get(k) == Some(v));
+            }
+            meet
+        };
+        if idx != 0 && entry[idx].as_ref() == Some(&in_map) {
+            continue;
+        }
+        entry[idx] = Some(in_map.clone());
+        let new_out = simulate_block_consts(&func.blocks[idx], &in_map, addr_taken, ranges);
+        if exit[idx].as_ref() != Some(&new_out) {
+            exit[idx] = Some(new_out);
+            for s in term_succs(&func.blocks[idx].term) {
+                if !in_queue[s] {
+                    in_queue[s] = true;
+                    queue.push_back(s);
+                }
+            }
+        }
+    }
+    entry
+}
+
+fn optimize_block(
+    bb: &mut BasicBlock,
+    in_consts: &HashMap<LocalId, ConstVal>,
+    addr_taken: &HashSet<LocalId>,
+    ranges: &[(i64, i64)],
+) -> bool {
+    let mut changed = false;
+    let mut consts: HashMap<LocalId, ConstVal> = in_consts.clone();
     let mut copies: HashMap<LocalId, Place> = HashMap::new();
     let mut out = Vec::with_capacity(bb.stmts.len());
 
@@ -308,6 +667,11 @@ fn optimize_block(bb: &mut BasicBlock, addr_taken: &HashSet<LocalId>, ranges: &[
         if matches!(stmt, MirStmt::AsmBlock { .. }) {
             consts.clear();
             copies.clear();
+            out.push(stmt);
+            continue;
+        }
+        if matches!(stmt, MirStmt::LifetimeStart(_)) {
+            update_const_copy_state(&stmt, &mut consts, &mut copies, addr_taken, ranges);
             out.push(stmt);
             continue;
         }
@@ -323,169 +687,68 @@ fn optimize_block(bb: &mut BasicBlock, addr_taken: &HashSet<LocalId>, ranges: &[
             | MirStmt::BoolToTrit { src, .. }
             | MirStmt::Unary { src, .. }
             | MirStmt::BoundsCheck { index: src, .. } => {
-                *src = resolve_place(*src, &copies, addr_taken);
+                let next = resolve_place(*src, &copies, addr_taken);
+                if next != *src {
+                    *src = next;
+                    changed = true;
+                }
             }
             MirStmt::Binary { lhs, rhs, .. } | MirStmt::Cmp3 { lhs, rhs, .. } => {
-                *lhs = resolve_place(*lhs, &copies, addr_taken);
-                *rhs = resolve_place(*rhs, &copies, addr_taken);
+                let nl = resolve_place(*lhs, &copies, addr_taken);
+                let nr = resolve_place(*rhs, &copies, addr_taken);
+                if nl != *lhs || nr != *rhs {
+                    *lhs = nl;
+                    *rhs = nr;
+                    changed = true;
+                }
             }
             MirStmt::Call { args, .. } => {
                 for arg in args {
                     if let CallArg::ByValue(p) = arg {
-                        *p = resolve_place(*p, &copies, addr_taken);
+                        let np = resolve_place(*p, &copies, addr_taken);
+                        if np != *p {
+                            *p = np;
+                            changed = true;
+                        }
                     }
                 }
             }
             MirStmt::IfaceCall { args, .. } => {
                 for arg in args {
                     if let CallArg::ByValue(p) = arg {
-                        *p = resolve_place(*p, &copies, addr_taken);
+                        let np = resolve_place(*p, &copies, addr_taken);
+                        if np != *p {
+                            *p = np;
+                            changed = true;
+                        }
                     }
                 }
             }
             _ => {}
         }
 
+        // Skip self-copies immediately.
+        if let MirStmt::Copy { dst, src } = stmt {
+            if dst == src {
+                changed = true;
+                continue;
+            }
+        }
+
         // Fold known constants & algebraic identities cleanly.
-        let replacement = match &stmt {
-            MirStmt::Copy { dst, src } => {
-                if dst == src {
-                    continue;
-                }
-                get_const(*src, &consts, addr_taken)
-                    .filter(|_| trackable(*dst, addr_taken).is_some())
-                    .map(|c| c.to_stmt(*dst))
-            }
-            MirStmt::Unary { dst, op, src } => get_const(*src, &consts, addr_taken)
-                .and_then(|v| eval_unary(*op, v))
-                .filter(|c| match c {
-                    ConstVal::Int(_, ty) => *ty == dst.ty,
-                    ConstVal::Bool(_) => dst.ty == Type::Bool,
-                    ConstVal::Trit(_) => dst.ty == Type::Trit,
-                })
-                .map(|c| c.to_stmt(*dst)),
-            MirStmt::Binary { dst, op, lhs, rhs } => {
-                let lc = get_const(*lhs, &consts, addr_taken);
-                let rc = get_const(*rhs, &consts, addr_taken);
-                if let (Some(l), Some(r)) = (lc, rc) {
-                    eval_binary(*op, l, r)
-                        .filter(|c| match c {
-                            ConstVal::Int(_, ty) => *ty == dst.ty,
-                            ConstVal::Bool(_) => dst.ty == Type::Bool,
-                            ConstVal::Trit(_) => dst.ty == Type::Trit,
-                        })
-                        .map(|c| c.to_stmt(*dst))
-                } else if int_width(lhs.ty).is_some() && lhs.ty == dst.ty && rhs.ty == dst.ty {
-                    match (op, lc, rc) {
-                        (BinaryOp::Add, _, Some(ConstVal::Int(0, _)))
-                        | (BinaryOp::Sub, _, Some(ConstVal::Int(0, _)))
-                        | (BinaryOp::Mul, _, Some(ConstVal::Int(1, _))) => Some(MirStmt::Copy {
-                            dst: *dst,
-                            src: *lhs,
-                        }),
-                        (BinaryOp::Add, Some(ConstVal::Int(0, _)), _)
-                        | (BinaryOp::Mul, Some(ConstVal::Int(1, _)), _) => Some(MirStmt::Copy {
-                            dst: *dst,
-                            src: *rhs,
-                        }),
-                        (BinaryOp::Mul, Some(ConstVal::Int(0, _)), _)
-                        | (BinaryOp::Mul, _, Some(ConstVal::Int(0, _))) => {
-                            Some(MirStmt::ConstInt {
-                                dst: *dst,
-                                value: 0,
-                            })
-                        }
-                        _ => None,
-                    }
-                } else {
-                    None
-                }
-            }
-            MirStmt::WidenInt { dst, src } => {
-                if let Some(ConstVal::Int(v, _)) = get_const(*src, &consts, addr_taken) {
-                    int_width(dst.ty).map(|_| MirStmt::ConstInt {
-                        dst: *dst,
-                        value: v,
-                    })
-                } else {
-                    None
-                }
-            }
-            MirStmt::BoolToTrit { dst, src } => {
-                if let Some(ConstVal::Bool(b)) = get_const(*src, &consts, addr_taken) {
-                    if dst.ty == Type::Trit {
-                        Some(MirStmt::ConstTrit {
-                            dst: *dst,
-                            value: if b { 1 } else { -1 },
-                        })
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
-            MirStmt::Cmp3 { dst, lhs, rhs } => {
-                if dst.ty == Type::Trit {
-                    match (
-                        get_const(*lhs, &consts, addr_taken),
-                        get_const(*rhs, &consts, addr_taken),
-                    ) {
-                        (Some(ConstVal::Int(a, ty)), Some(ConstVal::Int(b, rty)))
-                            if ty == rty && int_width(ty).is_some() =>
-                        {
-                            Some(MirStmt::ConstTrit {
-                                dst: *dst,
-                                value: a.cmp(&b) as i8,
-                            })
-                        }
-                        _ => None,
-                    }
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-        if let Some(folded) = replacement {
+        if let Some(folded) = try_fold_stmt(&stmt, &consts, addr_taken) {
             stmt = folded;
+            changed = true;
         }
         if let MirStmt::Copy { dst, src } = stmt {
             if dst == src {
+                changed = true;
                 continue;
             }
         }
 
         // Update tracked constants & copies after computing statement effects.
-        invalidate_written_places(&stmt, &mut consts, &mut copies, ranges);
-        match &stmt {
-            MirStmt::ConstInt { dst, value } => {
-                if let Some(id) = trackable(*dst, addr_taken) {
-                    consts.insert(id, ConstVal::Int(*value, dst.ty));
-                }
-            }
-            MirStmt::ConstBool { dst, value } => {
-                if let Some(id) = trackable(*dst, addr_taken) {
-                    consts.insert(id, ConstVal::Bool(*value));
-                }
-            }
-            MirStmt::ConstTrit { dst, value } => {
-                if let Some(id) = trackable(*dst, addr_taken) {
-                    consts.insert(id, ConstVal::Trit(*value));
-                }
-            }
-            MirStmt::Copy { dst, src } => {
-                if let (Some(dst_id), Some(_src_id)) =
-                    (trackable(*dst, addr_taken), trackable(*src, addr_taken))
-                {
-                    if dst.ty == src.ty {
-                        copies.insert(dst_id, *src);
-                    }
-                }
-            }
-            _ => {}
-        }
-
+        update_const_copy_state(&stmt, &mut consts, &mut copies, addr_taken, ranges);
         out.push(stmt);
     }
 
@@ -495,9 +758,14 @@ fn optimize_block(bb: &mut BasicBlock, addr_taken: &HashSet<LocalId>, ranges: &[
             true_bb,
             false_bb,
         } => {
-            *cond = resolve_place(*cond, &copies, addr_taken);
+            let next = resolve_place(*cond, &copies, addr_taken);
+            if next != *cond {
+                *cond = next;
+                changed = true;
+            }
             if let Some(ConstVal::Bool(b)) = get_const(*cond, &consts, addr_taken) {
                 bb.term = MirTerm::Goto(if b { *true_bb } else { *false_bb });
+                changed = true;
             }
         }
         MirTerm::BranchTrit {
@@ -506,7 +774,11 @@ fn optimize_block(bb: &mut BasicBlock, addr_taken: &HashSet<LocalId>, ranges: &[
             zero_bb,
             pos_bb,
         } => {
-            *scrutinee = resolve_place(*scrutinee, &copies, addr_taken);
+            let next = resolve_place(*scrutinee, &copies, addr_taken);
+            if next != *scrutinee {
+                *scrutinee = next;
+                changed = true;
+            }
             if let Some(ConstVal::Trit(t)) = get_const(*scrutinee, &consts, addr_taken) {
                 let target = match t {
                     -1 => *neg_bb,
@@ -515,12 +787,14 @@ fn optimize_block(bb: &mut BasicBlock, addr_taken: &HashSet<LocalId>, ranges: &[
                     _ => unreachable!(),
                 };
                 bb.term = MirTerm::Goto(target);
+                changed = true;
             }
         }
         MirTerm::Goto(_) | MirTerm::Return => {}
     }
 
     bb.stmts = out;
+    changed
 }
 
 fn is_pure_removable_write(stmt: &MirStmt) -> Option<Place> {
@@ -540,93 +814,181 @@ fn is_pure_removable_write(stmt: &MirStmt) -> Option<Place> {
     }
 }
 
-fn eliminate_intra_block_dead_writes(
-    bb: &mut BasicBlock,
+fn mark_live_with_overlaps(
+    id: LocalId,
+    live: &mut HashSet<LocalId>,
     addr_taken: &HashSet<LocalId>,
     ranges: &[(i64, i64)],
 ) {
-    // Only safe within the block before any terminator/read; a write overwritten later
-    // in the exact same block before any intervening read cannot be observed elsewhere.
-    let mut overwritten: HashSet<LocalId> = HashSet::new();
+    for (other_idx, _) in ranges.iter().enumerate() {
+        let other = LocalId(other_idx);
+        if !addr_taken.contains(&other) && locals_overlap(id, other, ranges) {
+            live.insert(other);
+        }
+    }
+}
+
+fn mark_all_trackable_live(
+    live: &mut HashSet<LocalId>,
+    addr_taken: &HashSet<LocalId>,
+    num_locals: usize,
+) {
+    for idx in 0..num_locals {
+        let id = LocalId(idx);
+        if !addr_taken.contains(&id) {
+            live.insert(id);
+        }
+    }
+}
+
+fn add_term_reads(
+    term: &MirTerm,
+    live: &mut HashSet<LocalId>,
+    addr_taken: &HashSet<LocalId>,
+    ranges: &[(i64, i64)],
+) {
+    let place = match term {
+        MirTerm::BranchBool { cond, .. } => Some(*cond),
+        MirTerm::BranchTrit { scrutinee, .. } => Some(*scrutinee),
+        MirTerm::Goto(_) | MirTerm::Return => None,
+    };
+    if let Some(p) = place {
+        match p.root {
+            PlaceRoot::Local(id) | PlaceRoot::IndirectLocal(id) => {
+                mark_live_with_overlaps(id, live, addr_taken, ranges);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn stmt_may_trap_or_call(stmt: &MirStmt) -> bool {
+    matches!(
+        stmt,
+        MirStmt::Call { .. }
+            | MirStmt::IfaceCall { .. }
+            | MirStmt::CopyDynamic { .. }
+            | MirStmt::SysMemMap { .. }
+            | MirStmt::SysMemUnmap { .. }
+            | MirStmt::BoundsCheck { .. }
+            | MirStmt::DynamicBoundsCheck { .. }
+            | MirStmt::Binary {
+                op: BinaryOp::Div | BinaryOp::Mod,
+                ..
+            }
+    )
+}
+
+fn transfer_stmt_liveness(
+    stmt: &MirStmt,
+    live: &mut HashSet<LocalId>,
+    addr_taken: &HashSet<LocalId>,
+    ranges: &[(i64, i64)],
+) {
+    if matches!(stmt, MirStmt::AsmBlock { .. }) {
+        mark_all_trackable_live(live, addr_taken, ranges.len());
+        return;
+    }
+    if stmt_may_trap_or_call(stmt) {
+        // Trapping/call points preserve prior values only up to the trap, or stay conservative.
+        mark_all_trackable_live(live, addr_taken, ranges.len());
+        return;
+    }
+    // Remove full trackable writes BEFORE adding reads of this statement (e.g. `x = x + 1`).
+    visit_stmt_places(stmt, |p, is_write| {
+        if is_write {
+            if let Some(wid) = trackable(p, addr_taken) {
+                live.remove(&wid);
+            }
+        }
+    });
+    visit_stmt_places(stmt, |p, is_write| {
+        let read_id = match p.root {
+            PlaceRoot::Local(id) if !is_write => Some(id),
+            PlaceRoot::IndirectLocal(id) => Some(id),
+            _ => None,
+        };
+        if let Some(rid) = read_id {
+            mark_live_with_overlaps(rid, live, addr_taken, ranges);
+        }
+    });
+}
+
+fn compute_live_out(
+    func: &MirFunc,
+    addr_taken: &HashSet<LocalId>,
+    ranges: &[(i64, i64)],
+) -> Vec<HashSet<LocalId>> {
+    let n = func.blocks.len();
+    let mut live_in: Vec<HashSet<LocalId>> = vec![HashSet::new(); n];
+    let mut live_out: Vec<HashSet<LocalId>> = vec![HashSet::new(); n];
+    let mut preds = vec![Vec::new(); n];
+    for (idx, bb) in func.blocks.iter().enumerate() {
+        for s in term_succs(&bb.term) {
+            preds[s].push(idx);
+        }
+    }
+
+    let mut queue = VecDeque::new();
+    let mut in_queue = vec![false; n];
+    for idx in (0..n).rev() {
+        queue.push_back(idx);
+        in_queue[idx] = true;
+    }
+
+    while let Some(idx) = queue.pop_front() {
+        in_queue[idx] = false;
+        let mut out = HashSet::new();
+        for s in term_succs(&func.blocks[idx].term) {
+            out.extend(live_in[s].iter().copied());
+        }
+        let mut in_set = out.clone();
+        add_term_reads(&func.blocks[idx].term, &mut in_set, addr_taken, ranges);
+        for stmt in func.blocks[idx].stmts.iter().rev() {
+            transfer_stmt_liveness(stmt, &mut in_set, addr_taken, ranges);
+        }
+        live_out[idx] = out;
+        if in_set != live_in[idx] {
+            live_in[idx] = in_set;
+            for &p in &preds[idx] {
+                if !in_queue[p] {
+                    in_queue[p] = true;
+                    queue.push_back(p);
+                }
+            }
+        }
+    }
+    live_out
+}
+
+fn eliminate_dead_writes_with_live_out(
+    bb: &mut BasicBlock,
+    live_out: &HashSet<LocalId>,
+    addr_taken: &HashSet<LocalId>,
+    ranges: &[(i64, i64)],
+) -> bool {
+    let mut live = live_out.clone();
+    add_term_reads(&bb.term, &mut live, addr_taken, ranges);
     let mut keep = vec![true; bb.stmts.len()];
 
     for (idx, stmt) in bb.stmts.iter().enumerate().rev() {
-        if matches!(stmt, MirStmt::AsmBlock { .. }) {
-            overwritten.clear();
-            continue;
-        }
         if let Some(dst) = is_pure_removable_write(stmt) {
-            if let Some(id) = trackable(dst, addr_taken) {
-                if overwritten.contains(&id) {
+            if let Some(did) = trackable(dst, addr_taken) {
+                if !live.contains(&did) {
                     keep[idx] = false;
                     continue;
                 }
             }
         }
-        let mut self_read = false;
-        let pure_dst = is_pure_removable_write(stmt);
-        visit_stmt_places(stmt, |p, is_write| {
-            // An IndirectLocal place always reads the pointer local, even when written through.
-            let read_local = match p.root {
-                PlaceRoot::Local(id) if !is_write => Some(id),
-                PlaceRoot::IndirectLocal(id) => Some(id),
-                _ => None,
-            };
-            if let Some(rid) = read_local {
-                if let Some(dst) = pure_dst {
-                    if matches!(dst.root, PlaceRoot::Local(did) if locals_overlap(did, rid, ranges))
-                    {
-                        self_read = true;
-                    }
-                }
-                overwritten.retain(|&oid| !locals_overlap(oid, rid, ranges));
-            }
-            // Any read or write to a non-tracked physical location clears overlapping scalar slots
-            // (conservative guard for partial field/alias writes).
-            if is_write {
-                if let PlaceRoot::Local(wid) = p.root {
-                    if trackable(p, addr_taken).is_none() {
-                        overwritten.retain(|&oid| !locals_overlap(oid, wid, ranges));
-                    }
-                }
-            }
-        });
-        if !self_read {
-            if let Some(dst) = pure_dst {
-                if let Some(id) = trackable(dst, addr_taken) {
-                    overwritten.insert(id);
-                }
-            }
-        }
-        if matches!(
-            stmt,
-            MirStmt::Call { .. }
-                | MirStmt::IfaceCall { .. }
-                | MirStmt::CopyDynamic { .. }
-                | MirStmt::SysMemMap { .. }
-                | MirStmt::SysMemUnmap { .. }
-        ) {
-            // Calls/syscalls may trap or diverge before the later overwrite executes.
-            overwritten.clear();
-        }
-        if matches!(
-            stmt,
-            MirStmt::BoundsCheck { .. } | MirStmt::DynamicBoundsCheck { .. }
-        ) || matches!(
-            stmt,
-            MirStmt::Binary {
-                op: BinaryOp::Div | BinaryOp::Mod,
-                ..
-            }
-        ) {
-            // Trapping statements abort before subsequent writes execute.
-            overwritten.clear();
-        }
+        transfer_stmt_liveness(stmt, &mut live, addr_taken, ranges);
     }
 
     if keep.iter().any(|&k| !k) {
         let mut iter = keep.into_iter();
         bb.stmts.retain(|_| iter.next().unwrap());
+        true
+    } else {
+        false
     }
 }
 
@@ -993,5 +1355,206 @@ mod tests {
         let mut vm = Vm::load(&tef).unwrap();
         assert_eq!(vm.run(), ExecState::Halted);
         assert_eq!(vm.exit_code(), Some(0));
+    }
+
+    #[test]
+    fn cross_block_constant_prop_and_cfg_simplification() {
+        let src = r#"
+            func main() -> i27 {
+                x: i27 = 5
+                var y: i27 = 0
+                if x > 0 {
+                    y = x + 2
+                } else {
+                    y = 99
+                }
+                if y == 7 {
+                    return 42
+                } else {
+                    return 1
+                }
+            }
+        "#;
+        let mir = compile_to_mir(src).unwrap();
+        let main = &mir.funcs[mir.main_id.0];
+        assert_eq!(main.blocks.len(), 1);
+        assert!(matches!(main.blocks[0].term, MirTerm::Return));
+
+        let tef = compile_to_tef(src).unwrap();
+        let mut vm = Vm::load(&tef).unwrap();
+        assert_eq!(vm.run(), ExecState::Halted);
+        assert_eq!(vm.exit_code(), Some(42));
+    }
+
+    #[test]
+    fn cross_block_dead_write_and_empty_goto_threading() {
+        // Build a synthetic MIR function with an empty goto block, identical branch targets,
+        // and a predecessor write whose local is never read in any successor.
+        let types = TypeRegistry::new();
+        let x_id = LocalId(0);
+        let y_id = LocalId(1);
+        let dead_id = LocalId(2);
+        let cond_id = LocalId(3);
+        let mut func = MirFunc {
+            id: crate::hir::FuncId(0),
+            symbol: "synthetic".to_string(),
+            has_sret: false,
+            params: Vec::new(),
+            return_type: Type::I27,
+            io_size: 27,
+            locals: vec![
+                MirLocal {
+                    id: x_id,
+                    name: "x".to_string(),
+                    ty: Type::I27,
+                    fp_neg_offset: 27,
+                },
+                MirLocal {
+                    id: y_id,
+                    name: "y".to_string(),
+                    ty: Type::I27,
+                    fp_neg_offset: 54,
+                },
+                MirLocal {
+                    id: dead_id,
+                    name: "dead".to_string(),
+                    ty: Type::I27,
+                    fp_neg_offset: 81,
+                },
+                MirLocal {
+                    id: cond_id,
+                    name: "cond".to_string(),
+                    ty: Type::Bool,
+                    fp_neg_offset: 82,
+                },
+            ],
+            locals_trits: 82,
+            blocks: vec![
+                BasicBlock {
+                    id: BlockId(0),
+                    stmts: vec![
+                        MirStmt::ConstInt {
+                            dst: Place::local(dead_id, Type::I27),
+                            value: 123,
+                        },
+                        MirStmt::ConstInt {
+                            dst: Place::local(x_id, Type::I27),
+                            value: 10,
+                        },
+                        MirStmt::ConstBool {
+                            dst: Place::local(cond_id, Type::Bool),
+                            value: true,
+                        },
+                    ],
+                    term: MirTerm::BranchBool {
+                        cond: Place::local(cond_id, Type::Bool),
+                        true_bb: BlockId(1),
+                        false_bb: BlockId(1),
+                    },
+                },
+                BasicBlock {
+                    id: BlockId(1),
+                    stmts: Vec::new(),
+                    term: MirTerm::Goto(BlockId(2)),
+                },
+                BasicBlock {
+                    id: BlockId(2),
+                    stmts: vec![
+                        MirStmt::Binary {
+                            dst: Place::local(y_id, Type::I27),
+                            op: BinaryOp::Add,
+                            lhs: Place::local(x_id, Type::I27),
+                            rhs: Place::local(x_id, Type::I27),
+                        },
+                        MirStmt::Copy {
+                            dst: Place::return_slot(Type::I27),
+                            src: Place::local(y_id, Type::I27),
+                        },
+                    ],
+                    term: MirTerm::Return,
+                },
+            ],
+        };
+        optimize_func(&mut func, &types);
+        assert_eq!(func.blocks.len(), 1);
+        assert!(!func.blocks[0].stmts.iter().any(|s| {
+            matches!(s, MirStmt::ConstInt { dst, .. } if dst.root == PlaceRoot::Local(dead_id))
+        }));
+        assert!(func.blocks[0].stmts.iter().any(|s| {
+            matches!(s, MirStmt::ConstInt { dst, value: 20 } if dst.root == PlaceRoot::ReturnSlot)
+        }));
+    }
+
+    #[test]
+    fn cross_block_liveness_preserves_reads_and_overlapping_slots() {
+        let types = TypeRegistry::new();
+        let a_id = LocalId(0);
+        let b_id = LocalId(1);
+        let cond_id = LocalId(2);
+        // `a` and `b` share the exact same physical offset (`27`); reading `b` in successor
+        // must keep `a`'s write in predecessor if `b` overlaps `a`.
+        let mut func = MirFunc {
+            id: crate::hir::FuncId(0),
+            symbol: "overlap".to_string(),
+            has_sret: false,
+            params: Vec::new(),
+            return_type: Type::I27,
+            io_size: 27,
+            locals: vec![
+                MirLocal {
+                    id: a_id,
+                    name: "a".to_string(),
+                    ty: Type::I27,
+                    fp_neg_offset: 27,
+                },
+                MirLocal {
+                    id: b_id,
+                    name: "b".to_string(),
+                    ty: Type::I27,
+                    fp_neg_offset: 27,
+                },
+                MirLocal {
+                    id: cond_id,
+                    name: "cond".to_string(),
+                    ty: Type::Bool,
+                    fp_neg_offset: 28,
+                },
+            ],
+            locals_trits: 28,
+            blocks: vec![
+                BasicBlock {
+                    id: BlockId(0),
+                    stmts: vec![MirStmt::ConstInt {
+                        dst: Place::local(a_id, Type::I27),
+                        value: 7,
+                    }],
+                    term: MirTerm::BranchBool {
+                        cond: Place::local(cond_id, Type::Bool),
+                        true_bb: BlockId(1),
+                        false_bb: BlockId(2),
+                    },
+                },
+                BasicBlock {
+                    id: BlockId(1),
+                    stmts: vec![MirStmt::Copy {
+                        dst: Place::return_slot(Type::I27),
+                        src: Place::local(b_id, Type::I27),
+                    }],
+                    term: MirTerm::Return,
+                },
+                BasicBlock {
+                    id: BlockId(2),
+                    stmts: vec![MirStmt::ConstInt {
+                        dst: Place::return_slot(Type::I27),
+                        value: 0,
+                    }],
+                    term: MirTerm::Return,
+                },
+            ],
+        };
+        optimize_func(&mut func, &types);
+        assert!(func.blocks[0].stmts.iter().any(|s| {
+            matches!(s, MirStmt::ConstInt { dst, value: 7 } if dst.root == PlaceRoot::Local(a_id))
+        }));
     }
 }
