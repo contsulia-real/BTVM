@@ -1,8 +1,8 @@
-# Tril v0.1 语言与 `tric` 编译器规范（P3 冻结版）
+# Tril v0.1 语言与 `talc` / `trit` 编译器与工程规范（P3 冻结版）
 
-**状态**：v0.1 正式冻结并完成全量实现与验收（P3-A1 ~ P3-B4 + 跨块 TCIM-MIR 优化（含精确区间活跃性、`BranchCmp`/`BRCMP` 与 `BranchSign`/`BRS` 比较分支融合/特化、循环常量外提 LICM、循环旋转、循环内小叶函数内联、fallthrough `JMP` 省略、死函数/虚表裁剪、临时拷贝转发与栈帧压缩）、语言人体工学增强、前端模块化、标准库扩充（含 `std.str` 切分/平衡三进制与浮点解析/格式化、`std.collections` `Queue`/`MinHeap`/`StringMap`/`IntMap`/`StringSet`/`IntSet` 与 `std.algo`）、次级诊断标签/多错误聚合、TASM 源码注释及 `--emit-map`/`--help`/`--version`，182 项 Tril 专项测试通过）
+**状态**：v0.1 正式冻结并完成全量实现与验收（P3-A1 ~ P3-B4 + 跨块 TCIM-MIR 优化（含精确区间活跃性、`BranchCmp`/`BRCMP` 与 `BranchSign`/`BRS` 比较分支融合/特化、循环常量外提 LICM、循环旋转、循环内小叶函数内联、fallthrough `JMP` 省略、死函数/虚表裁剪、临时拷贝转发与栈帧压缩）、语言人体工学增强、前端模块化、标准库扩充（含 `std.str` 切分/平衡三进制与浮点解析/格式化、`std.collections` `Queue`/`MinHeap`/`StringMap`/`IntMap`/`StringSet`/`IntSet` 与 `std.algo`）、次级诊断标签/多错误聚合、TASM 源码注释、`PackageId` 包隔离 / `--kind bin|lib` / `--lib`、`tric` → `talc` 改名及 `crates/trit` 工程系统（详见 [BTVM-Library-Specification.md](BTVM-Library-Specification.md)），183 项 `tril` + 2 项 `trit` 测试通过）
 **语言名称**：Tril（`.tril`）  
-**编译器 CLI**：`tric`（仓库子 crate `crates/tril`，零第三方依赖、零 `unsafe`）  
+**编译器 CLI**：`talc`（仓库子 crate `crates/tril`，零第三方依赖、零 `unsafe`；配套工程管理 CLI `trit` 位于 `crates/trit`）  
 **执行目标**：BTVM v0.1.0（纯平衡三进制 TCIM 61 条原生指令 + 13 个原生系统调用 + ATI v1 分离调用帧；**不修改既有 ISA 或系统调用表**）
 
 ---
@@ -123,7 +123,7 @@ Tril 是专为 **BTVM 存算一体（TCIM）无通用寄存器架构**设计的*
 
 ### 2.7 多模块、文件映射、`use` 导入与 `pub` 可见性规则
 
-1. **1 文件 = 1 模块**：无需 `mod` 声明或项目清单文件；传给 `tric` 的入口文件 `<entry.tril>` 所在目录为模块根 `<root>`，所有 `use` 均采用相对 `<root>` 的路径（如 `use a.b` 对应 `<root>/a/b.tril`）。`<root>/math.tril` 与 `<root>/math/vec.tril` 可自然共存；`std` / `std.*` 保留给内置标准库，用户文件不可抢占或遮蔽。
+1. **1 文件 = 1 模块 + 包命名空间隔离**：单个入口文件无需 `mod` 声明或清单，传给 `talc` 的 `<entry.tril>` 所在目录为根包根目录，相对 `use` 解析 `<root>/a/b.tril`；配合 `talc --lib <name>=<dir>` 或 `trit.toml` 时，每个外部库拥有独立 `PackageId` 与 `lib.tril` 包根（模块键为 `(PackageId, ModulePath)`，既隔绝不同库内部同名文件冲突，又保证菱形共享依赖类型互通）。`<root>/math.tril` 与 `<root>/math/vec.tril` 可自然共存；`std` / `std.*` 保留给内置标准库，用户包或文件不可抢占或遮蔽。
 2. **`use` 导入与 `pub use` 重导出**：支持 `use a.b`、`use a.b.Sym`、`use a.b as alias` / `use a.b.Sym as Alias`、`use a.b.{X, Y as Z}` 与 `use a.b.*`；支持 `pub use` 对目标模块中已标为 `pub` 的符号/模块/通配符进行重导出（严禁重导出私有项）。
 3. **跨模块解析与消歧**：跨模块引用须通过 `use` 静态声明；`use a.b` 同时绑定短名 `b` 与完整路径 `a.b`。若导入名称发生冲突，直接写无限定短名将编译报错，须通过完整路径 `a.b.Sym` 或 `as` 别名消歧。
 4. **`pub` 可见性**：顶层声明（`func` / `struct` / `enum` / `interface` / `val` / `var` / 扩展方法 `func T.m`）默认模块私有，须显式加 `pub` 对外导出。`pub struct` 内部字段（`pub val` / `pub var`）与方法（`pub func`）亦默认私有；只要存在任何私有字段，模块外部禁止直接用结构体字面量构造（须通过 `pub func` 工厂构造）。`pub enum` 自动导出其全部变体与载荷。
@@ -304,9 +304,9 @@ Tril 是专为 **BTVM 存算一体（TCIM）无通用寄存器架构**设计的*
 
 ---
 
-## 8. `tric` 工程组织与 P3-A → P3-B 无循环依赖切分
+## 8. `talc` / `trit` 工程组织与 P3-A → P3-B 无循环依赖切分
 
-- Workspace 成员 `crates/tril`（库 `tril`、CLI `tric`，零第三方依赖、全项目零 `unsafe`，依赖 `btvm` `--no-default-features`），提供 `tric build`（含 `--emit=tef|mir|tasm`、`--emit-map <file.map>`）、`tric check`、`--help`/`-h`、`--version`/`-V`、`TCIM-MIR` 保守优化（常量传播、精确区间活跃性死写消除、`BranchCmp`/`BRCMP` 与 `BranchSign`/`BRS` 比较分支融合/特化、循环常量外提 LICM、循环旋转、循环内小叶函数内联、fallthrough `JMP` 省略、死函数/虚表裁剪、单次临时拷贝转发与栈帧压缩）、多文件次级对照标签与多错误聚合诊断以及 `--emit=tasm` 源码行号注释。
+- Workspace 成员 `crates/tril`（库 `tril`、编译器 CLI `talc`，零第三方依赖、全项目零 `unsafe`，依赖 `btvm` `--no-default-features`）与 `crates/trit`（工程管线 CLI `trit`，仅引入 `serde` + `toml` 解析 `trit.toml`，零 `unsafe`），提供 `talc build`（含 `--emit=tef|mir|tasm`、`--emit-map <file.map>`、`--lib`）、`talc check`（含 `--kind bin|lib`、`--lib`）、`trit new|init|check|build|run|test`、`PackageId` 包隔离、`TCIM-MIR` 保守优化（常量传播、精确区间活跃性死写消除、`BranchCmp`/`BRCMP` 与 `BranchSign`/`BRS` 比较分支融合/特化、循环常量外提 LICM、循环旋转、循环内小叶函数内联、fallthrough `JMP` 省略、死函数/虚表裁剪、单次临时拷贝转发与栈帧压缩）、多文件次级对照标签与多错误聚合诊断以及 `--emit=tasm` 源码行号注释。完整库系统与二期 `.tlib`/`.dyna` 规范参见 [BTVM-Library-Specification.md](BTVM-Library-Specification.md)。
 - **分期实施表（从 P3-A1 起直接构建 Place-based MIR 子集，绝不写完再推翻）**：
 
 | 阶段 | 核心实现范围 | 阶段可运行验收目标 |

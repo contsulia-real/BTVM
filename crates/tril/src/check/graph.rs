@@ -3,6 +3,13 @@
 use super::*;
 
 pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileError> {
+    check_loaded_graph_with_kind(graph, CompileKind::Bin)
+}
+
+pub fn check_loaded_graph_with_kind(
+    graph: &LoadedGraph,
+    kind: CompileKind,
+) -> Result<TypedProgram, CompileError> {
     let mut scopes: Vec<ModScope> = graph
         .modules
         .iter()
@@ -1238,39 +1245,48 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
         .map_err(|e| checker.attach_mod_err(mid, e))?;
     }
 
-    // Verify `main` entrypoint ONLY in `graph.entry_id`.
+    // Verify `main` entrypoint ONLY in `graph.entry_id` when compiling a binary target.
     let entry_scope = &scopes[graph.entry_id.0];
-    if entry_scope.own_generic_funcs.contains_key("main") {
-        return Err(checker.attach_mod_err(
-            graph.entry_id,
-            CompileError::new(
-                Span::default(),
-                "entrypoint `main` cannot declare generic parameters",
-            ),
-        ));
-    }
-    let main_sig = entry_scope
-        .own_funcs
-        .get("main")
-        .map(|(s, _)| s.clone())
-        .ok_or_else(|| {
-            checker.attach_mod_err(
-                graph.entry_id,
-                CompileError::new(Span::default(), "missing entrypoint `func main() -> i27`"),
-            )
-        })?;
-    if !main_sig.params.is_empty()
-        || (main_sig.return_type != Type::I27
-            && !matches!(main_sig.return_type, Type::Enum(id) if checker.types.result_types(id) == Some((Type::I27,Type::Struct(checker.types.error_struct)))))
-    {
-        return Err(checker.attach_mod_err(
-            graph.entry_id,
-            CompileError::new(
-                Span::default(),
-                "entrypoint must have signature `func main() -> i27` or `func main() -> Result<i27, Error>`",
-            ),
-        ));
-    }
+    let main_id = match kind {
+        CompileKind::Bin => {
+            if entry_scope.own_generic_funcs.contains_key("main") {
+                return Err(checker.attach_mod_err(
+                    graph.entry_id,
+                    CompileError::new(
+                        Span::default(),
+                        "entrypoint `main` cannot declare generic parameters",
+                    ),
+                ));
+            }
+            let main_sig = entry_scope
+                .own_funcs
+                .get("main")
+                .map(|(s, _)| s.clone())
+                .ok_or_else(|| {
+                    checker.attach_mod_err(
+                        graph.entry_id,
+                        CompileError::new(
+                            Span::default(),
+                            "missing entrypoint `func main() -> i27`",
+                        ),
+                    )
+                })?;
+            if !main_sig.params.is_empty()
+                || (main_sig.return_type != Type::I27
+                    && !matches!(main_sig.return_type, Type::Enum(id) if checker.types.result_types(id) == Some((Type::I27,Type::Struct(checker.types.error_struct)))))
+            {
+                return Err(checker.attach_mod_err(
+                    graph.entry_id,
+                    CompileError::new(
+                        Span::default(),
+                        "entrypoint must have signature `func main() -> i27` or `func main() -> Result<i27, Error>`",
+                    ),
+                ));
+            }
+            main_sig.id
+        }
+        CompileKind::Lib => FuncId(0),
+    };
 
     // Pass 2: Check all concrete methods & top functions module-by-module in topological order,
     // then drain the monomorphization worklist until empty.
@@ -1355,6 +1371,7 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
         types: checker.types,
         globals: checker.globals,
         funcs,
-        main_id: main_sig.id,
+        main_id,
+        is_lib: kind == CompileKind::Lib,
     })
 }

@@ -13,6 +13,23 @@ use crate::span::Span;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ModuleId(pub usize);
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct PackageId(pub usize);
+
+const STD_PKG: PackageId = PackageId(usize::MAX);
+
+pub struct PackageSpec {
+    pub id: PackageId,
+    pub name: String,
+    pub source: Box<dyn ModuleSource>,
+    pub deps: HashMap<String, PackageId>,
+}
+
+pub struct PackageGraph {
+    pub root: PackageId,
+    pub packages: Vec<PackageSpec>,
+}
+
 #[derive(Clone, Debug)]
 pub enum ResolvedUseKind {
     Module {
@@ -39,6 +56,7 @@ pub struct ResolvedUse {
 #[derive(Clone, Debug)]
 pub struct LoadedModule {
     pub id: ModuleId,
+    pub pkg_id: PackageId,
     pub path: Vec<String>,
     pub display_name: String,
     pub file_path: String,
@@ -171,11 +189,18 @@ enum LoadState {
     Done,
 }
 
-struct Loader<'a> {
+type ModKey = (PackageId, Vec<String>);
+
+struct PkgSourceView<'a> {
     source: &'a dyn ModuleSource,
-    entry_stem: Option<Vec<String>>,
-    path_to_id: HashMap<Vec<String>, ModuleId>,
-    parsed_cache: HashMap<Vec<String>, (Program, String, String)>,
+    deps: &'a HashMap<String, PackageId>,
+}
+
+struct Loader<'a> {
+    packages: Vec<PkgSourceView<'a>>,
+    entry_key: Option<ModKey>,
+    key_to_id: HashMap<ModKey, ModuleId>,
+    parsed_cache: HashMap<ModKey, (Program, String, String)>,
     states: HashMap<ModuleId, LoadState>,
     stack: Vec<String>,
     modules: Vec<Option<LoadedModule>>,
@@ -187,28 +212,55 @@ impl<'a> Loader<'a> {
         path.first().is_some_and(|s| s == "std")
     }
 
-    fn mod_exists(&self, path: &[String]) -> bool {
+    fn resolve_pkg_path(&self, cur_pkg: PackageId, raw_path: &[String]) -> Option<ModKey> {
+        if raw_path.is_empty() {
+            return None;
+        }
+        if Self::is_reserved_std(raw_path) {
+            return Some((STD_PKG, raw_path.to_vec()));
+        }
+        if cur_pkg != STD_PKG {
+            if let Some(pkg) = self.packages.get(cur_pkg.0) {
+                if let Some(&dep_pkg) = pkg.deps.get(&raw_path[0]) {
+                    let mod_path = if raw_path.len() == 1 {
+                        vec!["lib".to_string()]
+                    } else {
+                        raw_path[1..].to_vec()
+                    };
+                    return Some((dep_pkg, mod_path));
+                }
+            }
+        }
+        Some((cur_pkg, raw_path.to_vec()))
+    }
+
+    fn key_exists(&self, key: &ModKey) -> bool {
+        let (pkg_id, path) = key;
         if path.is_empty() {
             return false;
         }
-        if Self::is_reserved_std(path) {
+        if *pkg_id == STD_PKG {
             return builtin_std_source(path).is_some();
         }
-        if self.entry_stem.as_deref() == Some(path) {
+        if self.entry_key.as_ref() == Some(key) {
             return true;
         }
-        self.source.has_module(path)
+        self.packages
+            .get(pkg_id.0)
+            .is_some_and(|pkg| pkg.source.has_module(path))
     }
 
     fn read_and_parse(
         &mut self,
-        path: &[String],
+        key: &ModKey,
+        raw_path: &[String],
         span: Span,
     ) -> Result<(Program, String, String), CompileError> {
-        if let Some(cached) = self.parsed_cache.get(path) {
+        if let Some(cached) = self.parsed_cache.get(key) {
             return Ok(cached.clone());
         }
-        let (file_path, src) = if Self::is_reserved_std(path) {
+        let (pkg_id, path) = key;
+        let (file_path, src) = if *pkg_id == STD_PKG {
             let src = builtin_std_source(path)
                 .ok_or_else(|| {
                     CompileError::new(
@@ -227,8 +279,12 @@ impl<'a> Loader<'a> {
             };
             (fp, src)
         } else {
-            let fp = self.source.display_path(path);
-            let src = self
+            let pkg = self
+                .packages
+                .get(pkg_id.0)
+                .ok_or_else(|| unknown_mod_err(raw_path, span))?;
+            let fp = pkg.source.display_path(path);
+            let src = pkg
                 .source
                 .read_module(path)
                 .map_err(|m| CompileError::new(span, m))?;
@@ -237,7 +293,7 @@ impl<'a> Loader<'a> {
         let tokens = lexer::tokenize(&src).map_err(|e| e.with_source(&file_path, &src))?;
         let prog = parser::parse(tokens).map_err(|e| e.with_source(&file_path, &src))?;
         let entry = (prog, file_path, src);
-        self.parsed_cache.insert(path.to_vec(), entry.clone());
+        self.parsed_cache.insert(key.clone(), entry.clone());
         Ok(entry)
     }
 
@@ -269,32 +325,47 @@ impl<'a> Loader<'a> {
 
     fn resolve_use_target(
         &mut self,
+        cur_pkg: PackageId,
         u: &UseDecl,
-    ) -> Result<(Vec<String>, ResolvedUseKind), CompileError> {
+    ) -> Result<(ModKey, String, ResolvedUseKind), CompileError> {
         if u.path.is_empty() {
             return Err(CompileError::new(u.span, "empty `use` path"));
         }
         match &u.kind {
             UseKind::Glob => {
-                if !self.mod_exists(&u.path) {
+                let Some(key) = self.resolve_pkg_path(cur_pkg, &u.path) else {
+                    return Err(unknown_mod_err(&u.path, u.span));
+                };
+                if !self.key_exists(&key) {
                     return Err(unknown_mod_err(&u.path, u.span));
                 }
-                Ok((u.path.clone(), ResolvedUseKind::Glob))
+                Ok((key, u.path.join("."), ResolvedUseKind::Glob))
             }
             UseKind::Group(items) => {
-                if !self.mod_exists(&u.path) {
+                let Some(key) = self.resolve_pkg_path(cur_pkg, &u.path) else {
+                    return Err(unknown_mod_err(&u.path, u.span));
+                };
+                if !self.key_exists(&key) {
                     return Err(unknown_mod_err(&u.path, u.span));
                 }
-                Ok((u.path.clone(), ResolvedUseKind::Group(items.clone())))
+                Ok((key, u.path.join("."), ResolvedUseKind::Group(items.clone())))
             }
             UseKind::Path { alias } => {
-                let full_exists = self.mod_exists(&u.path);
-                let parent_exists =
-                    u.path.len() >= 2 && self.mod_exists(&u.path[..u.path.len() - 1]);
+                let full_key = self.resolve_pkg_path(cur_pkg, &u.path);
+                let full_exists = full_key.as_ref().is_some_and(|k| self.key_exists(k));
+                let parent_raw = &u.path[..u.path.len() - 1];
+                let parent_key = if u.path.len() >= 2 {
+                    self.resolve_pkg_path(cur_pkg, parent_raw)
+                } else {
+                    None
+                };
+                let parent_exists = parent_key.as_ref().is_some_and(|k| self.key_exists(k));
                 if full_exists && !parent_exists {
+                    let key = full_key.unwrap();
                     let short_name = u.path.last().unwrap().clone();
                     Ok((
-                        u.path.clone(),
+                        key,
+                        u.path.join("."),
                         ResolvedUseKind::Module {
                             full_path: u.path.clone(),
                             short_name,
@@ -302,22 +373,24 @@ impl<'a> Loader<'a> {
                         },
                     ))
                 } else if !full_exists && parent_exists {
-                    let mod_path = u.path[..u.path.len() - 1].to_vec();
+                    let key = parent_key.unwrap();
                     let sym = u.path.last().unwrap().clone();
                     Ok((
-                        mod_path,
+                        key,
+                        parent_raw.join("."),
                         ResolvedUseKind::Symbol {
                             name: sym,
                             alias: alias.clone(),
                         },
                     ))
                 } else if full_exists && parent_exists {
-                    let mod_path = u.path[..u.path.len() - 1].to_vec();
+                    let key = full_key.unwrap();
+                    let pkey = parent_key.unwrap();
                     let sym = u.path.last().unwrap();
-                    let parent_prog = if self.entry_stem.as_deref() == Some(mod_path.as_slice()) {
-                        self.parsed_cache.get(&mod_path).map(|(p, _, _)| p.clone())
+                    let parent_prog = if self.entry_key.as_ref() == Some(&pkey) {
+                        self.parsed_cache.get(&pkey).map(|(p, _, _)| p.clone())
                     } else {
-                        Some(self.read_and_parse(&mod_path, u.span)?.0)
+                        Some(self.read_and_parse(&pkey, parent_raw, u.span)?.0)
                     };
                     if parent_prog
                         .as_ref()
@@ -330,15 +403,16 @@ impl<'a> Loader<'a> {
                                 u.path.join("."),
                                 u.path.join("."),
                                 sym,
-                                mod_path.join("."),
-                                mod_path.join("."),
+                                parent_raw.join("."),
+                                parent_raw.join("."),
                                 sym
                             ),
                         ));
                     }
                     let short_name = u.path.last().unwrap().clone();
                     Ok((
-                        u.path.clone(),
+                        key,
+                        u.path.join("."),
                         ResolvedUseKind::Module {
                             full_path: u.path.clone(),
                             short_name,
@@ -352,20 +426,21 @@ impl<'a> Loader<'a> {
         }
     }
 
-    fn alloc_mod_id(&mut self, path: &[String]) -> ModuleId {
-        if let Some(&id) = self.path_to_id.get(path) {
+    fn alloc_mod_id(&mut self, key: &ModKey) -> ModuleId {
+        if let Some(&id) = self.key_to_id.get(key) {
             return id;
         }
         let id = ModuleId(self.modules.len());
         self.modules.push(None);
-        self.path_to_id.insert(path.to_vec(), id);
+        self.key_to_id.insert(key.clone(), id);
         id
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn visit_module(
         &mut self,
         id: ModuleId,
-        path: Vec<String>,
+        key: ModKey,
         display_name: String,
         file_path: String,
         source: String,
@@ -374,20 +449,21 @@ impl<'a> Loader<'a> {
         if self.states.get(&id) == Some(&LoadState::Done) {
             return Ok(());
         }
+        let cur_pkg = key.0;
+        let path = key.1;
         self.states.insert(id, LoadState::Visiting);
         self.stack.push(display_name.clone());
 
         let mut imports = Vec::new();
         for item in &program.items {
             if let TopItem::Use(u) = item {
-                let (target_path, kind) = self
-                    .resolve_use_target(u)
+                let (target_key, target_disp, kind) = self
+                    .resolve_use_target(cur_pkg, u)
                     .map_err(|e| e.with_source(&file_path, &source))?;
-                let target_id = self.alloc_mod_id(&target_path);
+                let target_id = self.alloc_mod_id(&target_key);
                 if self.states.get(&target_id) == Some(&LoadState::Visiting) {
-                    let target_name = target_path.join(".");
                     let mut cycle = self.stack.clone();
-                    cycle.push(target_name);
+                    cycle.push(target_disp);
                     return Err(CompileError::new(
                         u.span,
                         format!("circular module dependency: {}", cycle.join(" -> ")),
@@ -395,14 +471,13 @@ impl<'a> Loader<'a> {
                     .with_source(&file_path, &source));
                 }
                 if self.states.get(&target_id) != Some(&LoadState::Done) {
-                    let (dep_prog, dep_file, dep_src) =
-                        self.read_and_parse(&target_path, u.span)
-                            .map_err(|e| e.with_source(&file_path, &source))?;
-                    let dep_disp = target_path.join(".");
+                    let (dep_prog, dep_file, dep_src) = self
+                        .read_and_parse(&target_key, &u.path, u.span)
+                        .map_err(|e| e.with_source(&file_path, &source))?;
                     self.visit_module(
                         target_id,
-                        target_path,
-                        dep_disp,
+                        target_key,
+                        target_disp,
                         dep_file,
                         dep_src,
                         dep_prog,
@@ -422,6 +497,7 @@ impl<'a> Loader<'a> {
         self.topo_order.push(id);
         self.modules[id.0] = Some(LoadedModule {
             id,
+            pkg_id: cur_pkg,
             path,
             display_name,
             file_path,
@@ -447,28 +523,30 @@ fn unknown_mod_err(path: &[String], span: Span) -> CompileError {
     }
 }
 
-pub fn load_program_with_file(
+fn load_with_views(
     entry_src: &str,
     entry_stem: Option<&str>,
     entry_file: &str,
-    source: &dyn ModuleSource,
+    root_pkg: PackageId,
+    packages: Vec<PkgSourceView<'_>>,
 ) -> Result<LoadedGraph, CompileError> {
     let tokens = lexer::tokenize(entry_src).map_err(|e| e.with_source(entry_file, entry_src))?;
     let entry_prog = parser::parse(tokens).map_err(|e| e.with_source(entry_file, entry_src))?;
     let entry_path = entry_stem.map_or_else(Vec::new, |s| vec![s.to_string()]);
+    let entry_key = (root_pkg, entry_path.clone());
     let mut loader = Loader {
-        source,
-        entry_stem: entry_stem.map(|s| vec![s.to_string()]),
-        path_to_id: HashMap::new(),
+        packages,
+        entry_key: entry_stem.map(|_| entry_key.clone()),
+        key_to_id: HashMap::new(),
         parsed_cache: HashMap::new(),
         states: HashMap::new(),
         stack: Vec::new(),
         modules: Vec::new(),
         topo_order: Vec::new(),
     };
-    if !entry_path.is_empty() {
+    if entry_stem.is_some() {
         loader.parsed_cache.insert(
-            entry_path.clone(),
+            entry_key.clone(),
             (
                 entry_prog.clone(),
                 entry_file.to_string(),
@@ -476,11 +554,11 @@ pub fn load_program_with_file(
             ),
         );
     }
-    let entry_id = loader.alloc_mod_id(&entry_path);
+    let entry_id = loader.alloc_mod_id(&entry_key);
     let disp = entry_stem.unwrap_or("<entry>").to_string();
     loader.visit_module(
         entry_id,
-        entry_path,
+        entry_key,
         disp,
         entry_file.to_string(),
         entry_src.to_string(),
@@ -498,6 +576,37 @@ pub fn load_program_with_file(
         topo_order: loader.topo_order,
         entry_id,
     })
+}
+
+pub fn load_program_with_packages(
+    entry_src: &str,
+    entry_stem: Option<&str>,
+    entry_file: &str,
+    graph: &PackageGraph,
+) -> Result<LoadedGraph, CompileError> {
+    let views = graph
+        .packages
+        .iter()
+        .map(|pkg| PkgSourceView {
+            source: pkg.source.as_ref(),
+            deps: &pkg.deps,
+        })
+        .collect();
+    load_with_views(entry_src, entry_stem, entry_file, graph.root, views)
+}
+
+pub fn load_program_with_file(
+    entry_src: &str,
+    entry_stem: Option<&str>,
+    entry_file: &str,
+    source: &dyn ModuleSource,
+) -> Result<LoadedGraph, CompileError> {
+    let empty_deps = HashMap::new();
+    let views = vec![PkgSourceView {
+        source,
+        deps: &empty_deps,
+    }];
+    load_with_views(entry_src, entry_stem, entry_file, PackageId(0), views)
 }
 
 pub fn load_program(

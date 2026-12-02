@@ -19,7 +19,7 @@ use crate::ast::*;
 use crate::btf_lit::parse_decimal_btf;
 use crate::diag::CompileError;
 use crate::hir::*;
-use crate::module::{LoadedGraph, LoadedModule, ModuleId, ResolvedUseKind};
+use crate::module::{LoadedGraph, LoadedModule, ModuleId, PackageId, ResolvedUseKind};
 use crate::span::Span;
 use crate::types::{
     EnumDef, EnumId, EnumVariantDef, FieldDef, IfaceId, ListId, MonoArg, StructDef, StructId, Type,
@@ -34,8 +34,14 @@ mod mono;
 mod stmt;
 mod types_resolve;
 use expr::{extract_ast_path, extract_const_vec_index, parse_bt_digits, stmt_span, unwrap_parens};
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CompileKind {
+    Bin,
+    Lib,
+}
+
 use global_borrows::verify_global_borrow_exclusivity;
-pub use graph::check_loaded_graph;
+pub use graph::{check_loaded_graph, check_loaded_graph_with_kind};
 use types_resolve::*;
 
 #[derive(Clone)]
@@ -400,6 +406,7 @@ pub fn check_program(program: &Program) -> Result<TypedProgram, CompileError> {
     let graph = LoadedGraph {
         modules: vec![LoadedModule {
             id: ModuleId(0),
+            pkg_id: PackageId(0),
             path: Vec::new(),
             display_name: "<entry>".to_string(),
             file_path: "<entry>".to_string(),

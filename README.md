@@ -3,9 +3,9 @@
 **BTVM（Balanced Ternary Virtual Machine）** 是一套采用纯平衡三进制与存算一体（TCIM, Ternary Computing-in-Memory）架构的独立计算系统及 Rust 参考实现。
 
 - 当前版本：`0.1.0`（Rust 2021）
-- 依赖分层：核心执行库（`--no-default-features`）、TASM 汇编/反汇编工具链（`crates/tasm`）与 Tril 编译器（`crates/tril`）**0 外部依赖**；`std-host`（`btvm` CLI/`StdHost` 默认特性）仅引入 `cap-std = "4.0.3"` 提供 OS 句柄级目录沙箱（规避 `RUSTSEC-2026-0482`）
+- 依赖分层：核心执行库（`--no-default-features`）、TASM 汇编/反汇编工具链（`crates/tasm`）与 Tril 编译器（`crates/tril` / `talc`）**0 外部依赖**；`std-host`（`btvm` CLI/`StdHost` 默认特性）仅引入 `cap-std = "4.0.3"` 提供 OS 句柄级目录沙箱（规避 `RUSTSEC-2026-0482`）；工程包管理器 `crates/trit`（`trit` CLI）仅引入 `serde` + `toml` 解析 `trit.toml`
 - 安全性：全工作区 Rust 源码零 `unsafe`（`clippy --workspace --all-targets -- -F unsafe_code`）
-- 架构与语言规范：[docs/BTVM-Specification.md](docs/BTVM-Specification.md) · [docs/Tril-Specification.md](docs/Tril-Specification.md)
+- 架构与语言规范：[docs/BTVM-Specification.md](docs/BTVM-Specification.md) · [docs/Tril-Specification.md](docs/Tril-Specification.md) · [docs/BTVM-Library-Specification.md](docs/BTVM-Library-Specification.md)
 
 ---
 
@@ -20,8 +20,8 @@
   - **P1-B 多控制器并发与原子操作（扩展操作码 `79`，6 条）**：提供 `CAS`/`XCHG`/`SPAWN`/`JOIN`/`CID`/`YIELD`、单控制器异常隔离、两阶段 `JOIN` 权限重检与死锁检测（`ControllerDeadlock`），以及**确定性轮转（`round-robin`）与持久线程池跨 Bank 并行（`parallel`）双模式顺序一致性引擎**。
   - **P2 系统接口、统一 `FP` 寻址与 ATI v1（新增 3 条：`SYSCALL`/`GETFP`/`SETFP` + 13 个原生系统调用）**：全指令对称支持 12 态寻址（Abs / PC 相对 / FP 相对各 4 态 + 4T `next`）、ATI v1 分离调用帧 ABI（天然支持独立编译、递归与多控制器重入）、内存消息块 `SYSCALL [D_resp], [A_req]`（9T UTF-8 字节流 + 1T 5T/Byte 原始 Trit 块流、能力沙箱文件 I/O、动态内存、时钟与命令行参数）及可插拔 `Host` / `MemoryHost` / `StdHost`。
 - **高性能解码与内存到内存执行引擎**：支持特化 5T/Byte 查表解包、栈内联零堆分配指令解码、O(1) `code_epoch` 失效直接映射指令解码缓存（`DecodeCache`）、无 SipHash 开销的 Bank-ID 整数快速哈希、栈内联 Bank 冲突追踪、标量 `count == 1` / 短 `COPY` 零栈清空快路径，以及同相位 5T 压缩块直算（`COPY`/`FILL.1`/`NOT`/`AND`/`OR`/`XOR`）。
-- **P3 原生高级语言 Tril 与 `tric` 编译器（`crates/tril`）**：目标驱动 `TCIM-MIR` 及跨基本块优化器（`opt`，含精确区间活跃性、`BranchCmp`/`BRCMP` 与 `BranchSign`/`BRS` 比较分支融合/特化、循环常量外提 LICM、循环旋转、循环内小叶函数内联、fallthrough `JMP` 省略、常量传播、死函数及虚表裁剪、单次使用临时槽转发与栈帧压缩）、多文件源码级高亮诊断（含次级对照 `note:` 标签与多错误聚合）、TASM 源码行号注释（`--emit=tasm`）、明确 `Move`/`Borrow`/`Drop` 与编译期 RAII、全量单态化泛型、`interface` 静/动双态多态、栈打包可变参数与 `Display`、完整标准库（`std.{sys,io,fs,env,parallel,option,math,str,collections,algo}`，含 `StringMap`/`IntMap`/`StringSet`/`IntSet`/`Queue`/`MinHeap`、平衡三进制解析/格式化、浮点解析与迭代堆排序/二分查找），以及直通 BTVM 硬件的 `unsafe { asm { ... } }`，全编译器 0 外部依赖、0 `unsafe`。
-- **完整无损工具链**：`tric` 编译器（`check`/`build`/`--emit-map`/`--help`/`--version`）、独立 `tasm` 双遍汇编与无损反汇编/检查器（`--emit-map`、`--inspect`、`--version`，严格满足 `assemble(disassemble(P)) == P`）、原生 TEF（`.tef`）可执行映像格式，以及支持 `--symbols` 符号化剖析/故障定位、`--trace`/`--trace-limit` 指令轨迹与 `--max-steps` 步数上限的 `btvm run` 虚拟机运行时 CLI。
+- **P3 原生高级语言 Tril 与 `talc` 编译器（`crates/tril`）**：目标驱动 `TCIM-MIR` 及跨基本块优化器（`opt`，含精确区间活跃性、`BranchCmp`/`BRCMP` 与 `BranchSign`/`BRS` 比较分支融合/特化、循环常量外提 LICM、循环旋转、循环内小叶函数内联、fallthrough `JMP` 省略、常量传播、死函数及虚表裁剪、单次使用临时槽转发与栈帧压缩）、多文件源码级高亮诊断（含次级对照 `note:` 标签与多错误聚合）、TASM 源码行号注释（`--emit=tasm`）、基于 `(PackageId, ModulePath)` 的包命名空间隔离与库模式（`--kind bin|lib`、`--lib`）、明确 `Move`/`Borrow`/`Drop` 与编译期 RAII、全量单态化泛型、`interface` 静/动双态多态、栈打包可变参数与 `Display`、完整标准库（`std.{sys,io,fs,env,parallel,option,math,str,collections,algo}`，含 `StringMap`/`IntMap`/`StringSet`/`IntSet`/`Queue`/`MinHeap`、平衡三进制解析/格式化、浮点解析与迭代堆排序/二分查找），以及直通 BTVM 硬件的 `unsafe { asm { ... } }`，全编译器 0 外部依赖、0 `unsafe`。
+- **完整无损工具链与 `trit` 包管理管线**：`trit` 工程包管理器（类 Cargo 的 `trit.toml` 清单、路径/Workspace 依赖与统一 `target/`、`new`/`init`/`check`/`build`/`run`/`test`，[BTVM-Library-Specification.md](docs/BTVM-Library-Specification.md) 同步锁定二期 `.tlib` 预编译静态库与 `.dyna` 运行时动态共享库规范）、`talc` 编译器（原 `tric` 更名，`check`/`build`/`--kind bin|lib`/`--lib`/`--emit-map`/`--help`/`--version`）、独立 `tasm` 双遍汇编与无损反汇编/检查器（`--emit-map`、`--inspect`、`--version`，严格满足 `assemble(disassemble(P)) == P`）、原生 TEF（`.tef`，维持 `v1`）可执行映像格式，以及支持 `--symbols` 符号化剖析/故障定位、`--trace`/`--trace-limit` 指令轨迹与 `--max-steps` 步数上限的 `btvm run` 虚拟机运行时 CLI。
 
 ---
 
@@ -43,8 +43,11 @@ crates/tasm/
   src/             # 独立零依赖 TASM/TEF 工具箱（assembler/disassembler/符号表生成/TEF inspect CLI）
   tests/           # tasm 二进制 CLI 往返与错误码验收测试
 crates/tril/
-  src/             # Tril 编译器与标准库注入（lexer/parser/check/lower/mir/opt/codegen/tric）
-  tests/           # P3-A1 ~ P3-B4 全量语言/并发/标准库/多错误诊断验收与 tril_examples_verify 示范程序校验
+  src/             # Tril 编译器与标准库注入（lexer/parser/check/lower/mir/opt/codegen/talc，零第三方依赖）
+  tests/           # P3-A1 ~ P3-B4 全量语言/并发/标准库/多包隔离/多错误诊断验收与 tril_examples_verify 示范程序校验
+crates/trit/
+  src/             # 类 Cargo 包管理与工程管线驱动（trit.toml/Workspace/依赖图/trit CLI：new/init/check/build/run/test）
+  tests/           # trit Workspace / 路径依赖 / 文件级 tests/*.tril 端到端集成测试
 examples/
   bigint_81t.tasm           # 81-Trit 显式进位链加减与 54-Trit 精确乘法
   lut3_full_adder.tasm      # LUT3 真值表向量单 Trit 全加器
@@ -88,12 +91,13 @@ tasm <input.tasm> -o <output.tef> [--emit-map <output.map>]
 tasm -d <input.tef> -o <output.tasm>
 tasm --disassemble <input.tef> -o <output.tasm>
 tasm --inspect <input.tef>
-tric build <input.tril> -o <output.tef> [--emit=tef|mir|tasm] [--emit-map <output.map>]
-tric check <input.tril> [--emit=mir]
+talc build <input.tril> -o <output.tef> [--kind bin|lib] [--lib <name>=<dir>]... [--emit=tef|mir|tasm] [--emit-map <output.map>]
+talc check <input.tril> [--kind bin|lib] [--lib <name>=<dir>]... [--emit=mir]
+trit new <dir> [--lib | --bin] | init | check | build | run | test
 btvm run <input.tef> [--schedule <round-robin|parallel>] [--profile] [--symbols <file.map>] [--trace] [--trace-limit <N>] [--max-steps <N>] [--dir <path>]... [--ro-dir <path>]... [--memory <address>:<length>]... [-- <prog_args>...]
 ```
 
-全部三个二进制（`btvm` / `tasm` / `tric`）均支持 `-h`/`--help` 与 `-V`/`--version`。运行内置示范程序（以 4 控制器独立 Bank 并行三值神经网络为例）：
+全部四个二进制（`btvm` / `tasm` / `talc` / `trit`）均支持 `-h`/`--help` 与 `-V`/`--version`。运行内置示范程序（以 4 控制器独立 Bank 并行三值神经网络为例）：
 
 ```sh
 cargo run --release -p tasm -- examples/ternary_nn_parallel.tasm -o target/nn.tef
@@ -104,9 +108,9 @@ cargo run --release -p tasm -- -d target/nn.tef -o target/nn_roundtrip.tasm
 编译、生成符号映射并运行 Tril 高级语言示范程序（支持 `--profile` 符号化函数热点与 `--trace` 指令轨迹）：
 
 ```sh
-cargo run --release -p tril --bin tric -- build examples/tril/expr_eval.tril -o target/expr_eval.tef --emit-map target/expr_eval.map
+cargo run --release -p tril --bin talc -- build examples/tril/expr_eval.tril -o target/expr_eval.tef --emit-map target/expr_eval.map
 cargo run --release -- run target/expr_eval.tef --symbols target/expr_eval.map --profile --trace-limit 25
-cargo run --release -p tril --bin tric -- build examples/tril/ternary_nn_parallel.tril -o target/tril_nn.tef
+cargo run --release -p tril --bin talc -- build examples/tril/ternary_nn_parallel.tril -o target/tril_nn.tef
 cargo run --release -- run target/tril_nn.tef --schedule parallel
 ```
 
@@ -120,7 +124,7 @@ cargo test --workspace --release
 cargo run --release --example btvm_bench
 ```
 
-当前全工作区共包含 **378 项测试**（157 项单元测试 + 221 项集成/验收/示范/压测：其中 `btvm` 178 项、`tasm` 18 项、`tril` 182 项），全部零警告、零 Rust `unsafe` 通过。
+当前全工作区共包含 **381 项测试**（158 项单元测试 + 223 项集成/验收/示范/压测：其中 `btvm` 178 项、`tasm` 18 项、`tril` 183 项、`trit` 2 项），全部零警告、零 Rust `unsafe` 通过。
 
 ---
 

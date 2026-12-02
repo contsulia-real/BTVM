@@ -643,10 +643,10 @@ fn full_tril_cli_vertical_slice() {
     fs::write(sandbox.join("input.txt"), b"317\n").unwrap();
     fs::write(sandbox.join("invalid.txt"), b"31X\n").unwrap();
 
-    let tric = Path::new(env!("CARGO_BIN_EXE_tric"));
-    let btvm = btvm_binary(tric, &tmp.0);
+    let talc = Path::new(env!("CARGO_BIN_EXE_talc"));
+    let btvm = btvm_binary(talc, &tmp.0);
     assert_status(
-        &Command::new(tric)
+        &Command::new(talc)
             .arg("build")
             .arg(&main)
             .arg("-o")
@@ -682,14 +682,14 @@ fn full_tril_cli_vertical_slice() {
     }
 }
 
-fn btvm_binary(tric: &Path, scratch: &Path) -> PathBuf {
+fn btvm_binary(talc: &Path, scratch: &Path) -> PathBuf {
     let name = format!("btvm{}", std::env::consts::EXE_SUFFIX);
-    let sibling = tric.with_file_name(&name);
+    let sibling = talc.with_file_name(&name);
     if sibling.is_file() {
         return sibling;
     }
 
-    // A clean `cargo test -p tril` builds tric, but does not build the StdHost CLI.
+    // A clean `cargo test -p tril` builds talc, but does not build the StdHost CLI.
     let target = scratch.join("target");
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let offline_only = std::env::var("CARGO_NET_OFFLINE").as_deref() == Ok("true");

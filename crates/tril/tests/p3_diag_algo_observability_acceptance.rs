@@ -169,7 +169,7 @@ fn multi_error_collection_reports_all_errors_across_functions_and_modules() {
     fs::write(&main_path, main_src).unwrap();
     fs::write(&helper_path, helper_src).unwrap();
 
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_tric"))
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_talc"))
         .args([
             OsString::from("check"),
             main_path.as_os_str().to_os_string(),
@@ -322,7 +322,7 @@ fn std_algo_sorting_searching_and_extremes() {
 }
 
 #[test]
-fn tric_emit_tasm_includes_source_comments_and_runs_identically() {
+fn talc_emit_tasm_includes_source_comments_and_runs_identically() {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -348,7 +348,7 @@ fn tric_emit_tasm_includes_source_comments_and_runs_identically() {
     )
     .unwrap();
 
-    let out_tasm_cmd = std::process::Command::new(env!("CARGO_BIN_EXE_tric"))
+    let out_tasm_cmd = std::process::Command::new(env!("CARGO_BIN_EXE_talc"))
         .args([
             OsString::from("build"),
             main_path.as_os_str().to_os_string(),
@@ -365,7 +365,7 @@ fn tric_emit_tasm_includes_source_comments_and_runs_identically() {
         String::from_utf8_lossy(&out_tasm_cmd.stderr)
     );
 
-    let out_tef_cmd = std::process::Command::new(env!("CARGO_BIN_EXE_tric"))
+    let out_tef_cmd = std::process::Command::new(env!("CARGO_BIN_EXE_talc"))
         .args([
             OsString::from("build"),
             main_path.as_os_str().to_os_string(),

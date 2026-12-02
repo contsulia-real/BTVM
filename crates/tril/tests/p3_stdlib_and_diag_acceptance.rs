@@ -280,7 +280,7 @@ fn multi_file_diagnostics_point_to_exact_submodule_and_source_line() {
     assert!(rendered.contains("val bad: i27 = \"oops\""), "{rendered}");
     assert!(rendered.contains("^~~~~~"), "{rendered}");
 
-    // 2. Real disk multi-file projects via `tric check` & `tric build` CLI.
+    // 2. Real disk multi-file projects via `talc check` & `talc build` CLI.
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -307,7 +307,7 @@ fn multi_file_diagnostics_point_to_exact_submodule_and_source_line() {
         "pub func broken( -> i27 {\n    return 1\n}\n",
     )
     .unwrap();
-    let out_parse = std::process::Command::new(env!("CARGO_BIN_EXE_tric"))
+    let out_parse = std::process::Command::new(env!("CARGO_BIN_EXE_talc"))
         .args([
             OsString::from("check"),
             main_path.as_os_str().to_os_string(),
@@ -326,7 +326,7 @@ fn multi_file_diagnostics_point_to_exact_submodule_and_source_line() {
     );
     assert!(!err_parse.contains("main.tril:"), "{err_parse}");
 
-    // 2b. Type error inside imported submodule via `tric build`.
+    // 2b. Type error inside imported submodule via `talc build`.
     fs::write(
         &main_path,
         "use pkg.bad_type\nfunc main() -> i27 { return bad_type.f() }\n",
@@ -338,7 +338,7 @@ fn multi_file_diagnostics_point_to_exact_submodule_and_source_line() {
     )
     .unwrap();
     let tef_out = root.join("out.tef");
-    let out_type = std::process::Command::new(env!("CARGO_BIN_EXE_tric"))
+    let out_type = std::process::Command::new(env!("CARGO_BIN_EXE_talc"))
         .args([
             OsString::from("build"),
             main_path.as_os_str().to_os_string(),
@@ -369,7 +369,7 @@ fn multi_file_diagnostics_point_to_exact_submodule_and_source_line() {
         "use pkg.cyc_a\npub func b() -> i27 { return 2 }\n",
     )
     .unwrap();
-    let out_cyc = std::process::Command::new(env!("CARGO_BIN_EXE_tric"))
+    let out_cyc = std::process::Command::new(env!("CARGO_BIN_EXE_talc"))
         .args([
             OsString::from("check"),
             main_path.as_os_str().to_os_string(),
@@ -543,4 +543,102 @@ fn std_collections_queue_and_min_heap() {
     assert_eq!(code, 0);
     assert!(stderr.is_empty());
     assert_eq!(stdout, b"item-1|item-2|top=-100\n");
+}
+
+#[test]
+fn package_isolation_and_diamond_dependency_type_interchange() {
+    use std::collections::HashMap;
+    use tril::module::FsModuleSource;
+    use tril::{PackageGraph, PackageId, PackageSpec};
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root =
+        std::env::temp_dir().join(format!("btvm-tril-pkg-iso-{}-{stamp}", std::process::id()));
+    let app_dir = root.join("app");
+    let a_dir = root.join("pkg_a");
+    let b_dir = root.join("pkg_b");
+    let c_dir = root.join("pkg_core");
+    for d in [&app_dir, &a_dir, &b_dir, &c_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    fs::write(
+        c_dir.join("lib.tril"),
+        "pub struct Point {\n    pub val x: i27\n    pub val y: i27\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        a_dir.join("util.tril"),
+        "pub func helper(v: i27) -> i27 {\n    return v + 10\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        a_dir.join("lib.tril"),
+        "use core.Point\nuse util\npub func make_point(v: i27) -> Point {\n    return Point { x: util.helper(v), y: 1 }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        b_dir.join("util.tril"),
+        "pub func helper(v: i27) -> i27 {\n    return v * 3\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        b_dir.join("lib.tril"),
+        "use core.Point\nuse util\npub func score(p: Point) -> i27 {\n    return util.helper(p.x + p.y)\n}\n",
+    )
+    .unwrap();
+    let entry = app_dir.join("main.tril");
+    fs::write(
+        &entry,
+        "use pkg_a\nuse pkg_b\nfunc main() -> i27 {\n    val p = pkg_a.make_point(5)\n    return pkg_b.score(p)\n}\n",
+    )
+    .unwrap();
+
+    let mut root_deps = HashMap::new();
+    root_deps.insert("pkg_a".to_string(), PackageId(1));
+    root_deps.insert("pkg_b".to_string(), PackageId(2));
+    let mut a_deps = HashMap::new();
+    a_deps.insert("core".to_string(), PackageId(3));
+    let mut b_deps = HashMap::new();
+    b_deps.insert("core".to_string(), PackageId(3));
+
+    let pkg_graph = PackageGraph {
+        root: PackageId(0),
+        packages: vec![
+            PackageSpec {
+                id: PackageId(0),
+                name: "app".into(),
+                source: Box::new(FsModuleSource { root_dir: app_dir }),
+                deps: root_deps,
+            },
+            PackageSpec {
+                id: PackageId(1),
+                name: "pkg_a".into(),
+                source: Box::new(FsModuleSource { root_dir: a_dir }),
+                deps: a_deps,
+            },
+            PackageSpec {
+                id: PackageId(2),
+                name: "pkg_b".into(),
+                source: Box::new(FsModuleSource { root_dir: b_dir }),
+                deps: b_deps,
+            },
+            PackageSpec {
+                id: PackageId(3),
+                name: "core".into(),
+                source: Box::new(FsModuleSource { root_dir: c_dir }),
+                deps: HashMap::new(),
+            },
+        ],
+    };
+
+    let tef_bytes = tril::compile_file_to_tef_bytes_with_packages(&entry, &pkg_graph).unwrap();
+    let _ = fs::remove_dir_all(&root);
+    let tef = btvm::tef::TefProgram::from_bytes(&tef_bytes).unwrap();
+    let mut vm = btvm::vm::Vm::load(&tef).unwrap();
+    assert_eq!(vm.run(), ExecState::Halted);
+    assert_eq!(vm.exit_code(), Some(48));
 }

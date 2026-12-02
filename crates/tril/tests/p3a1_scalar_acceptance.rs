@@ -1,5 +1,5 @@
 //! P3-A1 acceptance tests: Lexer, LL+Pratt Parser, Type/Init Checker, Place-based TCIM-MIR,
-//! ATI v1 scalar codegen, BTVM execution, lossless TASM/disassembler round-trip, and `tric` CLI.
+//! ATI v1 scalar codegen, BTVM execution, lossless TASM/disassembler round-trip, and `talc` CLI.
 
 use btvm::vm::{ExecState, FaultKind, ScheduleMode, Vm};
 use tasm::assemble;
@@ -256,7 +256,7 @@ fn rejects_type_init_isolation_and_syntax_violations() {
 }
 
 #[test]
-fn tric_cli_binary_builds_emits_and_executes() {
+fn talc_cli_binary_builds_emits_and_executes() {
     use std::fs;
     use std::process::Command;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -288,9 +288,9 @@ fn tric_cli_binary_builds_emits_and_executes() {
     ";
     fs::write(&src_path, src).unwrap();
 
-    let tric = env!("CARGO_BIN_EXE_tric");
+    let talc = env!("CARGO_BIN_EXE_talc");
 
-    let chk = Command::new(tric)
+    let chk = Command::new(talc)
         .arg("check")
         .arg(&src_path)
         .output()
@@ -301,7 +301,7 @@ fn tric_cli_binary_builds_emits_and_executes() {
         String::from_utf8_lossy(&chk.stderr)
     );
 
-    let mir_out = Command::new(tric)
+    let mir_out = Command::new(talc)
         .arg("check")
         .arg(&src_path)
         .arg("--emit=mir")
@@ -312,7 +312,7 @@ fn tric_cli_binary_builds_emits_and_executes() {
     assert!(mir_text.contains("func main"));
     assert!(mir_text.contains("Call"));
 
-    let tasm_out = Command::new(tric)
+    let tasm_out = Command::new(talc)
         .arg("build")
         .arg(&src_path)
         .arg("--emit=tasm")
@@ -322,7 +322,7 @@ fn tric_cli_binary_builds_emits_and_executes() {
     let tasm_text = String::from_utf8(tasm_out.stdout).unwrap();
     assert!(tasm_text.contains("JAL [FP+0], __fn_main"));
 
-    let build_out = Command::new(tric)
+    let build_out = Command::new(talc)
         .arg("build")
         .arg(&src_path)
         .arg("-o")

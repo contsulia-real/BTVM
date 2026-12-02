@@ -8,5 +8,5 @@ btvm = { path = "../..", default-features = false }
 tasm = { path = "../tasm" }
 
 [[bin]]
-name = "tric"
+name = "talc"
 path = "src/main.rs"

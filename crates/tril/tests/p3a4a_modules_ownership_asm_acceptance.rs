@@ -247,7 +247,7 @@ fn multi_module_use_forms_pub_use_disambiguation_and_dag_global_init() {
 }
 
 #[test]
-fn real_filesystem_modules_coexisting_parent_child_and_tric_cli() {
+fn real_filesystem_modules_coexisting_parent_child_and_talc_cli() {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -291,7 +291,7 @@ fn real_filesystem_modules_coexisting_parent_child_and_tric_cli() {
     let out_tef = dir.join("app.tef");
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let check_rc = tric_run(
+    let check_rc = talc_run(
         vec!["check".into(), entry_path.as_os_str().to_os_string()],
         &mut out,
         &mut err,
@@ -299,11 +299,11 @@ fn real_filesystem_modules_coexisting_parent_child_and_tric_cli() {
     assert_eq!(
         check_rc,
         0,
-        "tric check failed: {}",
+        "talc check failed: {}",
         String::from_utf8_lossy(&err)
     );
 
-    let build_rc = tric_run(
+    let build_rc = talc_run(
         vec![
             "build".into(),
             entry_path.as_os_str().to_os_string(),
@@ -316,7 +316,7 @@ fn real_filesystem_modules_coexisting_parent_child_and_tric_cli() {
     assert_eq!(
         build_rc,
         0,
-        "tric build failed: {}",
+        "talc build failed: {}",
         String::from_utf8_lossy(&err)
     );
 
@@ -329,12 +329,12 @@ fn real_filesystem_modules_coexisting_parent_child_and_tric_cli() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-fn tric_run(args: Vec<OsString>, out: &mut Vec<u8>, err: &mut Vec<u8>) -> i32 {
-    let exe = env!("CARGO_BIN_EXE_tric");
+fn talc_run(args: Vec<OsString>, out: &mut Vec<u8>, err: &mut Vec<u8>) -> i32 {
+    let exe = env!("CARGO_BIN_EXE_talc");
     let status = std::process::Command::new(exe)
         .args(args)
         .output()
-        .expect("run tric binary");
+        .expect("run talc binary");
     out.extend_from_slice(&status.stdout);
     err.extend_from_slice(&status.stderr);
     status.status.code().unwrap_or(-1)

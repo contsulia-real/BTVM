@@ -20,6 +20,7 @@ pub struct TypedProgram {
     pub globals: Vec<TypedGlobal>,
     pub funcs: Vec<TypedFunc>,
     pub main_id: FuncId,
+    pub is_lib: bool,
 }
 
 #[derive(Clone, Debug)]

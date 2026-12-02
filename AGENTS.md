@@ -5,8 +5,8 @@
 ## 1. 架构与实现红线
 
 - 架构唯一真源：`docs/BTVM-Specification.md`。严禁擅自修改架构规范或偏离规范语义（除非主控明确指示）。
-- 核心执行库（`core`、`btf`、`memory`、`tcim`、`isa`、`vm`、`worker_pool`、`tef`、`assembler`、`disassembler`、`Host` trait 与 `MemoryHost`）**严格保持零外部依赖、零 `unsafe` 代码**。
-- 仅 P2-B 的 `StdHost`/CLI 层允许按规范 §12.5 引入 `cap-std = "4.0.3"`，且项目自身 Rust 源码始终保持 **零 `unsafe`**。
+- 核心执行库（`core`、`btf`、`memory`、`tcim`、`isa`、`vm`、`worker_pool`、`tef`、`assembler`、`disassembler`、`Host` trait 与 `MemoryHost`）及编译器库（`crates/tril`、`talc`）**严格保持零外部依赖、零 `unsafe` 代码**。
+- 仅 P2-B 的 `StdHost`/CLI 层允许按规范 §12.5 引入 `cap-std = "4.0.3"`；工程包管理与构建驱动 `crates/trit`（`trit` CLI）允许引入 `serde` 与 `toml` 解析 `trit.toml`，且项目自身 Rust 源码始终保持 **零 `unsafe`**（不得将外部依赖反向渗入核心库、`tasm` 或 `tril`）。
 - 版本号保持 `0.1.0`（TEF `Version +1`），未经主控明确要求不得修改 `Cargo.toml` 版本号。
 - 不得扩大需求范围，不得跳过格式化与静态检查。
 

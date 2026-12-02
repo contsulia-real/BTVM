@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/tasm", "crates/tril"]
+members = [".", "crates/tasm", "crates/tril", "crates/trit"]
 resolver = "2"
 
 [package]

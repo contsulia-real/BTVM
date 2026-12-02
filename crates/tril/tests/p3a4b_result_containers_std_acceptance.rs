@@ -521,10 +521,10 @@ fn p3a_full_vertical_slice_memory_host_and_cli_stdhost() {
     assert_eq!(err_state.stderr, b"Error: ENOENT (-5)\n");
     assert!(err_state.open_fds.is_empty());
 
-    // End-to-end real `tric` + `btvm --schedule parallel --dir <tmp>` subprocess verification with StdHost.
-    let tric_exe = std::path::PathBuf::from(env!("CARGO_BIN_EXE_tric"));
+    // End-to-end real `talc` + `btvm --schedule parallel --dir <tmp>` subprocess verification with StdHost.
+    let talc_exe = std::path::PathBuf::from(env!("CARGO_BIN_EXE_talc"));
     let btvm_name = if cfg!(windows) { "btvm.exe" } else { "btvm" };
-    let btvm_exe = tric_exe.with_file_name(btvm_name);
+    let btvm_exe = talc_exe.with_file_name(btvm_name);
     if btvm_exe.exists() {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -538,7 +538,7 @@ fn p3a_full_vertical_slice_memory_host_and_cli_stdhost() {
         fs::write(&src_path, program).unwrap();
         fs::write(data_dir.join("matrix.txt"), input_data).unwrap();
 
-        let build_out = std::process::Command::new(&tric_exe)
+        let build_out = std::process::Command::new(&talc_exe)
             .args([
                 OsString::from("build"),
                 src_path.as_os_str().to_os_string(),
@@ -546,10 +546,10 @@ fn p3a_full_vertical_slice_memory_host_and_cli_stdhost() {
                 tef_path.as_os_str().to_os_string(),
             ])
             .output()
-            .expect("run tric build");
+            .expect("run talc build");
         assert!(
             build_out.status.success(),
-            "tric build failed: {}",
+            "talc build failed: {}",
             String::from_utf8_lossy(&build_out.stderr)
         );
 

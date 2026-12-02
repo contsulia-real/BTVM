@@ -1,0 +1,220 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("trit-e2e-{tag}-{}-{stamp}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn ensure_btvm_binary(scratch: &Path) -> PathBuf {
+    let trit_exe = Path::new(env!("CARGO_BIN_EXE_trit"));
+    let exe_name = format!("btvm{}", std::env::consts::EXE_SUFFIX);
+    if let Some(parent) = trit_exe.parent() {
+        let direct = parent.join(&exe_name);
+        if direct.is_file() {
+            return direct;
+        }
+        if parent.file_name().is_some_and(|n| n == "deps") {
+            if let Some(grand) = parent.parent() {
+                let up = grand.join(&exe_name);
+                if up.is_file() {
+                    return up;
+                }
+            }
+        }
+    }
+
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let target = scratch.join("btvm_target");
+    let offline = std::env::var("CARGO_NET_OFFLINE").as_deref() == Ok("true");
+    let mut cmd = Command::new(env!("CARGO"));
+    cmd.current_dir(&workspace)
+        .env("RUSTC_WRAPPER", "")
+        .env("CARGO_INCREMENTAL", "0")
+        .arg("build");
+    if offline {
+        cmd.arg("--offline");
+    }
+    let out = cmd
+        .args(["--bin", "btvm", "--target-dir"])
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "failed to build btvm binary: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    target.join("debug").join(&exe_name)
+}
+
+#[test]
+fn trit_new_check_build_run_test_workspace_end_to_end() {
+    let tmp = TempDir::new("ws");
+    let btvm_exe = ensure_btvm_binary(&tmp.0);
+    let trit_exe = env!("CARGO_BIN_EXE_trit");
+
+    // 1. `--help` and `--version`
+    let ver = Command::new(trit_exe).arg("--version").output().unwrap();
+    assert!(ver.status.success());
+    assert_eq!(String::from_utf8(ver.stdout).unwrap(), "trit 0.1.0\n");
+
+    let help = Command::new(trit_exe).arg("--help").output().unwrap();
+    assert!(help.status.success());
+    let help_text = String::from_utf8(help.stdout).unwrap();
+    assert!(help_text.contains("trit new") && help_text.contains("trit test"));
+
+    // 2. Scaffold a library with `trit new --lib` and run `trit check` & `trit test`
+    let ws = tmp.0.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let core_dir = ws.join("math_lib");
+    let new_lib = Command::new(trit_exe)
+        .current_dir(&ws)
+        .args(["new", "math_lib", "--lib"])
+        .env("BTVM_BIN", &btvm_exe)
+        .output()
+        .unwrap();
+    assert!(
+        new_lib.status.success(),
+        "{}",
+        String::from_utf8_lossy(&new_lib.stderr)
+    );
+    assert!(core_dir.join("src").join("lib.tril").is_file());
+    assert!(core_dir.join("tests").join("basic.tril").is_file());
+
+    // Add a helper private submodule to verify isolation + library export.
+    fs::write(
+        core_dir.join("src").join("util.tril"),
+        "pub func secret_scale(x: i27) -> i27 { return x * 3 }\n",
+    )
+    .unwrap();
+    fs::write(
+        core_dir.join("src").join("lib.tril"),
+        "use util\npub func sum2(a: i27, b: i27) -> i27 { return a + b }\npub func scaled(x: i27) -> i27 { return util.secret_scale(x) }\n",
+    )
+    .unwrap();
+
+    // 3. Create consumer binary package + workspace manifest at root.
+    let app_dir = ws.join("app");
+    let new_bin = Command::new(trit_exe)
+        .current_dir(&ws)
+        .args(["new", "app", "--bin"])
+        .output()
+        .unwrap();
+    assert!(new_bin.status.success());
+    fs::write(
+        ws.join("trit.toml"),
+        "[workspace]\nmembers = [\"math_lib\", \"app\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("trit.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nkind = \"bin\"\n\n[dependencies]\nmath_lib = { path = \"../math_lib\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("src").join("util.tril"),
+        "pub func secret_scale(x: i27) -> i27 { return x + 100 }\n",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("src").join("main.tril"),
+        "use std.io.println\nuse math_lib\nuse util\nfunc main() -> i27 {\n    val x = math_lib.sum2(2, 3)\n    val y = math_lib.scaled(x)\n    val z = util.secret_scale(y)\n    println(\"out=${z}\")\n    return 0\n}\n",
+    )
+    .unwrap();
+
+    // 4. `trit check` across workspace validates lib + bin.
+    let chk = Command::new(trit_exe)
+        .current_dir(&ws)
+        .arg("check")
+        .output()
+        .unwrap();
+    assert!(
+        chk.status.success(),
+        "{}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+    let chk_out = String::from_utf8(chk.stdout).unwrap();
+    assert!(chk_out.contains("Checking math_lib (lib)"), "{chk_out}");
+    assert!(chk_out.contains("Checking app (bin)"), "{chk_out}");
+
+    // 5. `trit run` in `app` builds ONLY into workspace `target/` (never inside `math_lib/target`).
+    let run_out = Command::new(trit_exe)
+        .current_dir(&app_dir)
+        .env("BTVM_BIN", &btvm_exe)
+        .args(["run", "--profile"])
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert_eq!(String::from_utf8(run_out.stdout).unwrap(), "out=115\n");
+    let run_err = String::from_utf8(run_out.stderr).unwrap();
+    assert!(run_err.contains("Top functions:"), "{run_err}");
+    assert!(ws.join("target").join("tril").join("app.tef").is_file());
+    assert!(ws.join("target").join("tril").join("app.map").is_file());
+    assert!(!core_dir.join("target").exists());
+
+    // 6. `trit test` across workspace passes, then detects failing test cleanly.
+    let test_ok = Command::new(trit_exe)
+        .current_dir(&ws)
+        .env("BTVM_BIN", &btvm_exe)
+        .arg("test")
+        .output()
+        .unwrap();
+    assert!(
+        test_ok.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&test_ok.stdout),
+        String::from_utf8_lossy(&test_ok.stderr)
+    );
+    let test_out = String::from_utf8(test_ok.stdout).unwrap();
+    assert!(
+        test_out.contains("test math_lib::basic ... ok"),
+        "{test_out}"
+    );
+    assert!(test_out.contains("1 passed; 0 failed"), "{test_out}");
+
+    fs::write(
+        core_dir.join("tests").join("fail_case.tril"),
+        "use math_lib.sum2\nfunc main() -> i27 {\n    if sum2(1, 1) == 2 { return 7 }\n    return 0\n}\n",
+    )
+    .unwrap();
+    let test_fail = Command::new(trit_exe)
+        .current_dir(&core_dir)
+        .env("BTVM_BIN", &btvm_exe)
+        .arg("test")
+        .output()
+        .unwrap();
+    assert_eq!(test_fail.status.code(), Some(1));
+    let fail_out = String::from_utf8(test_fail.stdout).unwrap();
+    assert!(
+        fail_out.contains("test math_lib::basic ... ok"),
+        "{fail_out}"
+    );
+    assert!(
+        fail_out.contains("test math_lib::fail_case ... FAILED"),
+        "{fail_out}"
+    );
+    assert!(fail_out.contains("1 passed; 1 failed"), "{fail_out}");
+}
