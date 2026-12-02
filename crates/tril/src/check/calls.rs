@@ -435,6 +435,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                                 source: ActiveSource::Place(path),
                                 exclusive: false,
                                 reason: "mutable call argument",
+                                span: arg.span,
                             });
                         }
                         self.hold_expr_borrows(&typed);
@@ -489,6 +490,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                                     source: ActiveSource::Place(path.clone()),
                                     exclusive: false,
                                     reason: "borrowed call argument",
+                                    span: arg.span,
                                 });
                             }
                             arg_paths.push((idx, false, *pty, path));
@@ -567,6 +569,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 source: ActiveSource::Place(path),
                 exclusive: false,
                 reason: "variadic argument",
+                span: value.span,
             });
         }
         Ok(())
@@ -724,7 +727,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
             }
         }
         let recv_origins = self.receiver_origins(&receiver);
-        self.hold_origins(&recv_origins);
+        self.hold_origins(&recv_origins, receiver.span);
         let args =
             self.check_call_args(None, &params, is_variadic, name, &arg_exprs, None, span)?;
         self.propagate_receiver_borrows(&recv_origins, recv_path.as_ref(), mut_self, &args, span)?;

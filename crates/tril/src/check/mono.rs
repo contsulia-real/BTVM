@@ -2,6 +2,8 @@
 
 use super::*;
 
+type ResolvedTopFuncSig = (Vec<(ParamMode, String, Type)>, Type, SubstEnv);
+
 impl<'ast> Checker<'ast> {
     pub(super) fn new() -> Self {
         Self {
@@ -34,7 +36,17 @@ impl<'ast> Checker<'ast> {
             pending_layout_lists: Vec::new(),
             pending_layout_vecs: Vec::new(),
             layout_state: HashMap::new(),
+            module_sources: Vec::new(),
         }
+    }
+
+    pub(super) fn attach_mod_err(&self, mid: ModuleId, err: CompileError) -> CompileError {
+        if let Some((file, src)) = self.module_sources.get(mid.0) {
+            if !src.is_empty() {
+                return err.with_source(file.clone(), src.clone());
+            }
+        }
+        err
     }
 
     pub(super) fn finalize_pending_layouts(&mut self) -> Result<(), CompileError> {
@@ -310,9 +322,10 @@ impl<'ast> Checker<'ast> {
         })();
 
         self.instantiating_types -= 1;
-        inner_res?;
+        inner_res.map_err(|e| self.attach_mod_err(def_mod, e))?;
         if finalize_widths && self.instantiating_types == 0 {
-            self.finalize_pending_layouts()?;
+            self.finalize_pending_layouts()
+                .map_err(|e| self.attach_mod_err(def_mod, e))?;
         }
         if !decl.implements.is_empty() {
             self.impls.pending_types.push((Type::Struct(sid), span));
@@ -404,14 +417,42 @@ impl<'ast> Checker<'ast> {
         })();
 
         self.instantiating_types -= 1;
-        inner_res?;
+        inner_res.map_err(|e| self.attach_mod_err(def_mod, e))?;
         if finalize_widths && self.instantiating_types == 0 {
-            self.finalize_pending_layouts()?;
+            self.finalize_pending_layouts()
+                .map_err(|e| self.attach_mod_err(def_mod, e))?;
         }
         if !decl.implements.is_empty() {
             self.impls.pending_types.push((Type::Enum(eid), span));
         }
         Ok(eid)
+    }
+
+    #[inline(never)]
+    fn resolve_generic_top_func_sig(
+        &mut self,
+        def_mod: ModuleId,
+        decl: &'ast FuncDecl,
+        args: &[MonoArg],
+        all_scopes: &[ModScope],
+        depth: usize,
+    ) -> Result<ResolvedTopFuncSig, CompileError> {
+        let subst = build_subst_from_mono(&decl.generics, args, def_mod, all_scopes, self)?;
+        let mut params = Vec::with_capacity(decl.params.len());
+        for p in &decl.params {
+            let ty = resolve_type(&p.ty, def_mod, all_scopes, self, &subst, true, depth + 1)?;
+            params.push((p.mode, p.name.clone(), param_type(&mut self.types, p, ty)));
+        }
+        let ret_ty = resolve_type(
+            &decl.return_type,
+            def_mod,
+            all_scopes,
+            self,
+            &subst,
+            true,
+            depth + 1,
+        )?;
+        Ok((params, ret_ty, subst))
     }
 
     pub(super) fn instantiate_top_func(
@@ -433,21 +474,9 @@ impl<'ast> Checker<'ast> {
             ));
         }
         let (def_mod, decl) = self.generic_funcs[gfid.0];
-        let subst = build_subst_from_mono(&decl.generics, &args, def_mod, all_scopes, self)?;
-        let mut params = Vec::with_capacity(decl.params.len());
-        for p in &decl.params {
-            let ty = resolve_type(&p.ty, def_mod, all_scopes, self, &subst, true, depth + 1)?;
-            params.push((p.mode, p.name.clone(), param_type(&mut self.types, p, ty)));
-        }
-        let ret_ty = resolve_type(
-            &decl.return_type,
-            def_mod,
-            all_scopes,
-            self,
-            &subst,
-            true,
-            depth + 1,
-        )?;
+        let (params, ret_ty, subst) = self
+            .resolve_generic_top_func_sig(def_mod, decl, &args, all_scopes, depth)
+            .map_err(|e| self.attach_mod_err(def_mod, e))?;
         let id = FuncId(self.funcs.len());
         let symbol = format!(
             "m{}__{}__mono_{}",
@@ -728,10 +757,16 @@ impl<'ast> Checker<'ast> {
             subst: SubstEnv::empty(),
             mono_depth: 0,
             local_func_cache: HashMap::new(),
+            var_decl_spans: HashMap::new(),
+            move_spans: HashMap::new(),
         };
-        let checked = fn_ctx.check_expr_ctx(expr, Some(target), true)?;
+        let checked = fn_ctx
+            .check_expr_ctx(expr, Some(target), true)
+            .map_err(|e| fn_ctx.checker.attach_mod_err(ModuleId(scope.mod_id), e))?;
         let origins = fn_ctx.expr_origins(&checked);
-        fn_ctx.validate_escape(&origins, 0, expr.span)?;
+        fn_ctx
+            .validate_escape(&origins, 0, expr.span)
+            .map_err(|e| fn_ctx.checker.attach_mod_err(ModuleId(scope.mod_id), e))?;
         if !origins.is_empty() {
             let id = VarId(fn_ctx.checker.globals.len());
             Rc::make_mut(&mut fn_ctx.checker.global_borrows)
@@ -739,7 +774,9 @@ impl<'ast> Checker<'ast> {
                 .insert((id, true).into(), origins);
         }
         debug_assert!(fn_ctx.locals.is_empty());
-        fn_ctx.coerce_to(checked, target, expr.span)
+        fn_ctx
+            .coerce_to(checked, target, expr.span)
+            .map_err(|e| fn_ctx.checker.attach_mod_err(ModuleId(scope.mod_id), e))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -781,20 +818,23 @@ impl<'ast> Checker<'ast> {
             subst,
             mono_depth,
             local_func_cache: HashMap::new(),
+            var_decl_spans: HashMap::new(),
+            move_spans: HashMap::new(),
         };
 
         let mut param_ids = Vec::with_capacity(sig.params.len());
+        let mod_id = ModuleId(scope.mod_id);
         for (pmode, pname, pty) in &sig.params {
             if *pty == Type::Unit {
-                return Err(CompileError::new(
-                    decl.span,
-                    "parameters cannot have type `unit`",
+                return Err(self.attach_mod_err(
+                    mod_id,
+                    CompileError::new(decl.span, "parameters cannot have type `unit`"),
                 ));
             }
             if fn_ctx.local_scopes[0].contains_key(pname) {
-                return Err(CompileError::new(
-                    decl.span,
-                    format!("duplicate parameter '{pname}'"),
+                return Err(self.attach_mod_err(
+                    mod_id,
+                    CompileError::new(decl.span, format!("duplicate parameter '{pname}'")),
                 ));
             }
             let pid = VarId(fn_ctx.locals.len());
@@ -809,6 +849,7 @@ impl<'ast> Checker<'ast> {
                 is_move_param,
                 is_borrowed_ptr: false,
             });
+            fn_ctx.var_decl_spans.insert(pid, decl.span);
             fn_ctx.local_scopes[0].insert(
                 pname.clone(),
                 VarEntry {
@@ -817,6 +858,7 @@ impl<'ast> Checker<'ast> {
                     is_var,
                     is_global: false,
                     is_move_param,
+                    decl_span: decl.span,
                 },
             );
             fn_ctx.register_param_borrows(pid, *pty);
@@ -824,14 +866,19 @@ impl<'ast> Checker<'ast> {
             param_ids.push(pid);
         }
 
-        let typed_body = fn_ctx.check_block(&decl.body)?;
+        let typed_body = fn_ctx
+            .check_block(&decl.body)
+            .map_err(|e| fn_ctx.checker.attach_mod_err(mod_id, e))?;
         let always_returns = !fn_ctx.reachable;
         if sig.return_type != Type::Unit && !always_returns {
-            return Err(CompileError::new(
-                decl.span,
-                format!(
-                    "function '{}' must explicitly `return` on all control-flow paths",
-                    decl.name
+            return Err(self.attach_mod_err(
+                mod_id,
+                CompileError::new(
+                    decl.span,
+                    format!(
+                        "function '{}' must explicitly `return` on all control-flow paths",
+                        decl.name
+                    ),
                 ),
             ));
         }
@@ -847,6 +894,10 @@ impl<'ast> Checker<'ast> {
             locals,
             body: typed_body,
             span: decl.span,
+            source_file: self
+                .module_sources
+                .get(scope.mod_id)
+                .map(|(p, _)| p.clone()),
         });
         Ok(())
     }

@@ -86,6 +86,7 @@ impl<'ast> Checker<'ast> {
                 stmts: vec![TypedStmt::Return { value: Some(value) }],
             },
             span,
+            source_file: None,
         }));
         self.method_targets.insert(id, ty);
         self.impls.builtin_display.insert(ty);

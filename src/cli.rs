@@ -14,7 +14,7 @@ use crate::vm::{ExecState, Fault, FaultDetail, ScheduleMode, Vm};
 
 const HELP: &str = "\
 Usage:
-  btvm run <input.tef> [--schedule <round-robin|parallel>] [--dir <path>]... [--ro-dir <path>]... [--memory <address>:<length>]... [-- <prog_args>...]
+  btvm run <input.tef> [--schedule <round-robin|parallel>] [--profile] [--dir <path>]... [--ro-dir <path>]... [--memory <address>:<length>]... [-- <prog_args>...]
   btvm --help
 ";
 
@@ -26,6 +26,7 @@ struct Options {
     input: PathBuf,
     memory: Vec<(i128, usize)>,
     schedule: ScheduleMode,
+    profile: bool,
     dirs: Vec<(PathBuf, bool)>,
     prog_args: Vec<String>,
 }
@@ -56,6 +57,7 @@ impl Command {
         let mut input = None;
         let mut memory = Vec::new();
         let mut schedule = None;
+        let mut profile = false;
         let mut dirs = Vec::new();
         let mut prog_args = Vec::new();
         while let Some(arg) = args.next() {
@@ -97,6 +99,7 @@ impl Command {
                         _ => return Err("--schedule requires <round-robin|parallel>".into()),
                     });
                 }
+                Some("--profile") => profile = true,
                 _ if looks_like_option(&arg) => {
                     return Err(format!("unknown option '{}'", arg.to_string_lossy()));
                 }
@@ -109,6 +112,7 @@ impl Command {
             input,
             memory,
             schedule: schedule.unwrap_or_default(),
+            profile,
             dirs,
             prog_args,
         })
@@ -126,6 +130,7 @@ impl Command {
             input,
             memory,
             schedule,
+            profile,
             dirs,
             prog_args,
         } = options;
@@ -153,6 +158,9 @@ impl Command {
                 };
                 let mut vm = Vm::load_with_host(&program, Box::new(host))?;
                 vm.set_schedule_mode(schedule);
+                if profile {
+                    vm.enable_profiling(true);
+                }
                 let state = vm.run();
                 if !live_stdio {
                     out.write_all(&guest_out.0.lock().unwrap())?;
@@ -177,6 +185,9 @@ impl Command {
                             memory_failed = true;
                         }
                     }
+                }
+                if let Some(prof) = vm.profile() {
+                    write_profile(err, &vm, prof)?;
                 }
                 if let Some(code) = vm.exit_code() {
                     if code == 0 {
@@ -216,6 +227,36 @@ fn write_diagnostics(out: &mut dyn Write, vm: &Vm, state: ExecState) -> io::Resu
                 write_fault(out, fault)?;
             }
             writeln!(out)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_profile(
+    out: &mut dyn Write,
+    vm: &Vm,
+    prof: &crate::vm::ExecutionProfile,
+) -> io::Result<()> {
+    writeln!(
+        out,
+        "Profile: instructions={}, syscalls={}, controllers={}, schedule={:?}, parallel_batches={}, single_parallel_runs={}",
+        prof.total_instructions,
+        vm.syscalls_executed(),
+        vm.controllers().len(),
+        vm.schedule_mode(),
+        vm.parallel_batches_executed(),
+        vm.single_instruction_parallel_runs()
+    )?;
+    if prof.total_instructions > 0 {
+        writeln!(out, "Top opcodes:")?;
+        for (opcode, count) in prof.top_opcodes(10) {
+            let pct = (count as f64) * 100.0 / (prof.total_instructions as f64);
+            writeln!(out, "  {}: {count} ({pct:.1}%)", opcode.spec().mnemonic)?;
+        }
+        writeln!(out, "Top PCs:")?;
+        for (pc, count) in prof.top_pcs(10) {
+            let pct = (count as f64) * 100.0 / (prof.total_instructions as f64);
+            writeln!(out, "  PC {pc}: {count} ({pct:.1}%)")?;
         }
     }
     Ok(())
@@ -480,7 +521,9 @@ mod tests {
         for args in [vec!["--help"], vec!["run", "any.tef", "--help"]] {
             let (status, out, err) = invoke(args);
             assert_eq!(status, 0, "{err}");
-            assert!(out.contains("btvm run") && out.contains("--memory"));
+            assert!(
+                out.contains("btvm run") && out.contains("--memory") && out.contains("--profile")
+            );
             assert!(!out.contains("btvm assemble"));
         }
         for args in [
@@ -535,5 +578,47 @@ mod tests {
             assert!(out.contains("EXEC=-1 (Faulted)"), "{out}");
             assert!(out.contains(&format!("Fault={detail}")), "{out}");
         }
+    }
+
+    #[test]
+    fn run_with_profile_reports_counts_to_stderr_without_polluting_stdout() {
+        let directory = TempDir::new();
+        let tef_path = directory.0.join("prof.tef");
+        let bytes = tasm::assemble_to_bytes(
+            ".entry 0\n\
+             .segment code, 0, rx\n\
+             FILL.27 [req], 10, 1\n\
+             FILL.27 [req+27], 1, 1\n\
+             FILL.27 [req+54], msg, 1\n\
+             FILL.27 [req+81], 9, 1\n\
+             FILL.27 [req+108], 0, 1\n\
+             SYSCALL [req], [req]\n\
+             FILL.27 [req], 0, 1\n\
+             FILL.27 [req+27], 0, 1\n\
+             SYSCALL [req], [req]\n\
+             HALT\n\
+             .segment ro, 2000, r\n\
+             msg: .utf8 \"guest-ok\\n\"\n\
+             .segment data, 4000, rw\n\
+             req: .reserve 135\n",
+        )
+        .unwrap();
+        fs::write(&tef_path, bytes).unwrap();
+
+        let (status, out, err) = invoke([
+            "run".as_ref(),
+            tef_path.as_os_str(),
+            "--schedule".as_ref(),
+            "parallel".as_ref(),
+            "--profile".as_ref(),
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(out, "guest-ok\n");
+        assert!(err.contains("Profile: instructions=9,"), "{err}");
+        assert!(err.contains("syscalls=2,"), "{err}");
+        assert!(err.contains("Top opcodes:"), "{err}");
+        assert!(err.contains("FILL: 7"), "{err}");
+        assert!(err.contains("SYSCALL: 2"), "{err}");
+        assert!(err.contains("Top PCs:"), "{err}");
     }
 }

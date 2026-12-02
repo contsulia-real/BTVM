@@ -45,6 +45,7 @@ struct VarEntry {
     is_var: bool,
     is_global: bool,
     is_move_param: bool,
+    decl_span: Span,
 }
 
 #[derive(Clone)]
@@ -69,6 +70,7 @@ struct ActiveBorrow {
     source: ActiveSource,
     exclusive: bool,
     reason: &'static str,
+    span: Span,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -400,6 +402,8 @@ pub fn check_program(program: &Program) -> Result<TypedProgram, CompileError> {
             id: ModuleId(0),
             path: Vec::new(),
             display_name: "<entry>".to_string(),
+            file_path: "<entry>".to_string(),
+            source: String::new(),
             program: program.clone(),
             imports: Vec::new(),
         }],
@@ -445,6 +449,7 @@ struct Checker<'ast> {
     pending_layout_lists: Vec<(ListId, Span)>,
     pending_layout_vecs: Vec<(VecId, Span)>,
     layout_state: HashMap<(bool, usize), VisitState>,
+    module_sources: Vec<(String, String)>,
 }
 
 struct FnChecker<'a, 'ast> {
@@ -467,21 +472,45 @@ struct FnChecker<'a, 'ast> {
     subst: SubstEnv,
     mono_depth: usize,
     local_func_cache: HashMap<(usize, usize), FuncId>,
+    var_decl_spans: HashMap<VarId, Span>,
+    move_spans: HashMap<VarId, Span>,
 }
 
 impl<'a, 'ast> FnChecker<'a, 'ast> {
+    fn attach_borrow_note(&self, err: CompileError, borrow: &ActiveBorrow) -> CompileError {
+        if borrow.span.line > 0 {
+            err.with_note(
+                borrow.span,
+                format!("previous borrow ({}) started here", borrow.reason),
+            )
+        } else {
+            err
+        }
+    }
+
+    fn attach_move_note(&self, err: CompileError, id: VarId, name: &str) -> CompileError {
+        if let Some(&move_span) = self.move_spans.get(&id) {
+            err.with_note(move_span, format!("value '{name}' was moved here"))
+        } else {
+            err
+        }
+    }
+
     fn check_shared_borrow(&self, path: &PlacePath, span: Span) -> Result<(), CompileError> {
         self.check_live_view_borrows(path, false, span, "read")?;
         self.record_global_access(path, false, span);
         for b in &self.active_borrows {
             if b.exclusive && matches!(&b.source, ActiveSource::Place(p) if paths_overlap(p, path))
             {
-                return Err(CompileError::new(
-                    span,
-                    format!(
-                        "cannot read place while it is exclusively borrowed by {}",
-                        b.reason
+                return Err(self.attach_borrow_note(
+                    CompileError::new(
+                        span,
+                        format!(
+                            "cannot read place while it is exclusively borrowed by {}",
+                            b.reason
+                        ),
                     ),
+                    b,
                 ));
             }
         }
@@ -498,9 +527,12 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         self.record_global_access(path, true, span);
         for b in &self.active_borrows {
             if matches!(&b.source, ActiveSource::Place(p) if paths_overlap(p, path)) {
-                return Err(CompileError::new(
-                    span,
-                    format!("cannot {action} place while it is borrowed by {}", b.reason),
+                return Err(self.attach_borrow_note(
+                    CompileError::new(
+                        span,
+                        format!("cannot {action} place while it is borrowed by {}", b.reason),
+                    ),
+                    b,
                 ));
             }
         }
@@ -525,6 +557,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 source: ActiveSource::Place(p),
                 exclusive,
                 reason,
+                span,
             });
             true
         } else {
@@ -633,7 +666,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
             _ => {}
         }
         let mut out = Vec::new();
-        for tk in keys {
+        for &tk in &keys {
             if let Some(binding) = self
                 .scope
                 .visible_generic_exts
@@ -642,6 +675,24 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 let geid = binding.resolve(span)?;
                 if !out.contains(&geid) {
                     out.push(geid);
+                }
+            }
+        }
+        if out.is_empty() {
+            if let Type::Enum(eid) = recv_ty {
+                if let Some((geid, _)) = self.checker.types.enum_origin(eid) {
+                    let owner_mod = self.checker.types.enums[eid.0].owner_mod;
+                    if let Some(owner_scope) = self.all_scopes.get(owner_mod) {
+                        if let Some(binding) = owner_scope.export_generic_exts.get(&(
+                            ExtTargetKey::GenericEnum(GenericEnumId(geid)),
+                            method.to_string(),
+                        )) {
+                            let geid = binding.resolve(span)?;
+                            if !out.contains(&geid) {
+                                out.push(geid);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -860,6 +911,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                                 source: ActiveSource::Place(path),
                                 exclusive: false,
                                 reason: "mutable call argument",
+                                span: recv_ast.span,
                             });
                         }
                     }
@@ -889,6 +941,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                                     source: ActiveSource::Place(path.clone()),
                                     exclusive: false,
                                     reason: "borrowed call argument",
+                                    span: recv_ast.span,
                                 });
                             }
                             arg_paths.push((0, false, path));
@@ -933,6 +986,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                                 source: ActiveSource::Place(path),
                                 exclusive: false,
                                 reason: "mutable call argument",
+                                span: arg.span,
                             });
                         }
                         self.hold_expr_borrows(&typed);
@@ -985,6 +1039,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                                     source: ActiveSource::Place(path.clone()),
                                     exclusive: false,
                                     reason: "borrowed call argument",
+                                    span: arg.span,
                                 });
                             }
                             arg_paths.push((idx + arg_offset, false, path));

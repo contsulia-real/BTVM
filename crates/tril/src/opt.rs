@@ -446,6 +446,7 @@ fn update_const_copy_state(
             invalidate_local(*id, consts, copies, ranges);
             return;
         }
+        MirStmt::SourceLine(_) => return,
         _ => {}
     }
     invalidate_written_places(stmt, consts, copies, ranges);
@@ -670,7 +671,7 @@ fn optimize_block(
             out.push(stmt);
             continue;
         }
-        if matches!(stmt, MirStmt::LifetimeStart(_)) {
+        if matches!(stmt, MirStmt::LifetimeStart(_) | MirStmt::SourceLine(_)) {
             update_const_copy_state(&stmt, &mut consts, &mut copies, addr_taken, ranges);
             out.push(stmt);
             continue;
@@ -1280,7 +1281,7 @@ fn visit_stmt_places(stmt: &MirStmt, mut visit: impl FnMut(Place, bool)) {
                 visit(*d, true);
             }
         }
-        MirStmt::LifetimeStart(_) => {}
+        MirStmt::LifetimeStart(_) | MirStmt::SourceLine(_) => {}
     }
 }
 
@@ -1474,6 +1475,8 @@ mod tests {
                     term: MirTerm::Return,
                 },
             ],
+            source_file: None,
+            source_line: 0,
         };
         optimize_func(&mut func, &types);
         assert_eq!(func.blocks.len(), 1);
@@ -1551,6 +1554,8 @@ mod tests {
                     term: MirTerm::Return,
                 },
             ],
+            source_file: None,
+            source_line: 0,
         };
         optimize_func(&mut func, &types);
         assert!(func.blocks[0].stmts.iter().any(|s| {

@@ -198,6 +198,8 @@ pub struct MirFunc {
     pub locals: Vec<MirLocal>,
     pub locals_trits: i64,
     pub blocks: Vec<BasicBlock>,
+    pub source_file: Option<String>,
+    pub source_line: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -253,6 +255,7 @@ pub enum MirStmt {
         stride_trits: u32,
     },
     LifetimeStart(LocalId),
+    SourceLine(u32),
     AddrOf {
         dst: Place,
         src: Place,

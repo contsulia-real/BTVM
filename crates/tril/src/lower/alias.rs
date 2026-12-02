@@ -931,6 +931,7 @@ pub(super) fn pack_temp_slots(
                     defs.push(lid.0);
                 }
             }
+            MirStmt::SourceLine(_) => {}
             MirStmt::AddrOf { dst, src } => {
                 add_read(*src, &mut uses);
                 add_write(*dst, false, &mut uses, &mut defs);

@@ -1,0 +1,199 @@
+pub I27_MAX: i27 = 3812798742493
+pub I27_MIN: i27 = -3812798742493
+
+pub PI: f54 = 3.14159265358979323846
+pub TAU: f54 = 6.28318530717958647692
+pub E: f54 = 2.71828182845904523536
+
+pub func abs(x: i27) -> i27 {
+    if x < 0 {
+        return -x
+    }
+    return x
+}
+
+pub func min(a: i27, b: i27) -> i27 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+pub func max(a: i27, b: i27) -> i27 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+pub func clamp(x: i27, lo: i27, hi: i27) -> i27 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+pub func sign(x: i27) -> trit {
+    if x < 0 {
+        return 0t-
+    }
+    if x > 0 {
+        return 0t+
+    }
+    return 0t0
+}
+
+pub func pow(base: i27, exp: i27) -> i27 {
+    if exp < 0 {
+        return 0
+    }
+    var result: i27 = 1
+    var b = base
+    var e = exp
+    while e > 0 {
+        if (e % 2) != 0 {
+            result *= b
+        }
+        e /= 2
+        if e > 0 {
+            b *= b
+        }
+    }
+    return result
+}
+
+pub func gcd(a: i27, b: i27) -> i27 {
+    var x = abs(a)
+    var y = abs(b)
+    while y != 0 {
+        val r = x % y
+        x = y
+        y = r
+    }
+    return x
+}
+
+pub func lcm(a: i27, b: i27) -> i27 {
+    if a == 0 or b == 0 {
+        return 0
+    }
+    val ax = abs(a)
+    val ay = abs(b)
+    return (ax / gcd(ax, ay)) * ay
+}
+
+pub func abs_f54(x: f54) -> f54 {
+    var out: f54 = 0.0
+    unsafe { asm { FABS.54 [out], [x], 1 } }
+    return out
+}
+
+pub func abs_f27(x: f27) -> f27 {
+    var out: f27 = 0.0
+    unsafe { asm { FABS.27 [out], [x], 1 } }
+    return out
+}
+
+pub func sqrt_f54(x: f54) -> f54 {
+    var out: f54 = 0.0
+    unsafe { asm { FSQRT.54 [out], [x], 1 } }
+    return out
+}
+
+pub func sqrt_f27(x: f27) -> f27 {
+    var out: f27 = 0.0
+    unsafe { asm { FSQRT.27 [out], [x], 1 } }
+    return out
+}
+
+pub func fclass_f54(x: f54) -> i3 {
+    var out: i3 = 0
+    unsafe { asm { FCLASS.54 [out], [x], 1 } }
+    return out
+}
+
+pub func fclass_f27(x: f27) -> i3 {
+    var out: i3 = 0
+    unsafe { asm { FCLASS.27 [out], [x], 1 } }
+    return out
+}
+
+pub func is_nan_f54(x: f54) -> bool {
+    return fclass_f54(x) == 4
+}
+
+pub func is_inf_f54(x: f54) -> bool {
+    val c = fclass_f54(x)
+    return c == 3 or c == -3
+}
+
+pub func is_finite_f54(x: f54) -> bool {
+    val c = fclass_f54(x)
+    return c >= -2 and c <= 2
+}
+
+pub func min_f54(a: f54, b: f54) -> f54 {
+    if is_nan_f54(a) {
+        return b
+    }
+    if is_nan_f54(b) {
+        return a
+    }
+    if a < b {
+        return a
+    }
+    return b
+}
+
+pub func max_f54(a: f54, b: f54) -> f54 {
+    if is_nan_f54(a) {
+        return b
+    }
+    if is_nan_f54(b) {
+        return a
+    }
+    if a > b {
+        return a
+    }
+    return b
+}
+
+pub func clamp_f54(x: f54, lo: f54, hi: f54) -> f54 {
+    if is_nan_f54(x) {
+        return x
+    }
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+pub func floor_f54(x: f54) -> f54 {
+    if !is_finite_f54(x) or abs_f54(x) >= 3812798742493.0 {
+        return x
+    }
+    val trunc = x to i27
+    val tf = trunc as f54
+    if x < 0.0 and tf != x {
+        return tf - 1.0
+    }
+    return tf
+}
+
+pub func ceil_f54(x: f54) -> f54 {
+    if !is_finite_f54(x) or abs_f54(x) >= 3812798742493.0 {
+        return x
+    }
+    val trunc = x to i27
+    val tf = trunc as f54
+    if x > 0.0 and tf != x {
+        return tf + 1.0
+    }
+    return tf
+}

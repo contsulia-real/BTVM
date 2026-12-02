@@ -2,6 +2,25 @@
 
 use super::*;
 
+fn typed_stmt_line(stmt: &TypedStmt) -> u32 {
+    let line = match stmt {
+        TypedStmt::Assign { value, .. }
+        | TypedStmt::CompoundAssign { value, .. }
+        | TypedStmt::Expr(value)
+        | TypedStmt::Return { value: Some(value) } => value.span.line,
+        TypedStmt::If { cond, .. } | TypedStmt::While { cond, .. } => cond.span.line,
+        TypedStmt::For { iter, .. } => iter.span.line,
+        TypedStmt::Match { scrutinee, .. } => scrutinee.span.line,
+        TypedStmt::Unsafe(_)
+        | TypedStmt::Asm { .. }
+        | TypedStmt::Loop { .. }
+        | TypedStmt::Break
+        | TypedStmt::Continue
+        | TypedStmt::Return { value: None } => 0,
+    };
+    u32::try_from(line).unwrap_or(0)
+}
+
 impl<'a> LowerCtx<'a> {
     pub(super) fn lower_block(&mut self, block: &TypedBlock) {
         self.push_lexical_scope(&block.owned_locals);
@@ -15,6 +34,11 @@ impl<'a> LowerCtx<'a> {
     }
 
     pub(super) fn lower_stmt(&mut self, stmt: &TypedStmt) {
+        let line = typed_stmt_line(stmt);
+        if line > 0 && line != self.last_source_line {
+            self.last_source_line = line;
+            self.emit(MirStmt::SourceLine(line));
+        }
         match stmt {
             TypedStmt::Unsafe(block) => {
                 self.lower_block(block);

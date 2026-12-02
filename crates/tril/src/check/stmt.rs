@@ -122,6 +122,8 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     subst: self.subst.clone(),
                     mono_depth: self.mono_depth,
                     local_func_cache: HashMap::new(),
+                    var_decl_spans: HashMap::new(),
+                    move_spans: HashMap::new(),
                 };
                 let mut param_ids = Vec::new();
                 for (pmode, pname, pty) in &sig.params {
@@ -149,6 +151,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         is_move_param,
                         is_borrowed_ptr: false,
                     });
+                    nested.var_decl_spans.insert(pid, decl.span);
                     nested.local_scopes[0].insert(
                         pname.clone(),
                         VarEntry {
@@ -157,6 +160,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                             is_var,
                             is_global: false,
                             is_move_param,
+                            decl_span: decl.span,
                         },
                     );
                     nested.register_param_borrows(pid, *pty);
@@ -184,6 +188,11 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     locals: nested.locals,
                     body,
                     span: decl.span,
+                    source_file: self
+                        .checker
+                        .module_sources
+                        .get(self.scope.mod_id)
+                        .map(|(p, _)| p.clone()),
                 });
             }
         }
@@ -468,10 +477,19 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
             }
             Stmt::Binding(bind) => {
                 if self.name_in_current_scope(&bind.name) {
-                    return Err(CompileError::new(
+                    let mut err = CompileError::new(
                         bind.span,
                         format!("duplicate declaration '{}'", bind.name),
-                    ));
+                    );
+                    if let Some(prev) = self.local_scopes.last().and_then(|s| s.get(&bind.name)) {
+                        if prev.decl_span.line > 0 {
+                            err = err.with_note(
+                                prev.decl_span,
+                                format!("previous declaration of '{}' here", bind.name),
+                            );
+                        }
+                    }
+                    return Err(err);
                 }
                 let explicit_ty = match &bind.ty {
                     Some(tr) => Some(resolve_type(
@@ -499,6 +517,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         let id = self.alloc_local(bind, t);
                         if self.reachable {
                             self.init.mark_init(id);
+                            self.move_spans.remove(&id);
                         }
                         out.push(TypedStmt::Assign {
                             target: TypedPlace {
@@ -524,6 +543,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         let id = self.alloc_local(bind, t);
                         if self.reachable {
                             self.init.mark_init(id);
+                            self.move_spans.remove(&id);
                         }
                         out.push(TypedStmt::Assign {
                             target: TypedPlace {
@@ -659,6 +679,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                                         ));
                                     }
                                     self.init.mark_init(id);
+                                    self.move_spans.remove(&id);
                                 }
                                 Ok(vec![TypedStmt::Assign {
                                     target: place,
@@ -874,6 +895,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 self.expr_borrows
                     .var_scope_depth
                     .insert(var_id, self.local_scopes.len() + 1);
+                self.var_decl_spans.insert(var_id, *span);
                 let mut entry_init = self.init.clone();
                 let entry_reach = self.reachable;
                 let saved_locals = self.locals.len();
@@ -904,6 +926,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                             is_var: *is_var,
                             is_global: false,
                             is_move_param: false,
+                            decl_span: *span,
                         },
                     );
 
@@ -1142,9 +1165,13 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                                         ));
                                     }
                                     if !self.init.must_live.contains(&entry.id) {
-                                        return Err(CompileError::new(
-                                            e.span,
-                                            format!("use of moved variable '{name}'"),
+                                        return Err(self.attach_move_note(
+                                            CompileError::new(
+                                                e.span,
+                                                format!("use of moved variable '{name}'"),
+                                            ),
+                                            entry.id,
+                                            name,
                                         ));
                                     }
                                     let path = PlacePath {
@@ -1154,6 +1181,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                                     self.check_exclusive_borrow(&path, e.span, "move")?;
                                     if self.reachable {
                                         self.init.mark_moved(entry.id);
+                                        self.move_spans.insert(entry.id, e.span);
                                     }
                                     TypedExpr {
                                         kind: TypedExprKind::Move { id: entry.id },
@@ -1422,6 +1450,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         self.expr_borrows
             .var_scope_depth
             .insert(id, self.local_scopes.len());
+        self.var_decl_spans.insert(id, bind.span);
         self.locals.push(TypedVar {
             id,
             name: bind.name.clone(),
@@ -1439,6 +1468,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 is_var,
                 is_global: false,
                 is_move_param: false,
+                decl_span: bind.span,
             },
         );
         if self.checker.types.needs_drop(ty) {
@@ -1456,15 +1486,22 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         span: Span,
     ) -> Result<VarId, CompileError> {
         if self.name_in_current_scope(name) {
-            return Err(CompileError::new(
-                span,
-                format!("duplicate pattern binding '{name}'"),
-            ));
+            let mut err = CompileError::new(span, format!("duplicate pattern binding '{name}'"));
+            if let Some(prev) = self.local_scopes.last().and_then(|s| s.get(name)) {
+                if prev.decl_span.line > 0 {
+                    err = err.with_note(
+                        prev.decl_span,
+                        format!("previous declaration of '{name}' here"),
+                    );
+                }
+            }
+            return Err(err);
         }
         let id = VarId(self.locals.len());
         self.expr_borrows
             .var_scope_depth
             .insert(id, self.local_scopes.len());
+        self.var_decl_spans.insert(id, span);
         self.locals.push(TypedVar {
             id,
             name: name.to_string(),
@@ -1482,6 +1519,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 is_var: false,
                 is_global: false,
                 is_move_param: false,
+                decl_span: span,
             },
         );
         self.init.mark_init(id);

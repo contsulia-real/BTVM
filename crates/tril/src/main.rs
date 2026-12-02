@@ -160,12 +160,18 @@ where
 }
 
 fn report_compile_error(in_file: &Path, e: &tril::diag::CompileError, err: &mut dyn Write) {
-    if let Ok(source) = fs::read_to_string(in_file) {
-        let rendered = e.render_with_source(&in_file.display().to_string(), &source);
-        let _ = writeln!(err, "{rendered}");
-    } else {
-        let _ = writeln!(err, "compile error: {e}");
+    if e.file().is_some()
+        && e.source().is_some()
+        && e.related_errors()
+            .iter()
+            .all(|r| r.file().is_some() && r.source().is_some())
+    {
+        let _ = writeln!(err, "{}", e.render());
+        return;
     }
+    let src = fs::read_to_string(in_file).ok();
+    let rendered = e.render_with_fallback(&in_file.display().to_string(), src.as_deref());
+    let _ = writeln!(err, "{rendered}");
 }
 
 fn write_or_stdout(
@@ -191,9 +197,25 @@ fn write_or_stdout(
 }
 
 fn main() {
-    let mut stdout = std::io::stdout();
-    let mut stderr = std::io::stderr();
-    let code = run_args(env::args_os().skip(1), &mut stdout, &mut stderr);
+    let builder = std::thread::Builder::new()
+        .name("tric".into())
+        .stack_size(8 * 1024 * 1024);
+    let handle = builder.spawn(|| {
+        let mut stdout = std::io::stdout();
+        let mut stderr = std::io::stderr();
+        run_args(env::args_os().skip(1), &mut stdout, &mut stderr)
+    });
+    let code = match handle {
+        Ok(h) => match h.join() {
+            Ok(code) => code,
+            Err(_) => process::exit(101),
+        },
+        Err(_) => {
+            let mut stdout = std::io::stdout();
+            let mut stderr = std::io::stderr();
+            run_args(env::args_os().skip(1), &mut stdout, &mut stderr)
+        }
+    };
     process::exit(code);
 }
 

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use crate::core::{self, Trit, Width, H};
 use crate::host::{ClockId, Host, MemoryHost, OpenFlags, SeekWhence, SysError};
+use crate::isa::{Opcode, OPCODE_SPECS};
 use crate::memory::{AccessKind, Memory, MemoryError, Permissions};
 use crate::tcim::{self, Control, MemoryAccess};
 use crate::tef::{TefError, TefProgram};
@@ -137,6 +138,56 @@ impl Controller {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct ExecutionProfile {
+    pub total_instructions: u64,
+    pub opcode_counts: [u64; 61],
+    pub pc_counts: std::collections::HashMap<i64, u64>,
+}
+
+impl Default for ExecutionProfile {
+    fn default() -> Self {
+        Self {
+            total_instructions: 0,
+            opcode_counts: [0; 61],
+            pc_counts: std::collections::HashMap::new(),
+        }
+    }
+}
+
+impl ExecutionProfile {
+    pub fn record(&mut self, pc: i64, opcode: Opcode) {
+        self.total_instructions += 1;
+        self.opcode_counts[opcode as usize] += 1;
+        *self.pc_counts.entry(pc).or_insert(0) += 1;
+    }
+
+    pub fn top_opcodes(&self, limit: usize) -> Vec<(Opcode, u64)> {
+        let mut items: Vec<(Opcode, u64)> = OPCODE_SPECS
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, spec)| {
+                let count = self.opcode_counts[idx];
+                (count > 0).then_some((spec.opcode, count))
+            })
+            .collect();
+        items.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| (a.0 as usize).cmp(&(b.0 as usize)))
+        });
+        items.truncate(limit);
+        items
+    }
+
+    pub fn top_pcs(&self, limit: usize) -> Vec<(i64, u64)> {
+        let mut items: Vec<(i64, u64)> =
+            self.pc_counts.iter().map(|(&pc, &cnt)| (pc, cnt)).collect();
+        items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        items.truncate(limit);
+        items
+    }
+}
+
 pub struct Vm {
     memory: Arc<Memory>,
     host: Box<dyn Host>,
@@ -150,6 +201,7 @@ pub struct Vm {
     largest_batch: usize,
     exit_code: Option<i64>,
     syscalls_executed: u64,
+    profile: Option<ExecutionProfile>,
 }
 
 impl Vm {
@@ -185,6 +237,26 @@ impl Vm {
             largest_batch: 0,
             exit_code: None,
             syscalls_executed: 0,
+            profile: None,
+        }
+    }
+
+    pub fn enable_profiling(&mut self, enabled: bool) {
+        if enabled {
+            self.profile.get_or_insert_with(ExecutionProfile::default);
+        } else {
+            self.profile = None;
+        }
+    }
+
+    pub fn profile(&self) -> Option<&ExecutionProfile> {
+        self.profile.as_ref()
+    }
+
+    #[inline]
+    fn record_profile(&mut self, pc: i64, opcode: Opcode) {
+        if let Some(ref mut profile) = self.profile {
+            profile.record(pc, opcode);
         }
     }
 
@@ -725,6 +797,7 @@ impl Vm {
     fn execute_serial(&mut self, index: usize, plan: Result<tcim::Plan, Fault>) {
         let writes_exec = plan.as_ref().is_ok_and(|p| p.writes_exec_region);
         let control = plan.map(|plan| {
+            self.record_profile(plan.pc, plan.opcode);
             plan.commit(MemoryAccess::Exclusive(Self::exclusive(&mut self.memory)));
             plan.control
         });
@@ -777,6 +850,7 @@ impl Vm {
         if batch.len() == 1 {
             let (index, plan) = batch.pop().unwrap();
             if plan.commit_sharded(&mut self.memory, &mut self.pool) {
+                self.record_profile(plan.pc, plan.opcode);
                 self.single_runs += 1;
                 if plan.writes_exec_region {
                     Self::exclusive(&mut self.memory).bump_code_epoch();
@@ -787,6 +861,9 @@ impl Vm {
                 self.execute_serial(index, Ok(plan));
             }
             return;
+        }
+        for (_, plan) in &batch {
+            self.record_profile(plan.pc, plan.opcode);
         }
         let batch = Arc::new(batch);
         let tasks = (0..batch.len())
@@ -1554,5 +1631,102 @@ mod tests {
             vm.inspect_memory(i128::from(H), 2),
             Err(MemoryError::AddressOverflow(i128::from(H) + 1))
         );
+    }
+
+    #[test]
+    fn enable_profiling_tracks_exact_counts_in_round_robin_and_parallel_modes() {
+        let child_pc = 120_000i64;
+        let parent_code = [
+            code(
+                SPAWN,
+                Width::W27,
+                vec![
+                    Addr(Absolute9(0)),
+                    Target(TargetDesc::Addr(Absolute27(child_pc))),
+                    Addr(Absolute9(27)),
+                ],
+            ),
+            code(
+                FILL,
+                Width::W1,
+                vec![
+                    Addr(Absolute9(100)),
+                    Immediate(1),
+                    Quantity(QtyDesc::Imm9(1)),
+                ],
+            ),
+            code(
+                JOIN,
+                Width::W27,
+                vec![Addr(Absolute9(54)), Addr(Absolute9(0))],
+            ),
+            code(
+                FILL,
+                Width::W1,
+                vec![
+                    Addr(Absolute27(200_000)),
+                    Immediate(1),
+                    Quantity(QtyDesc::Imm27(2 * BANK_SIZE + 1)),
+                ],
+            ),
+            system(HALT),
+        ]
+        .concat();
+        let child_code = [
+            code(
+                FILL,
+                Width::W1,
+                vec![
+                    Addr(Absolute27(150_000)),
+                    Immediate(1),
+                    Quantity(QtyDesc::Imm9(1)),
+                ],
+            ),
+            system(HALT),
+        ]
+        .concat();
+
+        let make_vm = |mode| {
+            let mut memory = Memory::new();
+            load(&mut memory, 0, 200, RW, &[0; 200]);
+            load(&mut memory, 150_000, 100, RW, &[0; 100]);
+            memory
+                .map_region(200_000, 2 * BANK_SIZE + 1, RW, true)
+                .unwrap();
+            load(&mut memory, PC, parent_code.len() as i64, X, &parent_code);
+            load(
+                &mut memory,
+                child_pc,
+                child_code.len() as i64,
+                X,
+                &child_code,
+            );
+            Vm::with_schedule_mode(memory, PC, mode)
+        };
+
+        let mut vm_off = make_vm(ScheduleMode::RoundRobin);
+        assert!(vm_off.profile().is_none());
+        assert_eq!(vm_off.run(), ExecState::Halted);
+        assert!(vm_off.profile().is_none());
+
+        for mode in [ScheduleMode::RoundRobin, ScheduleMode::BankParallel] {
+            let mut vm = make_vm(mode);
+            vm.enable_profiling(true);
+            assert_eq!(vm.run(), ExecState::Halted);
+            let prof = vm.profile().expect("profiling enabled");
+            assert_eq!(prof.total_instructions, 7);
+            assert_eq!(prof.opcode_counts[FILL as usize], 3);
+            assert_eq!(prof.opcode_counts[HALT as usize], 2);
+            assert_eq!(prof.opcode_counts[SPAWN as usize], 1);
+            assert_eq!(prof.opcode_counts[JOIN as usize], 1);
+            assert_eq!(prof.top_opcodes(2), vec![(FILL, 3), (HALT, 2)]);
+            assert_eq!(prof.top_pcs(1)[0].1, 1);
+            if mode == ScheduleMode::BankParallel {
+                assert!(vm.parallel_batches_executed() >= 1);
+                assert!(vm.single_instruction_parallel_runs() >= 1);
+            }
+            vm.enable_profiling(false);
+            assert!(vm.profile().is_none());
+        }
     }
 }

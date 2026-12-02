@@ -1,0 +1,488 @@
+use std.option.Option
+
+func hash_string(s: string) -> i27 {
+    var h: i27 = 2166136261
+    var i: i27 = 0
+    val n = s.len
+    while i < n {
+        val b = (s.byte_at(i)) as i27
+        h = (h * 16777619) + b + 31
+        i += 1
+    }
+    return h
+}
+
+func hash_i27(k: i27) -> i27 {
+    var h = k * 2654435761 + 1315423911
+    h = h + (h / 65536) * 19683
+    return h
+}
+
+func bucket_for(hash: i27, cap: i27) -> i27 {
+    var idx = hash % cap
+    if idx < 0 {
+        idx = -idx
+    }
+    return idx
+}
+
+pub struct StringMap<V> {
+    var key_list: list<string>
+    var val_list: list<V>
+    var buckets: list<i27>
+    var used_slots: i27
+
+    pub func new() -> StringMap<V> {
+        return StringMap<V> {
+            key_list: list<string>.new(),
+            val_list: list<V>.new(),
+            buckets: list<i27>.new(),
+            used_slots: 0
+        }
+    }
+
+    pub func len(self) -> i27 {
+        return self.key_list.len
+    }
+
+    pub func is_empty(self) -> bool {
+        return self.key_list.len == 0
+    }
+
+    func probe_slot(self, key: string) -> i27 {
+        val cap = self.buckets.len
+        if cap == 0 {
+            return -1
+        }
+        var slot = bucket_for(hash_string(key), cap)
+        var probes: i27 = 0
+        while probes < cap {
+            val state = self.buckets[slot]
+            if state == -1 {
+                return -1
+            }
+            if state >= 0 and self.key_list[state] == key {
+                return slot
+            }
+            slot = (slot + 1) % cap
+            probes += 1
+        }
+        return -1
+    }
+
+    func rebuild_buckets(var self, new_cap: i27) -> Result<unit, Error> {
+        var next_buckets: list<i27> = list<i27>.with_capacity(new_cap)?
+        var i: i27 = 0
+        while i < new_cap {
+            next_buckets.try_push(-1)?
+            i += 1
+        }
+        val n = self.key_list.len
+        var k_idx: i27 = 0
+        while k_idx < n {
+            var slot = bucket_for(hash_string(self.key_list[k_idx]), new_cap)
+            while next_buckets[slot] != -1 {
+                slot = (slot + 1) % new_cap
+            }
+            next_buckets[slot] = k_idx
+            k_idx += 1
+        }
+        self.buckets = next_buckets
+        self.used_slots = n
+        return Ok
+    }
+
+    pub func contains(self, key: string) -> bool {
+        return self.probe_slot(key) >= 0
+    }
+
+    pub func insert(var self, move key: string, move value: V) -> Result<bool, Error> {
+        if self.buckets.len == 0 {
+            self.rebuild_buckets(16)?
+        }
+        val cap0 = self.buckets.len
+        var slot = bucket_for(hash_string(key), cap0)
+        var first_tombstone: i27 = -1
+        var probes: i27 = 0
+        while probes < cap0 {
+            val state = self.buckets[slot]
+            if state == -1 {
+                break
+            }
+            if state == -2 {
+                if first_tombstone == -1 {
+                    first_tombstone = slot
+                }
+            } else if self.key_list[state] == key {
+                self.val_list[state] = value
+                return Ok(false)
+            }
+            slot = (slot + 1) % cap0
+            probes += 1
+        }
+
+        if (self.used_slots + 1) * 10 > cap0 * 7 {
+            val next_cap = if self.key_list.len * 2 >= cap0 { cap0 * 2 } else { cap0 }
+            self.rebuild_buckets(next_cap)?
+            val cap1 = self.buckets.len
+            var s1 = bucket_for(hash_string(key), cap1)
+            while self.buckets[s1] >= 0 {
+                s1 = (s1 + 1) % cap1
+            }
+            val new_idx = self.key_list.len
+            self.key_list.try_push(key)?
+            self.val_list.try_push(value)?
+            self.buckets[s1] = new_idx
+            self.used_slots += 1
+            return Ok(true)
+        }
+
+        val target_slot = if first_tombstone >= 0 { first_tombstone } else { slot }
+        val was_empty = self.buckets[target_slot] == -1
+        val new_idx = self.key_list.len
+        self.key_list.try_push(key)?
+        self.val_list.try_push(value)?
+        self.buckets[target_slot] = new_idx
+        if was_empty {
+            self.used_slots += 1
+        }
+        return Ok(true)
+    }
+
+    pub func remove(var self, key: string) -> bool {
+        val slot = self.probe_slot(key)
+        if slot < 0 {
+            return false
+        }
+        val idx = self.buckets[slot]
+        self.buckets[slot] = -2
+        val last_idx = self.key_list.len - 1
+        if idx == last_idx {
+            match self.key_list.pop() { Ok(_k) -> {}, Err(_e) -> {} }
+            match self.val_list.pop() { Ok(_v) -> {}, Err(_e) -> {} }
+            return true
+        }
+        val moved_slot = self.probe_slot(self.key_list[last_idx])
+        if moved_slot >= 0 {
+            self.buckets[moved_slot] = idx
+        }
+        match self.key_list.pop() {
+            Ok(last_k) -> { self.key_list[idx] = last_k }
+            Err(_e) -> {}
+        }
+        match self.val_list.pop() {
+            Ok(last_v) -> { self.val_list[idx] = last_v }
+            Err(_e) -> {}
+        }
+        return true
+    }
+
+    pub func clear(var self) -> unit {
+        self.key_list.clear
+        self.val_list.clear
+        self.buckets.clear
+        self.used_slots = 0
+    }
+
+    pub func keys(self) -> Result<list<string>, Error> {
+        val n = self.key_list.len
+        var out: list<string> = list<string>.with_capacity(n)?
+        var i: i27 = 0
+        while i < n {
+            out.try_push(self.key_list[i].clone)?
+            i += 1
+        }
+        return Ok(out)
+    }
+
+    pub func get(self, key: string) -> Option<V> {
+        val slot = self.probe_slot(key)
+        if slot < 0 {
+            return Option<V>.None
+        }
+        val idx = self.buckets[slot]
+        return Option<V>.Some(self.val_list[idx])
+    }
+
+    pub func get_or(self, key: string, default: V) -> V {
+        val slot = self.probe_slot(key)
+        if slot < 0 {
+            return default
+        }
+        val idx = self.buckets[slot]
+        return self.val_list[idx]
+    }
+}
+
+pub func get_string(map: StringMap<string>, key: string) -> Option<string> {
+    val slot = map.probe_slot(key)
+    if slot < 0 {
+        return Option<string>.None
+    }
+    val idx = map.buckets[slot]
+    return Option<string>.Some(map.val_list[idx].clone)
+}
+
+pub struct IntMap<V> {
+    var key_list: list<i27>
+    var val_list: list<V>
+    var buckets: list<i27>
+    var used_slots: i27
+
+    pub func new() -> IntMap<V> {
+        return IntMap<V> {
+            key_list: list<i27>.new(),
+            val_list: list<V>.new(),
+            buckets: list<i27>.new(),
+            used_slots: 0
+        }
+    }
+
+    pub func len(self) -> i27 {
+        return self.key_list.len
+    }
+
+    pub func is_empty(self) -> bool {
+        return self.key_list.len == 0
+    }
+
+    func probe_slot(self, key: i27) -> i27 {
+        val cap = self.buckets.len
+        if cap == 0 {
+            return -1
+        }
+        var slot = bucket_for(hash_i27(key), cap)
+        var probes: i27 = 0
+        while probes < cap {
+            val state = self.buckets[slot]
+            if state == -1 {
+                return -1
+            }
+            if state >= 0 and self.key_list[state] == key {
+                return slot
+            }
+            slot = (slot + 1) % cap
+            probes += 1
+        }
+        return -1
+    }
+
+    func rebuild_buckets(var self, new_cap: i27) -> Result<unit, Error> {
+        var next_buckets: list<i27> = list<i27>.with_capacity(new_cap)?
+        var i: i27 = 0
+        while i < new_cap {
+            next_buckets.try_push(-1)?
+            i += 1
+        }
+        val n = self.key_list.len
+        var k_idx: i27 = 0
+        while k_idx < n {
+            var slot = bucket_for(hash_i27(self.key_list[k_idx]), new_cap)
+            while next_buckets[slot] != -1 {
+                slot = (slot + 1) % new_cap
+            }
+            next_buckets[slot] = k_idx
+            k_idx += 1
+        }
+        self.buckets = next_buckets
+        self.used_slots = n
+        return Ok
+    }
+
+    pub func contains(self, key: i27) -> bool {
+        return self.probe_slot(key) >= 0
+    }
+
+    pub func insert(var self, key: i27, move value: V) -> Result<bool, Error> {
+        if self.buckets.len == 0 {
+            self.rebuild_buckets(16)?
+        }
+        val cap0 = self.buckets.len
+        var slot = bucket_for(hash_i27(key), cap0)
+        var first_tombstone: i27 = -1
+        var probes: i27 = 0
+        while probes < cap0 {
+            val state = self.buckets[slot]
+            if state == -1 {
+                break
+            }
+            if state == -2 {
+                if first_tombstone == -1 {
+                    first_tombstone = slot
+                }
+            } else if self.key_list[state] == key {
+                self.val_list[state] = value
+                return Ok(false)
+            }
+            slot = (slot + 1) % cap0
+            probes += 1
+        }
+
+        if (self.used_slots + 1) * 10 > cap0 * 7 {
+            val next_cap = if self.key_list.len * 2 >= cap0 { cap0 * 2 } else { cap0 }
+            self.rebuild_buckets(next_cap)?
+            val cap1 = self.buckets.len
+            var s1 = bucket_for(hash_i27(key), cap1)
+            while self.buckets[s1] >= 0 {
+                s1 = (s1 + 1) % cap1
+            }
+            val new_idx = self.key_list.len
+            self.key_list.try_push(key)?
+            self.val_list.try_push(value)?
+            self.buckets[s1] = new_idx
+            self.used_slots += 1
+            return Ok(true)
+        }
+
+        val target_slot = if first_tombstone >= 0 { first_tombstone } else { slot }
+        val was_empty = self.buckets[target_slot] == -1
+        val new_idx = self.key_list.len
+        self.key_list.try_push(key)?
+        self.val_list.try_push(value)?
+        self.buckets[target_slot] = new_idx
+        if was_empty {
+            self.used_slots += 1
+        }
+        return Ok(true)
+    }
+
+    pub func remove(var self, key: i27) -> bool {
+        val slot = self.probe_slot(key)
+        if slot < 0 {
+            return false
+        }
+        val idx = self.buckets[slot]
+        self.buckets[slot] = -2
+        val last_idx = self.key_list.len - 1
+        if idx == last_idx {
+            match self.key_list.pop() { Ok(_k) -> {}, Err(_e) -> {} }
+            match self.val_list.pop() { Ok(_v) -> {}, Err(_e) -> {} }
+            return true
+        }
+        val moved_slot = self.probe_slot(self.key_list[last_idx])
+        if moved_slot >= 0 {
+            self.buckets[moved_slot] = idx
+        }
+        match self.key_list.pop() {
+            Ok(last_k) -> { self.key_list[idx] = last_k }
+            Err(_e) -> {}
+        }
+        match self.val_list.pop() {
+            Ok(last_v) -> { self.val_list[idx] = last_v }
+            Err(_e) -> {}
+        }
+        return true
+    }
+
+    pub func clear(var self) -> unit {
+        self.key_list.clear
+        self.val_list.clear
+        self.buckets.clear
+        self.used_slots = 0
+    }
+
+    pub func keys(self) -> Result<list<i27>, Error> {
+        val n = self.key_list.len
+        var out: list<i27> = list<i27>.with_capacity(n)?
+        var i: i27 = 0
+        while i < n {
+            out.try_push(self.key_list[i])?
+            i += 1
+        }
+        return Ok(out)
+    }
+
+    pub func get(self, key: i27) -> Option<V> {
+        val slot = self.probe_slot(key)
+        if slot < 0 {
+            return Option<V>.None
+        }
+        val idx = self.buckets[slot]
+        return Option<V>.Some(self.val_list[idx])
+    }
+
+    pub func get_or(self, key: i27, default: V) -> V {
+        val slot = self.probe_slot(key)
+        if slot < 0 {
+            return default
+        }
+        val idx = self.buckets[slot]
+        return self.val_list[idx]
+    }
+}
+
+pub struct StringSet {
+    var inner: StringMap<bool>
+
+    pub func new() -> StringSet {
+        return StringSet {
+            inner: StringMap<bool>.new()
+        }
+    }
+
+    pub func len(self) -> i27 {
+        return self.inner.len
+    }
+
+    pub func is_empty(self) -> bool {
+        return self.inner.is_empty
+    }
+
+    pub func contains(self, key: string) -> bool {
+        return self.inner.contains(key)
+    }
+
+    pub func insert(var self, move key: string) -> Result<bool, Error> {
+        return self.inner.insert(key, true)
+    }
+
+    pub func remove(var self, key: string) -> bool {
+        return self.inner.remove(key)
+    }
+
+    pub func clear(var self) -> unit {
+        self.inner.clear
+    }
+
+    pub func values(self) -> Result<list<string>, Error> {
+        return self.inner.keys()
+    }
+}
+
+pub struct IntSet {
+    var inner: IntMap<bool>
+
+    pub func new() -> IntSet {
+        return IntSet {
+            inner: IntMap<bool>.new()
+        }
+    }
+
+    pub func len(self) -> i27 {
+        return self.inner.len
+    }
+
+    pub func is_empty(self) -> bool {
+        return self.inner.is_empty
+    }
+
+    pub func contains(self, key: i27) -> bool {
+        return self.inner.contains(key)
+    }
+
+    pub func insert(var self, key: i27) -> Result<bool, Error> {
+        return self.inner.insert(key, true)
+    }
+
+    pub func remove(var self, key: i27) -> bool {
+        return self.inner.remove(key)
+    }
+
+    pub func clear(var self) -> unit {
+        self.inner.clear
+    }
+
+    pub func values(self) -> Result<list<i27>, Error> {
+        return self.inner.keys()
+    }
+}

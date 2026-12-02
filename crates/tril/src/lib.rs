@@ -53,8 +53,9 @@ pub fn check_file(entry_path: &Path) -> Result<hir::TypedProgram, CompileError> 
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     let stem = entry_path.file_stem().and_then(|s| s.to_str());
+    let entry_file = entry_path.display().to_string();
     let fs_source = module::FsModuleSource { root_dir };
-    let graph = module::load_program(&entry_src, stem, &fs_source)?;
+    let graph = module::load_program_with_file(&entry_src, stem, &entry_file, &fs_source)?;
     check::check_loaded_graph(&graph)
 }
 

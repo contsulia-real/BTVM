@@ -1,0 +1,29 @@
+pub enum Option<T> {
+    Some(value: T)
+    None
+
+    pub func is_some(self) -> bool {
+        return match self {
+            Option.Some(_v) -> true
+            Option.None -> false
+        }
+    }
+
+    pub func is_none(self) -> bool {
+        return !self.is_some()
+    }
+
+    pub func unwrap_or(move self, move default: T) -> T {
+        match move self {
+            Option.Some(v) -> { return v }
+            Option.None -> { return default }
+        }
+    }
+
+    pub func ok_or(move self, err: Error) -> Result<T, Error> {
+        match move self {
+            Option.Some(v) -> { return Ok(v) }
+            Option.None -> { return Err(err) }
+        }
+    }
+}

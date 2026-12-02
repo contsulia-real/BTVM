@@ -41,6 +41,7 @@ pub(super) fn lower_list_drop_glue(
         terminated: false,
         loop_stack: Vec::new(),
         temp_counter: 0,
+        last_source_line: 0,
     };
 
     ctx.drop_list(Place::indirect_param(0, Type::List(lid)), lid);
@@ -58,6 +59,8 @@ pub(super) fn lower_list_drop_glue(
         locals: ctx.locals,
         locals_trits: ctx.locals_trits,
         blocks: ctx.blocks,
+        source_file: None,
+        source_line: 0,
     };
     pack_temp_slots(&mut mir_fn, types, &ctx.temp_locals, &ctx.addr_taken_temps);
     mir_fn

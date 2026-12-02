@@ -14,6 +14,11 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
     let from = builtin_from();
     let display = builtin_display();
     let mut checker = Checker::new();
+    checker.module_sources = graph
+        .modules
+        .iter()
+        .map(|m| (m.file_path.clone(), m.source.clone()))
+        .collect();
     let display_id = checker.new_iface(
         graph.entry_id,
         &display,
@@ -34,7 +39,16 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
     let mut struct_decls: Vec<(StructId, ModuleId, &StructDecl)> = Vec::new();
     let mut enum_decls: Vec<(EnumId, ModuleId, &EnumDecl)> = Vec::new();
 
-    for &mid in &graph.topo_order {
+    #[inline(never)]
+    fn pass0a_step<'a>(
+        mid: ModuleId,
+        graph: &'a LoadedGraph,
+        scopes: &mut [ModScope],
+        checker: &mut Checker<'a>,
+        struct_decls: &mut Vec<(StructId, ModuleId, &'a StructDecl)>,
+        enum_decls: &mut Vec<(EnumId, ModuleId, &'a EnumDecl)>,
+        display_id: IfaceId,
+    ) -> Result<(), CompileError> {
         let lmod = &graph.modules[mid.0];
         for item in &lmod.program.items {
             match item {
@@ -80,22 +94,27 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                         checker.pending_layout_structs.push((sid, decl.span));
                         struct_decls.push((sid, mid, decl));
                     } else {
-                        validate_generic_params(&decl.generics, &[], mid, &scopes, &mut checker)?;
-                        let mut seen_fields = HashSet::new();
+                        validate_generic_params(&decl.generics, &[], mid, scopes, checker)?;
+                        let mut seen_fields: HashMap<&str, Span> = HashMap::new();
                         for f in &decl.fields {
-                            if !seen_fields.insert(f.name.as_str()) {
+                            if let Some(&prev_span) = seen_fields.get(f.name.as_str()) {
                                 return Err(CompileError::new(
                                     f.span,
                                     format!(
                                         "duplicate field '{}' in struct '{}'",
                                         f.name, decl.name
                                     ),
+                                )
+                                .with_note(
+                                    prev_span,
+                                    format!("previous field '{}' declared here", f.name),
                                 ));
                             }
+                            seen_fields.insert(f.name.as_str(), f.span);
                         }
                         let mut seen_methods = HashSet::new();
                         for m in &decl.methods {
-                            if seen_fields.contains(m.name.as_str()) {
+                            if seen_fields.contains_key(m.name.as_str()) {
                                 return Err(CompileError::new(
                                     m.span,
                                     format!(
@@ -124,8 +143,8 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                                     &m.generics,
                                     &decl.generics,
                                     mid,
-                                    &scopes,
-                                    &mut checker,
+                                    scopes,
+                                    checker,
                                 )?;
                             }
                         }
@@ -212,19 +231,24 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                         checker.pending_layout_enums.push((eid, decl.span));
                         enum_decls.push((eid, mid, decl));
                     } else {
-                        validate_generic_params(&decl.generics, &[], mid, &scopes, &mut checker)?;
+                        validate_generic_params(&decl.generics, &[], mid, scopes, checker)?;
                         for vdecl in &decl.variants {
-                            let mut seen_vf = HashSet::new();
+                            let mut seen_vf: HashMap<&str, Span> = HashMap::new();
                             for f in &vdecl.fields {
-                                if !seen_vf.insert(f.name.as_str()) {
+                                if let Some(&prev_span) = seen_vf.get(f.name.as_str()) {
                                     return Err(CompileError::new(
                                         f.span,
                                         format!(
                                             "duplicate field '{}' in variant '{}.{}'",
                                             f.name, decl.name, vdecl.name
                                         ),
+                                    )
+                                    .with_note(
+                                        prev_span,
+                                        format!("previous field '{}' declared here", f.name),
                                     ));
                                 }
+                                seen_vf.insert(f.name.as_str(), f.span);
                             }
                         }
                         let geid = GenericEnumId(checker.generic_enums.len());
@@ -386,35 +410,56 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                 .or_insert(Binding::Unique(Type::IfaceView(display_id, false)));
         }
         scopes[mid.0] = my_scope;
+        Ok(())
+    }
+
+    for &mid in &graph.topo_order {
+        pass0a_step(
+            mid,
+            graph,
+            &mut scopes,
+            &mut checker,
+            &mut struct_decls,
+            &mut enum_decls,
+            display_id,
+        )
+        .map_err(|e| checker.attach_mod_err(mid, e))?;
     }
 
     for module in &graph.modules {
-        validate_decl_bounds(&module.program, module.id, &scopes, &mut checker)?;
+        validate_decl_bounds(&module.program, module.id, &scopes, &mut checker)
+            .map_err(|e| checker.attach_mod_err(module.id, e))?;
     }
     for index in 0..checker.iface_decls.len() {
-        checker.populate_iface(IfaceId(index), &scopes, 0)?;
+        let iface_mod = checker.iface_decls[index].0;
+        checker
+            .populate_iface(IfaceId(index), &scopes, 0)
+            .map_err(|e| checker.attach_mod_err(iface_mod, e))?;
     }
 
-    // Pass 0b: Resolve field types inside non-generic structs & enums using each defining module's scope.
-    for &(sid, mid, decl) in &struct_decls {
-        let mut seen_fields = HashSet::new();
+    #[inline(never)]
+    fn pass0b_struct_step(
+        sid: StructId,
+        mid: ModuleId,
+        decl: &StructDecl,
+        scopes: &[ModScope],
+        checker: &mut Checker<'_>,
+    ) -> Result<(), CompileError> {
+        let mut seen_fields: HashMap<&str, Span> = HashMap::new();
         let mut fdefs = Vec::with_capacity(decl.fields.len());
         for f in &decl.fields {
-            if !seen_fields.insert(f.name.as_str()) {
+            if let Some(&prev_span) = seen_fields.get(f.name.as_str()) {
                 return Err(CompileError::new(
                     f.span,
                     format!("duplicate field '{}' in struct '{}'", f.name, decl.name),
+                )
+                .with_note(
+                    prev_span,
+                    format!("previous field '{}' declared here", f.name),
                 ));
             }
-            let fty = resolve_type(
-                &f.ty,
-                mid,
-                &scopes,
-                &mut checker,
-                &SubstEnv::empty(),
-                false,
-                0,
-            )?;
+            seen_fields.insert(f.name.as_str(), f.span);
+            let fty = resolve_type(&f.ty, mid, scopes, checker, &SubstEnv::empty(), false, 0)?;
             if fty == Type::Unit {
                 return Err(CompileError::new(
                     f.span,
@@ -431,31 +476,36 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
             });
         }
         checker.types.structs[sid.0].fields = fdefs;
+        Ok(())
     }
 
-    for &(eid, mid, decl) in &enum_decls {
+    #[inline(never)]
+    fn pass0b_enum_step(
+        eid: EnumId,
+        mid: ModuleId,
+        decl: &EnumDecl,
+        scopes: &[ModScope],
+        checker: &mut Checker<'_>,
+    ) -> Result<(), CompileError> {
         for (vidx, vdecl) in decl.variants.iter().enumerate() {
-            let mut seen_vf = HashSet::new();
+            let mut seen_vf: HashMap<&str, Span> = HashMap::new();
             let mut vfdefs = Vec::with_capacity(vdecl.fields.len());
             for f in &vdecl.fields {
-                if !seen_vf.insert(f.name.as_str()) {
+                if let Some(&prev_span) = seen_vf.get(f.name.as_str()) {
                     return Err(CompileError::new(
                         f.span,
                         format!(
                             "duplicate field '{}' in variant '{}.{}'",
                             f.name, decl.name, vdecl.name
                         ),
+                    )
+                    .with_note(
+                        prev_span,
+                        format!("previous field '{}' declared here", f.name),
                     ));
                 }
-                let fty = resolve_type(
-                    &f.ty,
-                    mid,
-                    &scopes,
-                    &mut checker,
-                    &SubstEnv::empty(),
-                    false,
-                    0,
-                )?;
+                seen_vf.insert(f.name.as_str(), f.span);
+                let fty = resolve_type(&f.ty, mid, scopes, checker, &SubstEnv::empty(), false, 0)?;
                 if fty == Type::Unit {
                     return Err(CompileError::new(
                         f.span,
@@ -473,19 +523,48 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
             }
             checker.types.enums[eid.0].variants[vidx].fields = vfdefs;
         }
+        Ok(())
+    }
+
+    const MAX_REPORTED_ERRORS: usize = 20;
+
+    // Pass 0b: Resolve field types inside non-generic structs & enums using each defining module's scope.
+    let mut pass0b_errors: Vec<CompileError> = Vec::new();
+    for &(sid, mid, decl) in &struct_decls {
+        if pass0b_errors.len() >= MAX_REPORTED_ERRORS {
+            break;
+        }
+        if let Err(e) = pass0b_struct_step(sid, mid, decl, &scopes, &mut checker) {
+            pass0b_errors.push(checker.attach_mod_err(mid, e));
+        }
+    }
+
+    for &(eid, mid, decl) in &enum_decls {
+        if pass0b_errors.len() >= MAX_REPORTED_ERRORS {
+            break;
+        }
+        if let Err(e) = pass0b_enum_step(eid, mid, decl, &scopes, &mut checker) {
+            pass0b_errors.push(checker.attach_mod_err(mid, e));
+        }
+    }
+    if !pass0b_errors.is_empty() {
+        let first = pass0b_errors.remove(0);
+        return Err(first.with_related(pass0b_errors));
     }
 
     // Pass 0c: DFS value-containment cycle check & exact Trit layout computation.
     checker.finalize_pending_layouts()?;
 
     for &mid in &graph.topo_order {
-        checker.register_impl_declarations(
-            mid,
-            &graph.modules[mid.0].program.items,
-            &struct_decls,
-            &enum_decls,
-            &scopes,
-        )?;
+        checker
+            .register_impl_declarations(
+                mid,
+                &graph.modules[mid.0].program.items,
+                &struct_decls,
+                &enum_decls,
+                &scopes,
+            )
+            .map_err(|e| checker.attach_mod_err(mid, e))?;
     }
 
     // Pass 1 (in topological order):
@@ -494,11 +573,19 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
     let mut pending_top_funcs: Vec<PendingTopFunc<'_>> = Vec::new();
     let mut pending_methods: Vec<PendingMethod<'_>> = Vec::new();
 
-    for &mid in &graph.topo_order {
+    #[inline(never)]
+    fn pass1_step<'a>(
+        mid: ModuleId,
+        graph: &'a LoadedGraph,
+        struct_decls: &[(StructId, ModuleId, &'a StructDecl)],
+        scopes: &mut [ModScope],
+        checker: &mut Checker<'a>,
+        pending_top_funcs: &mut Vec<PendingTopFunc<'a>>,
+        pending_methods: &mut Vec<PendingMethod<'a>>,
+    ) -> Result<(), CompileError> {
         let lmod = &graph.modules[mid.0];
-
         // 1a. Embedded methods inside non-generic structs declared in `mid`.
-        for &(sid, smid, st_decl) in &struct_decls {
+        for &(sid, smid, st_decl) in struct_decls {
             if smid != mid {
                 continue;
             }
@@ -538,7 +625,7 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                             "destructor `drop` cannot declare method-level generic parameters",
                         ));
                     }
-                    validate_generic_params(&m.generics, &[], mid, &scopes, &mut checker)?;
+                    validate_generic_params(&m.generics, &[], mid, scopes, checker)?;
                     checker
                         .concrete_generic_methods
                         .insert((sid, m.name.clone()), m_idx);
@@ -546,7 +633,7 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                 }
                 let sig = checker.register_method_sig(
                     mid,
-                    &scopes,
+                    scopes,
                     self_ty,
                     &st_decl.name,
                     m,
@@ -599,8 +686,8 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                         let recv_ty = resolve_type(
                             recv_tr,
                             mid,
-                            &scopes,
-                            &mut checker,
+                            scopes,
+                            checker,
                             &SubstEnv::empty(),
                             true,
                             0,
@@ -661,7 +748,7 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                         let recv_disp = sanitize_symbol(&checker.types.type_name(recv_ty));
                         let sig = checker.register_method_sig(
                             mid,
-                            &scopes,
+                            scopes,
                             recv_ty,
                             &recv_disp,
                             decl,
@@ -688,14 +775,9 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                             decl,
                         });
                     } else {
-                        validate_generic_params(&decl.generics, &[], mid, &scopes, &mut checker)?;
-                        let target_key = classify_ext_target(
-                            recv_tr,
-                            mid,
-                            &scopes,
-                            &mut checker,
-                            &decl.generics,
-                        )?;
+                        validate_generic_params(&decl.generics, &[], mid, scopes, checker)?;
+                        let target_key =
+                            classify_ext_target(recv_tr, mid, scopes, checker, &decl.generics)?;
                         if let ExtTargetKey::GenericStruct(gsid) = target_key {
                             let st_decl = checker.generic_structs[gsid.0].1;
                             if st_decl.fields.iter().any(|f| f.name == decl.name) {
@@ -774,8 +856,8 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                             let ty = resolve_type(
                                 &p.ty,
                                 mid,
-                                &scopes,
-                                &mut checker,
+                                scopes,
+                                checker,
                                 &SubstEnv::empty(),
                                 true,
                                 0,
@@ -789,8 +871,8 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                         let ret_ty = resolve_type(
                             &decl.return_type,
                             mid,
-                            &scopes,
-                            &mut checker,
+                            scopes,
+                            checker,
                             &SubstEnv::empty(),
                             true,
                             0,
@@ -843,7 +925,7 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                                 ));
                             }
                         }
-                        validate_generic_params(&decl.generics, &[], mid, &scopes, &mut checker)?;
+                        validate_generic_params(&decl.generics, &[], mid, scopes, checker)?;
                         let gfid = GenericFuncId(checker.generic_funcs.len());
                         checker.generic_funcs.push((mid, decl));
                         scopes[mid.0]
@@ -1079,7 +1161,7 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                 }
                 let ty = match &bind.ty {
                     Some(tr) => {
-                        resolve_type(tr, mid, &scopes, &mut checker, &SubstEnv::empty(), true, 0)?
+                        resolve_type(tr, mid, scopes, checker, &SubstEnv::empty(), true, 0)?
                     }
                     None => {
                         return Err(CompileError::new(
@@ -1104,7 +1186,7 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                     CompileError::new(bind.span, "global variables must be initialized")
                 })?;
                 let typed_init =
-                    checker.check_global_init(&scopes[mid.0], &scopes, init_expr, ty)?;
+                    checker.check_global_init(&scopes[mid.0], scopes, init_expr, ty)?;
                 let id = VarId(checker.globals.len());
                 let entry = VarEntry {
                     id,
@@ -1112,6 +1194,7 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                     is_var: bind.mutability == Mutability::Var,
                     is_global: true,
                     is_move_param: false,
+                    decl_span: bind.span,
                 };
                 scopes[mid.0]
                     .own_globals
@@ -1139,14 +1222,31 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                 });
             }
         }
+        Ok(())
+    }
+
+    for &mid in &graph.topo_order {
+        pass1_step(
+            mid,
+            graph,
+            &struct_decls,
+            &mut scopes,
+            &mut checker,
+            &mut pending_top_funcs,
+            &mut pending_methods,
+        )
+        .map_err(|e| checker.attach_mod_err(mid, e))?;
     }
 
     // Verify `main` entrypoint ONLY in `graph.entry_id`.
     let entry_scope = &scopes[graph.entry_id.0];
     if entry_scope.own_generic_funcs.contains_key("main") {
-        return Err(CompileError::new(
-            Span::default(),
-            "entrypoint `main` cannot declare generic parameters",
+        return Err(checker.attach_mod_err(
+            graph.entry_id,
+            CompileError::new(
+                Span::default(),
+                "entrypoint `main` cannot declare generic parameters",
+            ),
         ));
     }
     let main_sig = entry_scope
@@ -1154,23 +1254,33 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
         .get("main")
         .map(|(s, _)| s.clone())
         .ok_or_else(|| {
-            CompileError::new(Span::default(), "missing entrypoint `func main() -> i27`")
+            checker.attach_mod_err(
+                graph.entry_id,
+                CompileError::new(Span::default(), "missing entrypoint `func main() -> i27`"),
+            )
         })?;
     if !main_sig.params.is_empty()
         || (main_sig.return_type != Type::I27
             && !matches!(main_sig.return_type, Type::Enum(id) if checker.types.result_types(id) == Some((Type::I27,Type::Struct(checker.types.error_struct)))))
     {
-        return Err(CompileError::new(
-            Span::default(),
-            "entrypoint must have signature `func main() -> i27` or `func main() -> Result<i27, Error>`",
+        return Err(checker.attach_mod_err(
+            graph.entry_id,
+            CompileError::new(
+                Span::default(),
+                "entrypoint must have signature `func main() -> i27` or `func main() -> Result<i27, Error>`",
+            ),
         ));
     }
 
     // Pass 2: Check all concrete methods & top functions module-by-module in topological order,
     // then drain the monomorphization worklist until empty.
+    let mut errors: Vec<CompileError> = Vec::new();
     for &mid in &graph.topo_order {
         for pm in pending_methods.iter().filter(|pm| pm.mod_id == mid) {
-            checker.check_func_body(
+            if errors.len() >= MAX_REPORTED_ERRORS {
+                break;
+            }
+            if let Err(e) = checker.check_func_body(
                 &scopes[pm.mod_id.0],
                 &scopes,
                 pm.id,
@@ -1179,10 +1289,15 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                 &[],
                 SubstEnv::empty(),
                 0,
-            )?;
+            ) {
+                errors.push(e);
+            }
         }
         for pf in pending_top_funcs.iter().filter(|pf| pf.mod_id == mid) {
-            checker.check_func_body(
+            if errors.len() >= MAX_REPORTED_ERRORS {
+                break;
+            }
+            if let Err(e) = checker.check_func_body(
                 &scopes[pf.mod_id.0],
                 &scopes,
                 pf.id,
@@ -1191,15 +1306,20 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
                 &[],
                 SubstEnv::empty(),
                 0,
-            )?;
+            ) {
+                errors.push(e);
+            }
         }
     }
-    loop {
-        checker.check_pending_impls(&scopes)?;
+    while errors.len() < MAX_REPORTED_ERRORS {
+        if let Err(e) = checker.check_pending_impls(&scopes) {
+            errors.push(e);
+            break;
+        }
         let Some(job) = checker.mono_worklist.pop_front() else {
             break;
         };
-        checker.check_func_body(
+        if let Err(e) = checker.check_func_body(
             &scopes[job.mod_id.0],
             &scopes,
             job.id,
@@ -1208,7 +1328,14 @@ pub fn check_loaded_graph(graph: &LoadedGraph) -> Result<TypedProgram, CompileEr
             &[],
             job.subst,
             job.mono_depth,
-        )?;
+        ) {
+            errors.push(e);
+        }
+    }
+
+    if !errors.is_empty() {
+        let first = errors.remove(0);
+        return Err(first.with_related(errors));
     }
 
     let funcs: Vec<TypedFunc> = checker

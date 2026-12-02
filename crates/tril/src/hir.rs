@@ -52,6 +52,7 @@ pub struct TypedFunc {
     pub locals: Vec<TypedVar>,
     pub body: TypedBlock,
     pub span: Span,
+    pub source_file: Option<String>,
 }
 
 #[derive(Clone, Debug)]

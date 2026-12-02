@@ -527,6 +527,13 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_func(&mut self, func: &MirFunc) {
+        if func.source_line > 0 {
+            if let Some(ref file) = func.source_file {
+                writeln!(self.code, "; {}:{}", file, func.source_line).unwrap();
+            } else {
+                writeln!(self.code, "; line {}", func.source_line).unwrap();
+            }
+        }
         writeln!(self.code, "__fn_{}:", func.symbol).unwrap();
         let frame_locals = func.locals_trits + CODEGEN_SCRATCH_TRITS;
         let probed_to = if frame_locals >= GUARD_TRITS {
@@ -537,7 +544,15 @@ impl<'a> Emitter<'a> {
         };
         for (idx, bb) in func.blocks.iter().enumerate() {
             writeln!(self.code, "__fn_{}_bb{idx}:", func.symbol).unwrap();
+            let mut last_line = 0u32;
             for stmt in &bb.stmts {
+                if let MirStmt::SourceLine(line) = *stmt {
+                    if line > 0 && line != last_line {
+                        writeln!(self.code, "    ; line {line}").unwrap();
+                        last_line = line;
+                    }
+                    continue;
+                }
                 self.emit_stmt(func, frame_locals, probed_to, stmt);
             }
             self.emit_term(func, &bb.term);
@@ -554,7 +569,7 @@ impl<'a> Emitter<'a> {
 
     fn emit_stmt(&mut self, func: &MirFunc, frame_locals: i64, probed_to: i64, stmt: &MirStmt) {
         match stmt {
-            MirStmt::LifetimeStart(_) => {}
+            MirStmt::LifetimeStart(_) | MirStmt::SourceLine(_) => {}
             MirStmt::ConstString { dst, bytes } => {
                 let data = if bytes.is_empty() {
                     (-H).to_string()

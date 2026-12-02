@@ -182,9 +182,10 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         ));
                     }
                     if !self.init.must_live.contains(&entry.id) {
-                        return Err(CompileError::new(
-                            expr.span,
-                            format!("use of moved variable '{name}'"),
+                        return Err(self.attach_move_note(
+                            CompileError::new(expr.span, format!("use of moved variable '{name}'")),
+                            entry.id,
+                            name,
                         ));
                     }
                     if check_borrow {
@@ -219,6 +220,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         )?;
                         if self.reachable {
                             self.init.mark_moved(entry.id);
+                            self.move_spans.insert(entry.id, expr.span);
                         }
                         return Ok(TypedExpr {
                             kind: TypedExprKind::Move { id: entry.id },
@@ -318,14 +320,16 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     ));
                 }
                 if !self.init.must_live.contains(&entry.id) {
-                    return Err(CompileError::new(
-                        inner.span,
-                        format!("use of moved variable '{name}'"),
+                    return Err(self.attach_move_note(
+                        CompileError::new(inner.span, format!("use of moved variable '{name}'")),
+                        entry.id,
+                        name,
                     ));
                 }
                 if self.checker.types.is_move(entry.ty) {
                     if self.reachable {
                         self.init.mark_moved(entry.id);
+                        self.move_spans.insert(entry.id, expr.span);
                     }
                     Ok(TypedExpr {
                         kind: TypedExprKind::Move { id: entry.id },

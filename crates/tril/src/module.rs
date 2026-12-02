@@ -41,6 +41,8 @@ pub struct LoadedModule {
     pub id: ModuleId,
     pub path: Vec<String>,
     pub display_name: String,
+    pub file_path: String,
+    pub source: String,
     pub program: Program,
     pub imports: Vec<ResolvedUse>,
 }
@@ -55,6 +57,9 @@ pub struct LoadedGraph {
 pub trait ModuleSource {
     fn has_module(&self, path: &[String]) -> bool;
     fn read_module(&self, path: &[String]) -> Result<String, String>;
+    fn display_path(&self, path: &[String]) -> String {
+        format!("{}.tril", path.join("/"))
+    }
 }
 
 pub struct EmptyModuleSource;
@@ -102,6 +107,13 @@ impl ModuleSource for FsModuleSource {
         let p = self.resolve_path(path)?;
         fs::read_to_string(&p).map_err(|e| format!("failed to read '{}': {e}", p.display()))
     }
+
+    fn display_path(&self, path: &[String]) -> String {
+        self.resolve_path(path).map_or_else(
+            |_| format!("{}.tril", path.join("/")),
+            |p| p.display().to_string(),
+        )
+    }
 }
 
 pub struct MemoryModuleSource {
@@ -141,6 +153,11 @@ pub fn builtin_std_source(path: &[String]) -> Option<&'static str> {
             "fs" => Some(include_str!("../std/fs.tril")),
             "env" => Some(include_str!("../std/env.tril")),
             "parallel" => Some(include_str!("../std/parallel.tril")),
+            "option" => Some(include_str!("../std/option.tril")),
+            "math" => Some(include_str!("../std/math.tril")),
+            "str" => Some(include_str!("../std/str.tril")),
+            "collections" => Some(include_str!("../std/collections.tril")),
+            "algo" => Some(include_str!("../std/algo.tril")),
             _ => None,
         }
     } else {
@@ -158,7 +175,7 @@ struct Loader<'a> {
     source: &'a dyn ModuleSource,
     entry_stem: Option<Vec<String>>,
     path_to_id: HashMap<Vec<String>, ModuleId>,
-    parsed_cache: HashMap<Vec<String>, Program>,
+    parsed_cache: HashMap<Vec<String>, (Program, String, String)>,
     states: HashMap<ModuleId, LoadState>,
     stack: Vec<String>,
     modules: Vec<Option<LoadedModule>>,
@@ -183,12 +200,16 @@ impl<'a> Loader<'a> {
         self.source.has_module(path)
     }
 
-    fn read_and_parse(&mut self, path: &[String], span: Span) -> Result<Program, CompileError> {
+    fn read_and_parse(
+        &mut self,
+        path: &[String],
+        span: Span,
+    ) -> Result<(Program, String, String), CompileError> {
         if let Some(cached) = self.parsed_cache.get(path) {
             return Ok(cached.clone());
         }
-        let src = if Self::is_reserved_std(path) {
-            builtin_std_source(path)
+        let (file_path, src) = if Self::is_reserved_std(path) {
+            let src = builtin_std_source(path)
                 .ok_or_else(|| {
                     CompileError::new(
                         span,
@@ -198,16 +219,26 @@ impl<'a> Loader<'a> {
                         ),
                     )
                 })?
-                .to_string()
+                .to_string();
+            let fp = if path.len() >= 2 {
+                format!("std/{}.tril", path[1])
+            } else {
+                format!("{}.tril", path.join("/"))
+            };
+            (fp, src)
         } else {
-            self.source
+            let fp = self.source.display_path(path);
+            let src = self
+                .source
                 .read_module(path)
-                .map_err(|m| CompileError::new(span, m))?
+                .map_err(|m| CompileError::new(span, m))?;
+            (fp, src)
         };
-        let tokens = lexer::tokenize(&src).map_err(|e| prefix_err(path, e))?;
-        let prog = parser::parse(tokens).map_err(|e| prefix_err(path, e))?;
-        self.parsed_cache.insert(path.to_vec(), prog.clone());
-        Ok(prog)
+        let tokens = lexer::tokenize(&src).map_err(|e| e.with_source(&file_path, &src))?;
+        let prog = parser::parse(tokens).map_err(|e| e.with_source(&file_path, &src))?;
+        let entry = (prog, file_path, src);
+        self.parsed_cache.insert(path.to_vec(), entry.clone());
+        Ok(entry)
     }
 
     fn has_pub_export(prog: &Program, sym: &str) -> bool {
@@ -284,9 +315,9 @@ impl<'a> Loader<'a> {
                     let mod_path = u.path[..u.path.len() - 1].to_vec();
                     let sym = u.path.last().unwrap();
                     let parent_prog = if self.entry_stem.as_deref() == Some(mod_path.as_slice()) {
-                        self.parsed_cache.get(&mod_path).cloned()
+                        self.parsed_cache.get(&mod_path).map(|(p, _, _)| p.clone())
                     } else {
-                        Some(self.read_and_parse(&mod_path, u.span)?)
+                        Some(self.read_and_parse(&mod_path, u.span)?.0)
                     };
                     if parent_prog
                         .as_ref()
@@ -336,6 +367,8 @@ impl<'a> Loader<'a> {
         id: ModuleId,
         path: Vec<String>,
         display_name: String,
+        file_path: String,
+        source: String,
         program: Program,
     ) -> Result<(), CompileError> {
         if self.states.get(&id) == Some(&LoadState::Done) {
@@ -347,7 +380,9 @@ impl<'a> Loader<'a> {
         let mut imports = Vec::new();
         for item in &program.items {
             if let TopItem::Use(u) = item {
-                let (target_path, kind) = self.resolve_use_target(u)?;
+                let (target_path, kind) = self
+                    .resolve_use_target(u)
+                    .map_err(|e| e.with_source(&file_path, &source))?;
                 let target_id = self.alloc_mod_id(&target_path);
                 if self.states.get(&target_id) == Some(&LoadState::Visiting) {
                     let target_name = target_path.join(".");
@@ -356,12 +391,22 @@ impl<'a> Loader<'a> {
                     return Err(CompileError::new(
                         u.span,
                         format!("circular module dependency: {}", cycle.join(" -> ")),
-                    ));
+                    )
+                    .with_source(&file_path, &source));
                 }
                 if self.states.get(&target_id) != Some(&LoadState::Done) {
-                    let dep_prog = self.read_and_parse(&target_path, u.span)?;
+                    let (dep_prog, dep_file, dep_src) =
+                        self.read_and_parse(&target_path, u.span)
+                            .map_err(|e| e.with_source(&file_path, &source))?;
                     let dep_disp = target_path.join(".");
-                    self.visit_module(target_id, target_path, dep_disp, dep_prog)?;
+                    self.visit_module(
+                        target_id,
+                        target_path,
+                        dep_disp,
+                        dep_file,
+                        dep_src,
+                        dep_prog,
+                    )?;
                 }
                 imports.push(ResolvedUse {
                     is_pub: u.is_pub,
@@ -379,6 +424,8 @@ impl<'a> Loader<'a> {
             id,
             path,
             display_name,
+            file_path,
+            source,
             program,
             imports,
         });
@@ -400,20 +447,14 @@ fn unknown_mod_err(path: &[String], span: Span) -> CompileError {
     }
 }
 
-fn prefix_err(mod_path: &[String], err: CompileError) -> CompileError {
-    CompileError::new(
-        err.span,
-        format!("[{}] {}", mod_path.join("."), err.message),
-    )
-}
-
-pub fn load_program(
+pub fn load_program_with_file(
     entry_src: &str,
     entry_stem: Option<&str>,
+    entry_file: &str,
     source: &dyn ModuleSource,
 ) -> Result<LoadedGraph, CompileError> {
-    let tokens = lexer::tokenize(entry_src)?;
-    let entry_prog = parser::parse(tokens)?;
+    let tokens = lexer::tokenize(entry_src).map_err(|e| e.with_source(entry_file, entry_src))?;
+    let entry_prog = parser::parse(tokens).map_err(|e| e.with_source(entry_file, entry_src))?;
     let entry_path = entry_stem.map_or_else(Vec::new, |s| vec![s.to_string()]);
     let mut loader = Loader {
         source,
@@ -426,13 +467,25 @@ pub fn load_program(
         topo_order: Vec::new(),
     };
     if !entry_path.is_empty() {
-        loader
-            .parsed_cache
-            .insert(entry_path.clone(), entry_prog.clone());
+        loader.parsed_cache.insert(
+            entry_path.clone(),
+            (
+                entry_prog.clone(),
+                entry_file.to_string(),
+                entry_src.to_string(),
+            ),
+        );
     }
     let entry_id = loader.alloc_mod_id(&entry_path);
     let disp = entry_stem.unwrap_or("<entry>").to_string();
-    loader.visit_module(entry_id, entry_path, disp, entry_prog)?;
+    loader.visit_module(
+        entry_id,
+        entry_path,
+        disp,
+        entry_file.to_string(),
+        entry_src.to_string(),
+        entry_prog,
+    )?;
 
     let modules = loader
         .modules
@@ -445,4 +498,13 @@ pub fn load_program(
         topo_order: loader.topo_order,
         entry_id,
     })
+}
+
+pub fn load_program(
+    entry_src: &str,
+    entry_stem: Option<&str>,
+    source: &dyn ModuleSource,
+) -> Result<LoadedGraph, CompileError> {
+    let entry_file = entry_stem.map_or_else(|| "<entry>".to_string(), |s| format!("{s}.tril"));
+    load_program_with_file(entry_src, entry_stem, &entry_file, source)
 }

@@ -1,0 +1,321 @@
+use std.sys
+use std.option.Option
+
+struct StrBuf {
+    var addr: i27
+    var cap: i27
+
+    func drop(var self) -> unit {
+        if self.cap > 0 {
+            val _u = sys.syscall(sys.SYS_MEM_UNMAP, self.addr, self.cap * 9, 0, 0)
+            self.addr = 0
+            self.cap = 0
+        }
+    }
+}
+
+func is_ascii_space(b: i9) -> bool {
+    return b == 32 or b == 9 or b == 10 or b == 13
+}
+
+func copy_bytes(dst_addr: i27, src_addr: i27, count: i27) -> unit {
+    if count <= 0 {
+        return
+    }
+    val trits = count * 9
+    unsafe { asm { COPY [[dst_addr]], [[src_addr]], [trits] } }
+}
+
+func alloc_slice_bytes(src_addr: i27, len: i27) -> Result<string, Error> {
+    if len <= 0 {
+        return Ok("")
+    }
+    if len > sys.MAX_MAP_BYTES {
+        return Err(Error { code: sys.ENOMEM })
+    }
+    val out_addr = sys.mem_map(len * 9, sys.PERM_RW)?
+    copy_bytes(out_addr, src_addr, len)
+    return Ok(unsafe { string.from_raw_parts(out_addr, len, len) })
+}
+
+func match_at(hay: string, pos: i27, needle: string) -> bool {
+    val nlen = needle.len
+    if pos < 0 or pos + nlen > hay.len {
+        return false
+    }
+    var i: i27 = 0
+    while i < nlen {
+        if hay.byte_at(pos + i) != needle.byte_at(i) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+pub func string.starts_with(self, prefix: string) -> bool {
+    if prefix.len > self.len {
+        return false
+    }
+    return match_at(self, 0, prefix)
+}
+
+pub func string.ends_with(self, suffix: string) -> bool {
+    val slen = suffix.len
+    if slen > self.len {
+        return false
+    }
+    return match_at(self, self.len - slen, suffix)
+}
+
+pub func string.find(self, needle: string) -> Option<i27> {
+    val hlen = self.len
+    val nlen = needle.len
+    if nlen == 0 {
+        return Option<i27>.Some(0)
+    }
+    if nlen > hlen {
+        return Option<i27>.None
+    }
+    val limit = hlen - nlen
+    var i: i27 = 0
+    while i <= limit {
+        if match_at(self, i, needle) {
+            return Option<i27>.Some(i)
+        }
+        i += 1
+    }
+    return Option<i27>.None
+}
+
+pub func string.contains(self, needle: string) -> bool {
+    return self.find(needle).is_some
+}
+
+pub func string.slice(self, start: i27, end: i27) -> Result<string, Error> {
+    val total = self.len
+    if start < 0 or end < start or end > total {
+        return Err(Error { code: sys.EINVAL })
+    }
+    return alloc_slice_bytes(self.data_addr + start * 9, end - start)
+}
+
+pub func string.trim_start(self) -> Result<string, Error> {
+    val total = self.len
+    var start: i27 = 0
+    while start < total and is_ascii_space(self.byte_at(start)) {
+        start += 1
+    }
+    return self.slice(start, total)
+}
+
+pub func string.trim_end(self) -> Result<string, Error> {
+    var end = self.len
+    while end > 0 and is_ascii_space(self.byte_at(end - 1)) {
+        end -= 1
+    }
+    return self.slice(0, end)
+}
+
+pub func string.trim(self) -> Result<string, Error> {
+    val total = self.len
+    var start: i27 = 0
+    while start < total and is_ascii_space(self.byte_at(start)) {
+        start += 1
+    }
+    var end = total
+    while end > start and is_ascii_space(self.byte_at(end - 1)) {
+        end -= 1
+    }
+    return self.slice(start, end)
+}
+
+pub func string.split(self, delim: string) -> Result<list<string>, Error> {
+    val dlen = delim.len
+    if dlen == 0 {
+        return Err(Error { code: sys.EINVAL })
+    }
+    var parts: list<string> = list<string>.new()
+    val hlen = self.len
+    var start: i27 = 0
+    var pos: i27 = 0
+    while pos <= hlen - dlen {
+        if match_at(self, pos, delim) {
+            val seg = self.slice(start, pos)?
+            parts.try_push(seg)?
+            pos += dlen
+            start = pos
+        } else {
+            pos += 1
+        }
+    }
+    val tail = self.slice(start, hlen)?
+    parts.try_push(tail)?
+    return Ok(parts)
+}
+
+pub func join(parts: list<string>, sep: string) -> Result<string, Error> {
+    val n = parts.len
+    if n == 0 {
+        return Ok("")
+    }
+    val sep_len = sep.len
+    var total: i27 = 0
+    var i: i27 = 0
+    while i < n {
+        if i > 0 {
+            if total > sys.MAX_MAP_BYTES - sep_len {
+                return Err(Error { code: sys.EOVERFLOW })
+            }
+            total += sep_len
+        }
+        val plen = parts[i].len
+        if total > sys.MAX_MAP_BYTES - plen {
+            return Err(Error { code: sys.EOVERFLOW })
+        }
+        total += plen
+        i += 1
+    }
+    if total == 0 {
+        return Ok("")
+    }
+    val out_addr = sys.mem_map(total * 9, sys.PERM_RW)?
+    var guard = StrBuf { addr: out_addr, cap: total }
+    var cursor: i27 = 0
+    i = 0
+    while i < n {
+        if i > 0 and sep_len > 0 {
+            copy_bytes(guard.addr + cursor * 9, sep.data_addr, sep_len)
+            cursor += sep_len
+        }
+        val plen = parts[i].len
+        if plen > 0 {
+            copy_bytes(guard.addr + cursor * 9, parts[i].data_addr, plen)
+            cursor += plen
+        }
+        i += 1
+    }
+    val addr = guard.addr
+    val cap = guard.cap
+    guard.addr = 0
+    guard.cap = 0
+    return Ok(unsafe { string.from_raw_parts(addr, total, cap) })
+}
+
+pub func string.replace(self, from: string, replacement: string) -> Result<string, Error> {
+    val flen = from.len
+    if flen == 0 {
+        return Err(Error { code: sys.EINVAL })
+    }
+    val parts = self.split(from)?
+    return join(parts, replacement)
+}
+
+pub func string.repeat(self, count: i27) -> Result<string, Error> {
+    if count < 0 {
+        return Err(Error { code: sys.EINVAL })
+    }
+    val slen = self.len
+    if count == 0 or slen == 0 {
+        return Ok("")
+    }
+    if slen > sys.MAX_MAP_BYTES / count {
+        return Err(Error { code: sys.EOVERFLOW })
+    }
+    val total = slen * count
+    val out_addr = sys.mem_map(total * 9, sys.PERM_RW)?
+    val src_addr = self.data_addr
+    var i: i27 = 0
+    while i < count {
+        copy_bytes(out_addr + i * slen * 9, src_addr, slen)
+        i += 1
+    }
+    return Ok(unsafe { string.from_raw_parts(out_addr, total, total) })
+}
+
+pub func string.to_ascii_lower(self) -> Result<string, Error> {
+    val total = self.len
+    if total == 0 {
+        return Ok("")
+    }
+    if total > sys.MAX_MAP_BYTES {
+        return Err(Error { code: sys.ENOMEM })
+    }
+    val out_addr = sys.mem_map(total * 9, sys.PERM_RW)?
+    unsafe {
+        val dst = out_addr as var ptr<i9>
+        var i: i27 = 0
+        while i < total {
+            var ch = self.byte_at(i)
+            if ch >= 65 and ch <= 90 {
+                ch += 32
+            }
+            *(dst.offset(i)) = ch
+            i += 1
+        }
+    }
+    return Ok(unsafe { string.from_raw_parts(out_addr, total, total) })
+}
+
+pub func string.to_ascii_upper(self) -> Result<string, Error> {
+    val total = self.len
+    if total == 0 {
+        return Ok("")
+    }
+    if total > sys.MAX_MAP_BYTES {
+        return Err(Error { code: sys.ENOMEM })
+    }
+    val out_addr = sys.mem_map(total * 9, sys.PERM_RW)?
+    unsafe {
+        val dst = out_addr as var ptr<i9>
+        var i: i27 = 0
+        while i < total {
+            var ch = self.byte_at(i)
+            if ch >= 97 and ch <= 122 {
+                ch -= 32
+            }
+            *(dst.offset(i)) = ch
+            i += 1
+        }
+    }
+    return Ok(unsafe { string.from_raw_parts(out_addr, total, total) })
+}
+
+pub func string.parse_i27(self) -> Result<i27, Error> {
+    val total = self.len
+    if total == 0 {
+        return Err(Error { code: sys.EINVAL })
+    }
+    var neg = false
+    var i: i27 = 0
+    val first = self.byte_at(0)
+    if first == 45 {
+        neg = true
+        i = 1
+    } else if first == 43 {
+        i = 1
+    }
+    if i >= total {
+        return Err(Error { code: sys.EINVAL })
+    }
+    // I27 bounds: [-3812798742493, +3812798742493], |I27|max / 10 = 381279874249, rem = 3.
+    val max_div10: i27 = 381279874249
+    val max_rem10: i27 = 3
+    var acc: i27 = 0
+    while i < total {
+        val b = self.byte_at(i)
+        if b < 48 or b > 57 {
+            return Err(Error { code: sys.EINVAL })
+        }
+        val d = (b - 48) as i27
+        if acc > max_div10 or (acc == max_div10 and d > max_rem10) {
+            return Err(Error { code: sys.EOVERFLOW })
+        }
+        acc = acc * 10 + d
+        i += 1
+    }
+    if neg {
+        return Ok(-acc)
+    }
+    return Ok(acc)
+}

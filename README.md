@@ -20,7 +20,7 @@
   - **P1-B 多控制器并发与原子操作（扩展操作码 `79`，6 条）**：提供 `CAS`/`XCHG`/`SPAWN`/`JOIN`/`CID`/`YIELD`、单控制器异常隔离、两阶段 `JOIN` 权限重检与死锁检测（`ControllerDeadlock`），以及**确定性轮转（`round-robin`）与持久线程池跨 Bank 并行（`parallel`）双模式顺序一致性引擎**。
   - **P2 系统接口、统一 `FP` 寻址与 ATI v1（新增 3 条：`SYSCALL`/`GETFP`/`SETFP` + 13 个原生系统调用）**：全指令对称支持 12 态寻址（Abs / PC 相对 / FP 相对各 4 态 + 4T `next`）、ATI v1 分离调用帧 ABI（天然支持独立编译、递归与多控制器重入）、内存消息块 `SYSCALL [D_resp], [A_req]`（9T UTF-8 字节流 + 1T 5T/Byte 原始 Trit 块流、能力沙箱文件 I/O、动态内存、时钟与命令行参数）及可插拔 `Host` / `MemoryHost` / `StdHost`。
 - **高性能解码与内存到内存执行引擎**：支持特化 5T/Byte 查表解包、栈内联零堆分配指令解码、O(1) `code_epoch` 失效直接映射指令解码缓存（`DecodeCache`），以及同相位 5T 压缩块直算（`COPY`/`FILL.1`/`NOT`/`AND`/`OR`/`XOR`）。
-- **P3 原生高级语言 Tril 与 `tric` 编译器（`crates/tril`）**：目标驱动 `TCIM-MIR` 及跨基本块常量传播/活跃性优化器（`opt`）、源码行高亮诊断（`diag`）、明确 `Move`/`Borrow`/`Drop` 与编译期 RAII、全量单态化泛型、`interface` 静/动双态多态、栈打包可变参数与 `Display`、`std.parallel` 结构化并发原语（`Scope`/`Task`/原子类型），以及直通 BTVM 硬件的 `unsafe { asm { ... } }`，全编译器 0 外部依赖、0 `unsafe`。
+- **P3 原生高级语言 Tril 与 `tric` 编译器（`crates/tril`）**：目标驱动 `TCIM-MIR` 及跨基本块常量传播/活跃性优化器（`opt`）、多文件源码级高亮诊断（含次级对照 `note:` 标签与多错误聚合）、TASM 源码行号注释（`--emit=tasm`）、明确 `Move`/`Borrow`/`Drop` 与编译期 RAII、全量单态化泛型、`interface` 静/动双态多态、栈打包可变参数与 `Display`、完整标准库（`std.{sys,io,fs,env,parallel,option,math,str,collections,algo}`，含 `StringSet`/`IntSet` 与迭代堆排序/二分查找），以及直通 BTVM 硬件的 `unsafe { asm { ... } }`，全编译器 0 外部依赖、0 `unsafe`。
 - **完整无损工具链**：`tric` 编译器（`check`/`build`）、独立 `tasm` 双遍汇编与无损反汇编器（含 `.utf8` 与 `FP` 语法，严格满足 `assemble(disassemble(P)) == P`）、原生 TEF（`.tef`）可执行映像格式与 `btvm run` 虚拟机运行时 CLI。
 
 ---
@@ -35,16 +35,16 @@ src/
   isa.rs           # 唯一指令描述表（61 条指令、12 态统一寻址）与栈内联零分配编解码
   host.rs          # Host trait、零依赖确定性 MemoryHost 与 cap-std 能力沙箱 StdHost
   tcim.rs          # 内存到内存执行引擎、DecodeCache、5T 压缩块直算与跨 Bank 分片规划器
-  vm.rs            # 无通用寄存器多控制器状态（ID/PC/FP）、O(1) epoch 解码缓存、SYSCALL 与双模式调度器
+  vm.rs            # 无通用寄存器多控制器状态（ID/PC/FP）、O(1) epoch 解码缓存、SYSCALL、ExecutionProfile 与双模式调度器
   worker_pool.rs   # 零 unsafe 持久常驻线程池（惰性启停、支持多控制器批次与单指令跨 Bank 分片）
   tef.rs           # TEF v1 流式序列化、防 OOM 校验与装载器
-  cli.rs / main.rs # btvm 运行时命令行入口（btvm run，支持 --dir / --ro-dir / -- <args>）
+  cli.rs / main.rs # btvm 运行时命令行入口（btvm run，支持 --dir / --ro-dir / --profile / -- <args>）
 crates/tasm/
   src/             # 独立零依赖 TASM/TEF 工具箱（assembler/disassembler/tasm CLI）
   tests/           # tasm 二进制 CLI 往返与错误码验收测试
 crates/tril/
   src/             # Tril 编译器与标准库注入（lexer/parser/check/lower/mir/opt/codegen/tric）
-  tests/           # P3-A1 ~ P3-B4 全量语言/并发验收与 tril_examples_verify 示范程序校验
+  tests/           # P3-A1 ~ P3-B4 全量语言/并发/标准库/多错误诊断验收与 tril_examples_verify 示范程序校验
 examples/
   bigint_81t.tasm           # 81-Trit 显式进位链加减与 54-Trit 精确乘法
   lut3_full_adder.tasm      # LUT3 真值表向量单 Trit 全加器
@@ -85,7 +85,7 @@ cargo build --workspace --release
 tasm <input.tasm> -o <output.tef>
 tasm -d <input.tef> -o <output.tasm>
 tasm --disassemble <input.tef> -o <output.tasm>
-btvm run <input.tef> [--schedule <round-robin|parallel>] [--dir <path>]... [--ro-dir <path>]... [--memory <address>:<length>]... [-- <prog_args>...]
+btvm run <input.tef> [--schedule <round-robin|parallel>] [--profile] [--dir <path>]... [--ro-dir <path>]... [--memory <address>:<length>]... [-- <prog_args>...]
 ```
 
 运行内置示范程序（以 4 控制器独立 Bank 并行三值神经网络为例）：
@@ -113,7 +113,7 @@ cargo test --workspace --release
 cargo run --release --example btvm_bench
 ```
 
-当前全工作区共包含 **345 项测试**（137 项单元测试 + 208 项集成/验收/示范/压测：其中 `btvm` 173 项、`tasm` 16 项、`tril` 156 项），全部零警告、零 Rust `unsafe` 通过。
+当前全工作区共包含 **358 项测试**（140 项单元测试 + 218 项集成/验收/示范/压测：其中 `btvm` 175 项、`tasm` 16 项、`tril` 167 项），全部零警告、零 Rust `unsafe` 通过。
 
 ---
 

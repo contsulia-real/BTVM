@@ -36,6 +36,8 @@ pub(crate) enum Control {
 }
 
 pub(crate) struct Plan {
+    pub pc: i64,
+    pub opcode: Opcode,
     pub control: Control,
     operation: Operation,
     read_banks: Vec<RangeInclusive<i64>>,
@@ -343,6 +345,8 @@ pub(crate) fn plan(
         }
     }
     Ok(Plan {
+        pc,
+        opcode: instruction.opcode,
         control,
         operation: planner.operation,
         read_banks: planner.read_banks.unwrap_or_default(),

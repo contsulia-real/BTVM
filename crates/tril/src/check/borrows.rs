@@ -104,10 +104,10 @@ impl FnChecker<'_, '_> {
 
     /// Keep evaluated arguments and aggregate elements borrowed during evaluation of their siblings.
     pub(super) fn hold_expr_borrows(&mut self, expr: &TypedExpr) {
-        self.hold_origins(&self.expr_origins(expr));
+        self.hold_origins(&self.expr_origins(expr), expr.span);
     }
 
-    pub(super) fn hold_origins(&mut self, origins: &[BorrowOrigin]) {
+    pub(super) fn hold_origins(&mut self, origins: &[BorrowOrigin], span: Span) {
         for origin in origins {
             let source = origin
                 .path
@@ -119,6 +119,7 @@ impl FnChecker<'_, '_> {
                     source,
                     exclusive: origin.exclusive,
                     reason: "earlier interface view",
+                    span,
                 });
             }
         }
@@ -206,14 +207,32 @@ impl FnChecker<'_, '_> {
         span: Span,
         action: &str,
     ) -> Result<(), CompileError> {
-        if self.live_view_origins().any(|origin| {
-            (exclusive || origin.exclusive)
-                && origin.path.as_ref().is_some_and(|p| paths_overlap(p, path))
-        }) {
-            return Err(CompileError::new(
-                span,
-                format!("cannot {action} place while borrowed by a live interface view"),
-            ));
+        let live = &self.init.may_live;
+        for (view_path, origins) in &self.init.borrows.var_borrows {
+            if !(view_path.root.1 || live.contains(&view_path.root.0)) {
+                continue;
+            }
+            if origins.iter().any(|origin| {
+                (exclusive || origin.exclusive)
+                    && origin.path.as_ref().is_some_and(|p| paths_overlap(p, path))
+            }) {
+                let mut err = CompileError::new(
+                    span,
+                    format!("cannot {action} place while borrowed by a live interface view"),
+                );
+                if !view_path.root.1 {
+                    if let Some(&view_span) = self.var_decl_spans.get(&view_path.root.0) {
+                        err = err.with_note(
+                            view_span,
+                            format!(
+                                "live interface view '{}' declared here",
+                                self.locals[view_path.root.0 .0].name
+                            ),
+                        );
+                    }
+                }
+                return Err(err);
+            }
         }
         Ok(())
     }

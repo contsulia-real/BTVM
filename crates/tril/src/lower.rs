@@ -189,6 +189,8 @@ pub fn lower_program(prog: &TypedProgram) -> MirProgram {
                         }],
                         term: MirTerm::Return,
                     }],
+                    source_file: None,
+                    source_line: 0,
                 });
                 vt_thunk_cache.insert((vt.concrete_ty, fid), thunk_id);
                 method_ids.push(thunk_id);
@@ -324,6 +326,7 @@ fn lower_global_init(
         terminated: false,
         loop_stack: Vec::new(),
         temp_counter: 0,
+        last_source_line: 0,
     };
 
     for (idx, g) in prog.globals.iter().enumerate() {
@@ -353,6 +356,8 @@ fn lower_global_init(
         locals: ctx.locals,
         locals_trits: ctx.locals_trits,
         blocks: ctx.blocks,
+        source_file: None,
+        source_line: 0,
     };
     pack_temp_slots(&mut mir_fn, types, &ctx.temp_locals, &ctx.addr_taken_temps);
     mir_fn
@@ -405,6 +410,7 @@ fn lower_func(
         terminated: false,
         loop_stack: Vec::new(),
         temp_counter: 0,
+        last_source_line: 0,
     };
 
     let mut entry_owned_params = Vec::new();
@@ -465,6 +471,8 @@ fn lower_func(
         locals: ctx.locals,
         locals_trits: ctx.locals_trits,
         blocks: ctx.blocks,
+        source_file: f.source_file.clone(),
+        source_line: u32::try_from(f.span.line).unwrap_or(0),
     };
     pack_temp_slots(&mut mir_fn, types, &ctx.temp_locals, &ctx.addr_taken_temps);
     mir_fn
@@ -495,6 +503,7 @@ struct LowerCtx<'a> {
     terminated: bool,
     loop_stack: Vec<(BlockId, BlockId, usize)>,
     temp_counter: usize,
+    last_source_line: u32,
 }
 
 impl<'a> LowerCtx<'a> {
