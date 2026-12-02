@@ -274,12 +274,12 @@ pub(super) fn collect_match_globals(
                 out.direct_callees.insert(*pred_id);
                 let pred_fn = &funcs[pred_id.0];
                 let param_ty = pred_fn.locals[pred_fn.params[0].0].ty;
-                if param_ty.is_composite() {
-                    if let Some(gid) = extract_global_root(scrutinee) {
-                        out.direct_reads.insert(gid);
-                        out.borrow_sites
-                            .push((*pred_id, gid, false, scrutinee.span));
-                    }
+                if param_ty.is_composite()
+                    && let Some(gid) = extract_global_root(scrutinee)
+                {
+                    out.direct_reads.insert(gid);
+                    out.borrow_sites
+                        .push((*pred_id, gid, false, scrutinee.span));
                 }
             }
             _ => {}

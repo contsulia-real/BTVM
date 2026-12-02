@@ -1,6 +1,6 @@
 //! P2-B acceptance tests: SYSCALL, dynamic memory, sandboxed I/O, Host trait, and CLI.
 
-use btvm::core::{pack_5trits, Width, BANK_SIZE, H};
+use btvm::core::{BANK_SIZE, H, Width, pack_5trits};
 use btvm::host::{MemoryHost, OpenFlags, SysError};
 use btvm::memory::DYNAMIC_MAP_BASE;
 use btvm::tef::TefProgram;
@@ -369,11 +369,12 @@ fn dynamic_memory_map_protect_unmap_reclaims_banks_and_forbids_self_unmap() {
     // Executed dynamically generated HALT at dyn_addr!
     assert_eq!(vm.pc(), dyn_addr);
     // Rest of dynamic region [dyn_addr + 6 .. dyn_addr + 40000] MUST be all zeros!
-    assert!(vm
-        .inspect_memory((dyn_addr + 6).into(), 39_994)
-        .unwrap()
-        .iter()
-        .all(|&t| t == 0));
+    assert!(
+        vm.inspect_memory((dyn_addr + 6).into(), 39_994)
+            .unwrap()
+            .iter()
+            .all(|&t| t == 0)
+    );
     // Only the first Bank holding the 6T HALT should be allocated (other 2 Banks were reclaimed!).
     assert!(vm.memory().allocated_bank_count() <= initial_banks + 2);
 }

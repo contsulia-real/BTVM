@@ -225,10 +225,10 @@ fn find_enclosing_workspace(pkg_dir: &Path) -> Option<PathBuf> {
             continue;
         };
         for member in &ws.members {
-            if let Ok(member_dir) = fs::canonicalize(ancestor.join(member)) {
-                if member_dir == pkg_canon {
-                    return Some(ancestor.to_path_buf());
-                }
+            if let Ok(member_dir) = fs::canonicalize(ancestor.join(member))
+                && member_dir == pkg_canon
+            {
+                return Some(ancestor.to_path_buf());
             }
         }
     }
@@ -437,31 +437,29 @@ pub fn build_package_graph_for_entry(
         }
     }
 
-    if mount_self_lib {
-        if let Some((self_lib_root, _)) = find_lib_entry(&pkg.dir) {
-            if root_deps.contains_key(&pkg.pkg_name) {
-                return Err(format!(
-                    "dependency alias '{}' collides with package's own name",
-                    pkg.pkg_name
-                ));
-            }
-            let self_lib_id = PackageId(builder.packages.len());
-            // Self library can see the package's normal `[dependencies]`, not `[dev-dependencies]`.
-            let self_lib_deps = root_deps
-                .iter()
-                .filter(|(k, _)| pkg.manifest.dependencies.contains_key(*k))
-                .map(|(k, v)| (k.clone(), *v))
-                .collect();
-            builder.packages.push(PackageSpec {
-                id: self_lib_id,
-                name: pkg.pkg_name.clone(),
-                source: Box::new(FsModuleSource {
-                    root_dir: self_lib_root,
-                }),
-                deps: self_lib_deps,
-            });
-            root_deps.insert(pkg.pkg_name.clone(), self_lib_id);
+    if mount_self_lib && let Some((self_lib_root, _)) = find_lib_entry(&pkg.dir) {
+        if root_deps.contains_key(&pkg.pkg_name) {
+            return Err(format!(
+                "dependency alias '{}' collides with package's own name",
+                pkg.pkg_name
+            ));
         }
+        let self_lib_id = PackageId(builder.packages.len());
+        // Self library can see the package's normal `[dependencies]`, not `[dev-dependencies]`.
+        let self_lib_deps = root_deps
+            .iter()
+            .filter(|(k, _)| pkg.manifest.dependencies.contains_key(*k))
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        builder.packages.push(PackageSpec {
+            id: self_lib_id,
+            name: pkg.pkg_name.clone(),
+            source: Box::new(FsModuleSource {
+                root_dir: self_lib_root,
+            }),
+            deps: self_lib_deps,
+        });
+        root_deps.insert(pkg.pkg_name.clone(), self_lib_id);
     }
 
     builder.packages[0].deps = root_deps;

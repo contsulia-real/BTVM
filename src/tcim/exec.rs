@@ -1,11 +1,11 @@
 use std::sync::OnceLock;
 
 use crate::btf::{self, FloatFormat};
-use crate::core::{self, Trit, Width, BANK_SIZE};
+use crate::core::{self, BANK_SIZE, Trit, Width};
 use crate::isa::Opcode;
 use crate::memory::Memory;
 
-use super::{MemoryAccess, Span, ELEMENT_CHUNK, TRIT_CHUNK};
+use super::{ELEMENT_CHUNK, MemoryAccess, Span, TRIT_CHUNK};
 
 pub(super) fn compare(a: i64, b: i64) -> Trit {
     a.cmp(&b) as Trit
@@ -225,26 +225,26 @@ pub(super) fn reduce(
     let mut b = [0; ELEMENT_CHUNK * 27];
     let width = destination.element_trits as usize;
     let mut acc = 0;
-    if let Some(rhs) = inputs.get(1) {
-        if rhs.element_trits == 1 {
-            for i in (0..count).step_by(ELEMENT_CHUNK) {
-                let elements = (count - i).min(ELEMENT_CHUNK as i64) as usize;
-                let lhs = &mut a[..elements * width];
-                let weights = &mut b[..elements];
-                memory.read_into(inputs[0].element(i), lhs);
-                memory.read_into(rhs.element(i), weights);
-                let mut partial: i64 = 0;
-                for (slot, &w) in lhs.chunks_exact(width).zip(weights.iter()) {
-                    if w == 1 {
-                        partial += core::decode_int_unchecked(slot);
-                    } else if w == -1 {
-                        partial -= core::decode_int_unchecked(slot);
-                    }
+    if let Some(rhs) = inputs.get(1)
+        && rhs.element_trits == 1
+    {
+        for i in (0..count).step_by(ELEMENT_CHUNK) {
+            let elements = (count - i).min(ELEMENT_CHUNK as i64) as usize;
+            let lhs = &mut a[..elements * width];
+            let weights = &mut b[..elements];
+            memory.read_into(inputs[0].element(i), lhs);
+            memory.read_into(rhs.element(i), weights);
+            let mut partial: i64 = 0;
+            for (slot, &w) in lhs.chunks_exact(width).zip(weights.iter()) {
+                if w == 1 {
+                    partial += core::decode_int_unchecked(slot);
+                } else if w == -1 {
+                    partial -= core::decode_int_unchecked(slot);
                 }
-                acc = core::reduce_balanced(i128::from(acc) + i128::from(partial), width as u32);
             }
-            return acc;
+            acc = core::reduce_balanced(i128::from(acc) + i128::from(partial), width as u32);
         }
+        return acc;
     }
     for i in (0..count).step_by(ELEMENT_CHUNK) {
         let elements = (count - i).min(ELEMENT_CHUNK as i64) as usize;

@@ -3,7 +3,7 @@ use btvm::btf::{
     DecodedFloat::Finite,
     FloatFormat::{Float27, Float54},
 };
-use btvm::core::{encode_balanced_i64, encode_balanced_int, Trit, H};
+use btvm::core::{H, Trit, encode_balanced_i64, encode_balanced_int};
 use btvm::tef::TefProgram;
 use btvm::vm::{ExecState, ScheduleMode, Vm};
 use tasm::{assemble_to_bytes, disassemble_bytes};

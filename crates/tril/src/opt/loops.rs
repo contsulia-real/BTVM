@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use crate::mir::*;
 use crate::types::{Type, TypeRegistry};
 
-use super::const_prop::{collect_addr_taken, int_width, ConstVal};
-use super::liveness::{compute_live_out, LiveRanges};
+use super::const_prop::{ConstVal, collect_addr_taken, int_width};
+use super::liveness::{LiveRanges, compute_live_out};
 use super::{
     compute_local_ranges, locals_overlap, rewrite_term_targets, term_succs, trackable,
     visit_stmt_places, visit_term_places,
@@ -384,11 +384,7 @@ pub(super) fn hoist_loop_invariant_consts(func: &mut MirFunc, types: &TypeRegist
         });
         for p_idx in outside_preds {
             rewrite_term_targets(&mut func.blocks[p_idx].term, |t| {
-                if t.0 == header {
-                    pre_bb
-                } else {
-                    t
-                }
+                if t.0 == header { pre_bb } else { t }
             });
         }
 

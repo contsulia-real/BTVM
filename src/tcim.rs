@@ -4,7 +4,7 @@ use std::ops::{Range, RangeInclusive};
 use std::sync::{Arc, Mutex};
 
 use crate::btf::{self, DecodedFloat, FloatFormat, FloatFormat::*};
-use crate::core::{self, Trit, Width, BANK_SIZE};
+use crate::core::{self, BANK_SIZE, Trit, Width};
 use crate::isa::{InstructionMode, InstructionMode::*, Opcode};
 use crate::memory::Memory;
 use crate::vm::PendingJoin;
@@ -15,6 +15,8 @@ mod exec;
 mod planner;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_concurrency;
 
 pub(crate) use cache::DecodeCache;
 use exec::{

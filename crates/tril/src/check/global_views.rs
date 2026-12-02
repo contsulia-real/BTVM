@@ -170,7 +170,7 @@ impl FnChecker<'_, '_> {
         }
     }
 
-    fn live_global_sources(&self) -> impl Iterator<Item = GlobalSource> + '_ {
+    fn live_global_sources(&self) -> impl Iterator<Item = GlobalSource> + use<'_> {
         self.live_view_origins()
             .filter_map(GlobalSource::from_origin)
             .chain(self.active_borrows.iter().filter_map(|b| match &b.source {
@@ -190,10 +190,10 @@ impl FnChecker<'_, '_> {
         let mut sites = self.checker.global_view_checks.accesses.borrow_mut();
         for source in self.live_global_sources() {
             // Concrete paths were compared projection by projection in the lexical checker.
-            if let GlobalSource::Returned(_, exclusive) = source {
-                if write || exclusive {
-                    sites.push((source, Access::Place(path.root.0, write), span));
-                }
+            if let GlobalSource::Returned(_, exclusive) = source
+                && (write || exclusive)
+            {
+                sites.push((source, Access::Place(path.root.0, write), span));
             }
         }
     }

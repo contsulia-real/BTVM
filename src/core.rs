@@ -112,35 +112,37 @@ pub fn reduce_balanced(x: i128, w: u32) -> i64 {
 }
 
 pub fn add_mod(a: i64, b: i64, w: u32) -> i64 {
-    if let Some(&h) = FAST_ENCODE_BOUNDS.get(w as usize) {
-        if (-h..=h).contains(&a) && (-h..=h).contains(&b) {
-            let sum = a + b;
-            let modulus = 2 * h + 1;
-            return if sum > h {
-                sum - modulus
-            } else if sum < -h {
-                sum + modulus
-            } else {
-                sum
-            };
-        }
+    if let Some(&h) = FAST_ENCODE_BOUNDS.get(w as usize)
+        && (-h..=h).contains(&a)
+        && (-h..=h).contains(&b)
+    {
+        let sum = a + b;
+        let modulus = 2 * h + 1;
+        return if sum > h {
+            sum - modulus
+        } else if sum < -h {
+            sum + modulus
+        } else {
+            sum
+        };
     }
     reduce_balanced(i128::from(a) + i128::from(b), w)
 }
 
 pub fn sub_mod(a: i64, b: i64, w: u32) -> i64 {
-    if let Some(&h) = FAST_ENCODE_BOUNDS.get(w as usize) {
-        if (-h..=h).contains(&a) && (-h..=h).contains(&b) {
-            let diff = a - b;
-            let modulus = 2 * h + 1;
-            return if diff > h {
-                diff - modulus
-            } else if diff < -h {
-                diff + modulus
-            } else {
-                diff
-            };
-        }
+    if let Some(&h) = FAST_ENCODE_BOUNDS.get(w as usize)
+        && (-h..=h).contains(&a)
+        && (-h..=h).contains(&b)
+    {
+        let diff = a - b;
+        let modulus = 2 * h + 1;
+        return if diff > h {
+            diff - modulus
+        } else if diff < -h {
+            diff + modulus
+        } else {
+            diff
+        };
     }
     reduce_balanced(i128::from(a) - i128::from(b), w)
 }

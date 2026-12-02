@@ -268,10 +268,10 @@ impl<'a> LowerCtx<'a> {
             Type::String => self.drop_string(place),
             Type::List(lid) => {
                 if let Some(&glue_id) = self.list_drop_glue.get(&lid) {
-                    if let PlaceRoot::Local(loc) = place.root {
-                        if self.temp_locals.contains(&loc) {
-                            self.addr_taken_temps.insert(loc);
-                        }
+                    if let PlaceRoot::Local(loc) = place.root
+                        && self.temp_locals.contains(&loc)
+                    {
+                        self.addr_taken_temps.insert(loc);
                     }
                     self.emit(MirStmt::Call {
                         dst: None,
@@ -358,10 +358,10 @@ impl<'a> LowerCtx<'a> {
                 if vdef.len == 0 || !self.types.needs_drop(vdef.elem) {
                     return;
                 }
-                if let PlaceRoot::Local(lid) = place.root {
-                    if self.temp_locals.contains(&lid) {
-                        self.addr_taken_temps.insert(lid);
-                    }
+                if let PlaceRoot::Local(lid) = place.root
+                    && self.temp_locals.contains(&lid)
+                {
+                    self.addr_taken_temps.insert(lid);
                 }
                 let idx_p = self.new_temp(Type::I27);
                 self.emit(MirStmt::ConstInt {

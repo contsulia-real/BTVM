@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use btvm::core::{decode_balanced_i64, Trit};
+use btvm::core::{Trit, decode_balanced_i64};
 use btvm::isa::OPCODE_SPECS;
 use btvm::tef::TefProgram;
 use btvm::vm::{ExecState, Fault, FaultDetail, FaultKind, Vm};

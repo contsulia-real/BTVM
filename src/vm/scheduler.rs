@@ -1,0 +1,254 @@
+use std::sync::Arc;
+
+use crate::memory::AccessKind;
+use crate::tcim::{self, Control, MemoryAccess};
+use crate::worker_pool::Task;
+
+use super::{Controller, ExecState, Fault, FaultKind, ScheduleMode, Vm};
+
+impl Vm {
+    fn apply_control(&mut self, index: usize, control: Result<Control, Fault>) -> bool {
+        let controller = &mut self.controllers[index];
+        match control {
+            Ok(Control::Continue(next_pc)) => controller.pc = next_pc,
+            Ok(Control::SetFp { fp, next_pc }) => {
+                controller.fp = fp;
+                controller.pc = next_pc;
+            }
+            Ok(Control::Spawn {
+                target,
+                fp,
+                next_pc,
+            }) => {
+                controller.pc = next_pc;
+                let id = self.controllers.len() as i64;
+                self.controllers.push(Controller::new(id, target, fp));
+            }
+            Ok(Control::BlockJoin(join)) => controller.joining = Some(join),
+            Ok(Control::Syscall { .. }) => {
+                unreachable!("SYSCALL executes through execute_serial")
+            }
+            Ok(Control::Halt) => controller.exec = ExecState::Halted,
+            Err(fault) => controller.fail(fault),
+        }
+        self.controllers[index].exec != ExecState::Running
+    }
+
+    fn wake_joiners(&mut self) {
+        loop {
+            let mut newly_faulted = false;
+            for index in 0..self.controllers.len() {
+                let Some(join) = self.controllers[index].joining else {
+                    continue;
+                };
+                let state = self.controllers[join.target_cid as usize].exec;
+                if state != ExecState::Running {
+                    if let Err(error) =
+                        self.memory
+                            .check_range(join.dest_addr.into(), 1, AccessKind::Write)
+                    {
+                        let controller = &mut self.controllers[index];
+                        controller.fail(Fault::from_memory(controller.pc, error));
+                        newly_faulted = true;
+                        continue;
+                    }
+                    let memory = Self::exclusive(&mut self.memory);
+                    memory.write_trit_unchecked(join.dest_addr, state.to_trit());
+                    if memory.has_writable_exec() {
+                        memory.bump_code_epoch();
+                    }
+                    self.controllers[index].pc = join.next_pc;
+                    self.controllers[index].joining = None;
+                }
+            }
+            if !newly_faulted {
+                break;
+            }
+        }
+    }
+
+    fn resolve_deadlock(&mut self) -> bool {
+        if self
+            .controllers
+            .iter()
+            .all(|controller| !controller.is_waiting())
+        {
+            return false;
+        }
+
+        // With no ready controllers, every live controller has one edge to a live target.
+        // Repeatedly remove the vertices with no incoming edge. Only cycle members remain.
+        let mut incoming = vec![0; self.controllers.len()];
+        for join in self
+            .controllers
+            .iter()
+            .filter_map(|controller| controller.joining)
+        {
+            incoming[join.target_cid as usize] += 1;
+        }
+        let mut leaves: Vec<_> = self
+            .controllers
+            .iter()
+            .enumerate()
+            .filter(|(index, controller)| controller.is_waiting() && incoming[*index] == 0)
+            .map(|(index, _)| index)
+            .collect();
+        while let Some(index) = leaves.pop() {
+            let target = self.controllers[index].joining.unwrap().target_cid as usize;
+            incoming[target] -= 1;
+            if incoming[target] == 0 {
+                leaves.push(target);
+            }
+        }
+        for (controller, degree) in self.controllers.iter_mut().zip(incoming) {
+            if degree != 0 {
+                controller.fail(Fault {
+                    kind: FaultKind::ControllerDeadlock,
+                    pc: controller.pc,
+                    detail: None,
+                });
+            }
+        }
+        self.wake_joiners();
+        true
+    }
+
+    fn ready_from(&self, start: usize) -> Option<usize> {
+        let len = self.controllers.len();
+        (start..len)
+            .chain(0..start)
+            .find(|&i| self.controllers[i].is_ready())
+    }
+
+    fn execute_serial(&mut self, index: usize, plan: Result<tcim::Plan, Fault>) {
+        let writes_exec = plan.as_ref().is_ok_and(|p| p.writes_exec_region);
+        let cid = self.controllers[index].id();
+        let control = plan.map(|plan| {
+            self.record_execution(cid, plan.pc, plan.opcode);
+            plan.commit(MemoryAccess::Exclusive(Self::exclusive(&mut self.memory)));
+            plan.control
+        });
+        if writes_exec {
+            Self::exclusive(&mut self.memory).bump_code_epoch();
+        }
+        if let Ok(Control::Syscall {
+            resp_addr,
+            req,
+            next_pc,
+        }) = control
+        {
+            self.execute_syscall(index, resp_addr, req, next_pc);
+        } else if self.apply_control(index, control) {
+            self.wake_joiners();
+        }
+        self.cursor = (index + 1) % self.controllers.len();
+    }
+
+    fn execute_parallel_round(&mut self, first: usize) {
+        let len = self.controllers.len();
+        let mut batch: Vec<(usize, tcim::Plan)> = Vec::new();
+        for index in (first..len).chain(0..first) {
+            if self
+                .max_steps
+                .is_some_and(|limit| self.executed_steps + (batch.len() as u64) >= limit)
+            {
+                break;
+            }
+            if !self.controllers[index].is_ready() {
+                continue;
+            }
+            match tcim::plan(
+                Self::exclusive(&mut self.memory),
+                &mut self.decode_cache,
+                &self.controllers,
+                index,
+                true,
+            ) {
+                Ok(plan)
+                    if self.can_batch(index, &plan)
+                        && batch.iter().all(|(_, other)| !plan.conflicts_with(other)) =>
+                {
+                    batch.push((index, plan));
+                }
+                plan if batch.is_empty() => {
+                    self.execute_serial(index, plan);
+                    return;
+                }
+                // Replan this instruction after committing the preceding ones, since their
+                // writes may affect its operands, its instruction bytes or its fault.
+                _ => break,
+            }
+        }
+
+        if batch.len() == 1 {
+            let (index, plan) = batch.pop().unwrap();
+            if plan.commit_sharded(&mut self.memory, &mut self.pool) {
+                let cid = self.controllers[index].id();
+                self.record_execution(cid, plan.pc, plan.opcode);
+                self.single_runs += 1;
+                if plan.writes_exec_region {
+                    Self::exclusive(&mut self.memory).bump_code_epoch();
+                }
+                self.apply_control(index, Ok(plan.control));
+                self.cursor = (index + 1) % len;
+            } else {
+                self.execute_serial(index, Ok(plan));
+            }
+            return;
+        }
+        for (index, plan) in &batch {
+            let cid = self.controllers[*index].id();
+            self.record_execution(cid, plan.pc, plan.opcode);
+        }
+        let batch = Arc::new(batch);
+        let tasks = (0..batch.len())
+            .map(|i| {
+                let batch = Arc::clone(&batch);
+                let memory = Arc::clone(&self.memory);
+                Box::new(move || batch[i].1.commit(MemoryAccess::Shared(&memory))) as Task
+            })
+            .collect();
+        self.pool.execute(tasks);
+        self.parallel_batches += 1;
+        self.largest_batch = self.largest_batch.max(batch.len());
+        let mut stopped = false;
+        for &(index, ref plan) in batch.iter() {
+            stopped |= self.apply_control(index, Ok(plan.control));
+            self.cursor = (index + 1) % len;
+        }
+        if stopped {
+            self.wake_joiners();
+        }
+    }
+
+    fn can_batch(&self, index: usize, plan: &tcim::Plan) -> bool {
+        // A HALT with waiters also commits their JOIN writes.
+        let wakes_joiners = matches!(plan.control, Control::Halt)
+            && self.controllers.iter().any(|controller| {
+                controller
+                    .joining
+                    .is_some_and(|join| join.target_cid == index as i64)
+            });
+        !plan.requires_serial() && !wakes_joiners
+    }
+
+    pub(super) fn schedule(&mut self, mode: ScheduleMode) -> bool {
+        let Some(index) = self.ready_from(self.cursor) else {
+            return self.resolve_deadlock();
+        };
+        match mode {
+            ScheduleMode::RoundRobin => {
+                let plan = tcim::plan(
+                    Self::exclusive(&mut self.memory),
+                    &mut self.decode_cache,
+                    &self.controllers,
+                    index,
+                    false,
+                );
+                self.execute_serial(index, plan);
+            }
+            ScheduleMode::BankParallel => self.execute_parallel_round(index),
+        }
+        true
+    }
+}

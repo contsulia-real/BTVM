@@ -533,10 +533,12 @@ fn compacts_unused_locals_while_preserving_overlap_clusters() {
     assert_eq!(func.locals[a_id.0].fp_neg_offset, 27);
     assert_eq!(func.locals[u1_id.0].fp_neg_offset, 54);
     assert_eq!(func.locals[u2_id.0].fp_neg_offset, 28);
-    assert!(!func.blocks[0]
-        .stmts
-        .iter()
-        .any(|s| matches!(s, MirStmt::LifetimeStart(_))));
+    assert!(
+        !func.blocks[0]
+            .stmts
+            .iter()
+            .any(|s| matches!(s, MirStmt::LifetimeStart(_)))
+    );
 }
 
 #[test]
@@ -638,10 +640,12 @@ fn brcmp_fusion_skips_float_and_live_cond() {
         .iter()
         .find(|f| f.symbol == "check_float")
         .unwrap();
-    assert!(!float_fn
-        .blocks
-        .iter()
-        .any(|bb| matches!(bb.term, MirTerm::BranchCmp { .. })));
+    assert!(
+        !float_fn
+            .blocks
+            .iter()
+            .any(|bb| matches!(bb.term, MirTerm::BranchCmp { .. }))
+    );
 
     let live_fn = mir
         .funcs

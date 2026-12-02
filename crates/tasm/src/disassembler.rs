@@ -3,10 +3,10 @@
 use std::fmt::Write;
 
 use btvm::btf::FloatFormat::Float27;
-use btvm::core::{decode_balanced_i64, trit_chars, Trit};
+use btvm::core::{Trit, decode_balanced_i64, trit_chars};
 use btvm::isa::{
-    decode_instruction, AddrDesc, DecodeError, Instruction, InstructionMode, Opcode, Operand,
-    QtyDesc, TargetDesc, CONCURRENCY_OPCODE_ID, FLOAT_OPCODE_ID,
+    AddrDesc, CONCURRENCY_OPCODE_ID, DecodeError, FLOAT_OPCODE_ID, Instruction, InstructionMode,
+    Opcode, Operand, QtyDesc, TargetDesc, decode_instruction,
 };
 use btvm::tef::{TefError, TefProgram};
 
@@ -159,8 +159,8 @@ mod tests {
     use super::*;
     use crate::assembler::{assemble, assemble_to_bytes};
     use btvm::btf::FloatFormat::Float54;
-    use btvm::core::{encode_balanced_i64, Width, H, M};
-    use btvm::isa::{encode_instruction, OpcodeGroup, OperandKind, OPCODE_SPECS};
+    use btvm::core::{H, M, Width, encode_balanced_i64};
+    use btvm::isa::{OPCODE_SPECS, OpcodeGroup, OperandKind, encode_instruction};
     use btvm::memory::Permissions;
     use btvm::tef::TefSegment;
 

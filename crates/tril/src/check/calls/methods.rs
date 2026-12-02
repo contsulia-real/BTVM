@@ -119,59 +119,59 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         {
             return self.check_cmp3_from_lhs(recv_typed, &explicit_args[0], span);
         }
-        if let Type::Vec(vid) = recv_typed.ty {
-            if let Some(builtin) = self.check_vec_builtin_method(
+        if let Type::Vec(vid) = recv_typed.ty
+            && let Some(builtin) = self.check_vec_builtin_method(
                 recv_typed.clone(),
                 vid,
                 method,
                 explicit_args,
                 span,
                 is_infix,
-            )? {
-                if !generics.is_empty() {
-                    return Err(CompileError::new(
-                        span,
-                        format!("built-in method `vec.{method}` does not take generic parameters"),
-                    ));
-                }
-                return Ok(builtin);
+            )?
+        {
+            if !generics.is_empty() {
+                return Err(CompileError::new(
+                    span,
+                    format!("built-in method `vec.{method}` does not take generic parameters"),
+                ));
             }
+            return Ok(builtin);
         }
-        if matches!(recv_typed.ty, Type::List(_)) {
-            if let Some(builtin) = self.check_list_builtin_method(
+        if matches!(recv_typed.ty, Type::List(_))
+            && let Some(builtin) = self.check_list_builtin_method(
                 recv_typed.clone(),
                 recv_is_move,
                 method,
                 explicit_args,
                 span,
                 is_infix,
-            )? {
-                if !generics.is_empty() {
-                    return Err(CompileError::new(
-                        span,
-                        format!("built-in method `list.{method}` does not take generic parameters"),
-                    ));
-                }
-                return Ok(builtin);
+            )?
+        {
+            if !generics.is_empty() {
+                return Err(CompileError::new(
+                    span,
+                    format!("built-in method `list.{method}` does not take generic parameters"),
+                ));
             }
+            return Ok(builtin);
         }
-        if let Type::Ptr(pid) = recv_typed.ty {
-            if let Some(builtin) = self.check_ptr_builtin_method(
+        if let Type::Ptr(pid) = recv_typed.ty
+            && let Some(builtin) = self.check_ptr_builtin_method(
                 recv_typed.clone(),
                 pid,
                 method,
                 explicit_args,
                 span,
                 is_infix,
-            )? {
-                if !generics.is_empty() {
-                    return Err(CompileError::new(
-                        span,
-                        format!("built-in method `ptr.{method}` does not take generic parameters"),
-                    ));
-                }
-                return Ok(builtin);
+            )?
+        {
+            if !generics.is_empty() {
+                return Err(CompileError::new(
+                    span,
+                    format!("built-in method `ptr.{method}` does not take generic parameters"),
+                ));
             }
+            return Ok(builtin);
         }
 
         if let Some(result) = self.call_generic_iface_method(
@@ -415,29 +415,28 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
             }
         }
 
-        if generics.is_empty() {
-            if let Some(binding) = self
+        if generics.is_empty()
+            && let Some(binding) = self
                 .scope
                 .visible_ext_methods
                 .get(&(recv_typed.ty, method.to_string()))
-            {
-                let sig = binding.resolve(span)?;
-                if is_infix && sig.params.len() != 2 {
-                    return Err(CompileError::new(
-                        span,
-                        format!(
-                            "infix method '{method}' must accept exactly 1 explicit argument (found {})",
-                            sig.params.len().saturating_sub(1)
-                        ),
-                    ));
-                }
-                let mut all_args = Vec::with_capacity(1 + explicit_args.len());
-                all_args.push(recv_expr);
-                for a in explicit_args {
-                    all_args.push(a);
-                }
-                return self.check_call_with_args(&sig, method, &all_args, Some(recv_typed), span);
+        {
+            let sig = binding.resolve(span)?;
+            if is_infix && sig.params.len() != 2 {
+                return Err(CompileError::new(
+                    span,
+                    format!(
+                        "infix method '{method}' must accept exactly 1 explicit argument (found {})",
+                        sig.params.len().saturating_sub(1)
+                    ),
+                ));
             }
+            let mut all_args = Vec::with_capacity(1 + explicit_args.len());
+            all_args.push(recv_expr);
+            for a in explicit_args {
+                all_args.push(a);
+            }
+            return self.check_call_with_args(&sig, method, &all_args, Some(recv_typed), span);
         }
 
         let ext_candidates = self.collect_generic_ext_candidates(recv_typed.ty, method, span)?;

@@ -2,7 +2,7 @@
 
 **BTVM（Balanced Ternary Virtual Machine）** 是一套采用纯平衡三进制与存算一体（TCIM, Ternary Computing-in-Memory）架构的独立计算系统及 Rust 参考实现。
 
-- 当前版本：`0.1.0`（Rust 2021）
+- 当前版本：`0.1.0`（Rust 2024）
 - 依赖分层：核心执行库（`--no-default-features`）、TASM 汇编/反汇编工具链（`crates/tasm`）与 Tril 编译器（`crates/tril` / `talc`）**0 外部依赖**；`std-host`（`btvm` CLI/`StdHost` 默认特性）仅引入 `cap-std = "4.0.3"` 提供 OS 句柄级目录沙箱（规避 `RUSTSEC-2026-0482`）；工程包管理器 `crates/trit`（`trit` CLI）仅引入 `serde` + `toml` 解析 `trit.toml`
 - 安全性：全工作区 Rust 源码零 `unsafe`（`clippy --workspace --all-targets -- -F unsafe_code`）
 - 架构与语言规范：[docs/BTVM-Specification.md](docs/BTVM-Specification.md) · [docs/Tril-Specification.md](docs/Tril-Specification.md) · [docs/BTVM-Library-Specification.md](docs/BTVM-Library-Specification.md)

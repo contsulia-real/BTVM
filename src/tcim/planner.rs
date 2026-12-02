@@ -1,15 +1,15 @@
 use crate::btf::{self, FloatFormat::*};
-use crate::core::{self, Trit, Width, H};
+use crate::core::{self, H, Trit, Width};
 use crate::isa::{
-    decode_instruction_into, AddrDesc, DecodeError, DecodedInstruction, InstructionMode::*, Opcode,
-    Operand, QtyDesc, TargetDesc,
+    AddrDesc, DecodeError, DecodedInstruction, InstructionMode::*, Opcode, Operand, QtyDesc,
+    TargetDesc, decode_instruction_into,
 };
 use crate::memory::{AccessKind, Memory};
 use crate::vm::{Controller, ExecState, Fault, FaultDetail, FaultKind, PendingJoin};
 
 use super::{
-    access_layout, compare, BankRanges, Control, DataPlan, DecodeCache, Extent, MemoryAccess,
-    Operation, Plan, Span,
+    BankRanges, Control, DataPlan, DecodeCache, Extent, MemoryAccess, Operation, Plan, Span,
+    access_layout, compare,
 };
 
 pub(crate) fn plan(
@@ -456,10 +456,10 @@ impl Planner<'_> {
         }
         let (outputs, inputs) = spans[..extents.len()].split_at(output_count);
         let vector_inputs = if opcode == LUT3 { &inputs[1..] } else { inputs };
-        if let [a, b] = outputs {
-            if a.overlaps(*b) {
-                return Err(illegal);
-            }
+        if let [a, b] = outputs
+            && a.overlaps(*b)
+        {
+            return Err(illegal);
         }
         if !matches!(opcode, COPY | SUM | DOT | TDOT) {
             for output in outputs {

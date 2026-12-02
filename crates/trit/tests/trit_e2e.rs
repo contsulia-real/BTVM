@@ -32,12 +32,12 @@ fn ensure_btvm_binary(scratch: &Path) -> PathBuf {
         if direct.is_file() {
             return direct;
         }
-        if parent.file_name().is_some_and(|n| n == "deps") {
-            if let Some(grand) = parent.parent() {
-                let up = grand.join(&exe_name);
-                if up.is_file() {
-                    return up;
-                }
+        if parent.file_name().is_some_and(|n| n == "deps")
+            && let Some(grand) = parent.parent()
+        {
+            let up = grand.join(&exe_name);
+            if up.is_file() {
+                return up;
             }
         }
     }

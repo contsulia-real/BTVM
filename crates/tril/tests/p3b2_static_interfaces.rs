@@ -107,10 +107,22 @@ fn attached_destructor_cannot_satisfy_interface_requirement() {
 #[test]
 fn implementation_diagnostics() {
     for (src, expected) in [
-        ("interface I { func get(self) -> i27 }\nstruct S: I { val x: i27 }", "missing method"),
-        ("interface I { func get(self) -> i27 }\nextend i27: I { func get(var self) -> i27 { return 1 } }", "signature mismatch"),
-        ("interface I { func get(self) -> i27 }\nextend i27: I { func other(self) -> unit { return } }", "extra method"),
-        ("interface I { func get(self) -> i27 }\nstruct S { val x: i27 }\nfunc read<T: I>(x: T) -> i27 { return 0 }\nfunc invalid() -> i27 { return read(S { x: 1 }) }", "does not implement"),
+        (
+            "interface I { func get(self) -> i27 }\nstruct S: I { val x: i27 }",
+            "missing method",
+        ),
+        (
+            "interface I { func get(self) -> i27 }\nextend i27: I { func get(var self) -> i27 { return 1 } }",
+            "signature mismatch",
+        ),
+        (
+            "interface I { func get(self) -> i27 }\nextend i27: I { func other(self) -> unit { return } }",
+            "extra method",
+        ),
+        (
+            "interface I { func get(self) -> i27 }\nstruct S { val x: i27 }\nfunc read<T: I>(x: T) -> i27 { return 0 }\nfunc invalid() -> i27 { return read(S { x: 1 }) }",
+            "does not implement",
+        ),
     ] {
         let err = tril::check(&format!("{src}\nfunc main() -> i27 {{ return 0 }}")).unwrap_err();
         assert!(err.to_string().contains(expected), "{err}");

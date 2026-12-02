@@ -444,10 +444,12 @@ func main() -> i27 { return 0 }";
         check_modules(direct, &[("lib", lib)]).unwrap();
         let private = "use lib.Hidden
 func main() -> i27 { return 0 }";
-        assert!(check_modules(private, &[("lib", lib)])
-            .unwrap_err()
-            .message
-            .contains("private"));
+        assert!(
+            check_modules(private, &[("lib", lib)])
+                .unwrap_err()
+                .message
+                .contains("private")
+        );
     }
 
     #[test]

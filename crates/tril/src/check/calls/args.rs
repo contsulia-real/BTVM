@@ -590,36 +590,36 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
     ) -> Result<TypedExpr, CompileError> {
         let elem = self.checker.types.slice_def(slice_id).elem;
         let ty = Type::Slice(slice_id);
-        if let [arg] = args {
-            if let ExprKind::Spread(source) = &arg.kind {
-                let source = match first {
-                    Some(s) => s,
-                    None => self.check_expr(source, None)?,
-                };
-                let actual = self.spread_element(&source)?;
-                if actual != elem
-                    && !matches!((actual, elem), (Type::IfaceView(a,true),Type::IfaceView(b,false)) if a == b)
-                {
-                    return Err(CompileError::new(
-                        arg.span,
-                        format!(
-                            "spread requires identical element layouts: expected {}, found {}",
-                            self.checker.types.type_name(elem),
-                            self.checker.types.type_name(actual)
-                        ),
-                    ));
-                }
-                self.borrow_variadic_place(&source, exclusive)?;
-                self.hold_expr_borrows(&source);
-                return Ok(TypedExpr {
-                    kind: TypedExprKind::SpreadSlice {
-                        source: Box::new(source),
-                        slice_id,
-                    },
-                    ty,
-                    span,
-                });
+        if let [arg] = args
+            && let ExprKind::Spread(source) = &arg.kind
+        {
+            let source = match first {
+                Some(s) => s,
+                None => self.check_expr(source, None)?,
+            };
+            let actual = self.spread_element(&source)?;
+            if actual != elem
+                && !matches!((actual, elem), (Type::IfaceView(a,true),Type::IfaceView(b,false)) if a == b)
+            {
+                return Err(CompileError::new(
+                    arg.span,
+                    format!(
+                        "spread requires identical element layouts: expected {}, found {}",
+                        self.checker.types.type_name(elem),
+                        self.checker.types.type_name(actual)
+                    ),
+                ));
             }
+            self.borrow_variadic_place(&source, exclusive)?;
+            self.hold_expr_borrows(&source);
+            return Ok(TypedExpr {
+                kind: TypedExprKind::SpreadSlice {
+                    source: Box::new(source),
+                    slice_id,
+                },
+                ty,
+                span,
+            });
         }
         let mut elems = Vec::with_capacity(args.len());
         for arg in args {

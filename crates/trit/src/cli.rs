@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use crate::manifest::{discover_manifest, load_project_context};
 use crate::pipeline::{
-    build_context, check_context, run_context, scaffold_project, test_context, EmitMode,
-    RunOptions, TargetSelector,
+    EmitMode, RunOptions, TargetSelector, build_context, check_context, run_context,
+    scaffold_project, test_context,
 };
 
 const VERSION: &str = concat!("trit ", env!("CARGO_PKG_VERSION"), "\n");
@@ -78,11 +78,7 @@ where
             } else {
                 let _ = writeln!(err, "trit: {msg}");
             }
-            if usage_err {
-                2
-            } else {
-                1
-            }
+            if usage_err { 2 } else { 1 }
         }
     }
 }

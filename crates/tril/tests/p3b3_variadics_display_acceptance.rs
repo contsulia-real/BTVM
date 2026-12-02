@@ -218,7 +218,9 @@ fn spread_lvalue_and_temporary_vectors_and_lists() {
 #[test]
 fn slice_index_traps_at_both_bounds() {
     for call in ["at(-1, 7)", "at(1, 7)", "at(0)"] {
-        let src = format!("func at(i: i27, ...xs: i27) -> i27 {{ return xs[i] }}\nfunc main() -> i27 {{ return {call} }}");
+        let src = format!(
+            "func at(i: i27, ...xs: i27) -> i27 {{ return xs[i] }}\nfunc main() -> i27 {{ return {call} }}"
+        );
         let tef = tril::compile_to_tef(&src).unwrap();
         for mode in MODES {
             let mut vm = Vm::load(&tef).unwrap();

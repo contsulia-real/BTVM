@@ -8,7 +8,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process;
 
-use tril::{build_simple_package_graph, CompileKind, PackageGraph};
+use tril::{CompileKind, PackageGraph, build_simple_package_graph};
 
 const VERSION: &str = concat!("talc ", env!("CARGO_PKG_VERSION"), "\n");
 
@@ -579,8 +579,10 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(bad, 2);
-        assert!(String::from_utf8(err2)
-            .unwrap()
-            .contains("--emit-map requires --emit=tef"));
+        assert!(
+            String::from_utf8(err2)
+                .unwrap()
+                .contains("--emit-map requires --emit=tef")
+        );
     }
 }

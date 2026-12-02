@@ -3,6 +3,12 @@
 use crate::diag::CompileError;
 use crate::span::Span;
 
+mod string;
+#[cfg(test)]
+mod tests;
+
+use string::{InterpFrame, scan_string_segment};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kw {
     Val,
@@ -148,151 +154,6 @@ fn keyword_of(ident: &str) -> Option<Kw> {
         "to" => Some(Kw::To),
         _ => None,
     }
-}
-
-struct InterpFrame {
-    quote: u8,
-    brace_depth: usize,
-    start: usize,
-    start_line: usize,
-    start_col: usize,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn scan_string_segment(
-    src: &str,
-    quote: u8,
-    continuing: bool,
-    seg_start: usize,
-    seg_line: usize,
-    seg_col: usize,
-    i: &mut usize,
-    line: &mut usize,
-    col: &mut usize,
-    tokens: &mut Vec<Token>,
-    interp_stack: &mut Vec<InterpFrame>,
-) -> Result<(), CompileError> {
-    let bytes = src.as_bytes();
-    let advance_char = |idx: &mut usize, l: &mut usize, c: &mut usize| -> Option<char> {
-        if *idx >= bytes.len() {
-            return None;
-        }
-        let ch = src[*idx..].chars().next()?;
-        *idx += ch.len_utf8();
-        if ch == '\n' {
-            *l += 1;
-            *c = 1;
-        } else {
-            *c += 1;
-        }
-        Some(ch)
-    };
-
-    let mut value = String::new();
-    while *i < bytes.len() {
-        let ch = bytes[*i];
-        if ch == b'\n' || ch == b'\r' {
-            return Err(CompileError::new(
-                Span::new(seg_start, *i, seg_line, seg_col),
-                "unterminated string literal",
-            ));
-        }
-        if ch == quote {
-            advance_char(i, line, col);
-            let kind = if continuing {
-                TokenKind::StringInterpEnd(value)
-            } else {
-                TokenKind::StringLit(value)
-            };
-            tokens.push(Token {
-                kind,
-                span: Span::new(seg_start, *i, seg_line, seg_col),
-            });
-            return Ok(());
-        }
-        if ch == b'$' && bytes.get(*i + 1) == Some(&b'{') {
-            advance_char(i, line, col);
-            advance_char(i, line, col);
-            let kind = if continuing {
-                TokenKind::StringInterpMid(value)
-            } else {
-                TokenKind::StringInterpStart(value)
-            };
-            tokens.push(Token {
-                kind,
-                span: Span::new(seg_start, *i, seg_line, seg_col),
-            });
-            interp_stack.push(InterpFrame {
-                quote,
-                brace_depth: 0,
-                start: seg_start,
-                start_line: seg_line,
-                start_col: seg_col,
-            });
-            return Ok(());
-        }
-        if ch == b'\\' {
-            let esc_start = *i;
-            let esc_line = *line;
-            let esc_col = *col;
-            advance_char(i, line, col);
-            if *i >= bytes.len() {
-                return Err(CompileError::new(
-                    Span::new(esc_start, *i, esc_line, esc_col),
-                    "incomplete escape sequence",
-                ));
-            }
-            let esc = bytes[*i];
-            advance_char(i, line, col);
-            match esc {
-                b'n' => value.push('\n'),
-                b'r' => value.push('\r'),
-                b't' => value.push('\t'),
-                b'\\' => value.push('\\'),
-                b'\'' => value.push('\''),
-                b'"' => value.push('"'),
-                b'$' => value.push('$'),
-                b'0' => value.push('\0'),
-                b'x' => {
-                    if *i + 2 > bytes.len() {
-                        return Err(CompileError::new(
-                            Span::new(esc_start, *i, esc_line, esc_col),
-                            "incomplete \\xNN hex escape",
-                        ));
-                    }
-                    let hex = &src[*i..*i + 2];
-                    let byte = u8::from_str_radix(hex, 16).map_err(|_| {
-                        CompileError::new(
-                            Span::new(esc_start, *i + 2, esc_line, esc_col),
-                            format!("invalid \\xNN escape '\\x{hex}'"),
-                        )
-                    })?;
-                    advance_char(i, line, col);
-                    advance_char(i, line, col);
-                    if byte >= 0x80 {
-                        return Err(CompileError::new(
-                            Span::new(esc_start, *i, esc_line, esc_col),
-                            "\\xNN escape must be valid UTF-8 byte (< 0x80)",
-                        ));
-                    }
-                    value.push(byte as char);
-                }
-                other => {
-                    return Err(CompileError::new(
-                        Span::new(esc_start, *i, esc_line, esc_col),
-                        format!("invalid escape '\\{}'", other as char),
-                    ));
-                }
-            }
-        } else if let Some(ch) = advance_char(i, line, col) {
-            value.push(ch);
-        }
-    }
-
-    Err(CompileError::new(
-        Span::new(seg_start, *i, seg_line, seg_col),
-        "unterminated string literal",
-    ))
 }
 
 pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
@@ -748,7 +609,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
                 return Err(CompileError::new(
                     Span::new(start, start + 2, start_line, start_col),
                     "expected '...' or a single '.'",
-                ))
+                ));
             }
             (b'.', _) => (TokenKind::Dot, 1),
             (b'?', _) => (TokenKind::Question, 1),
@@ -793,67 +654,4 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
         span: Span::new(i, i, line, col),
     });
     Ok(tokens)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ellipsis_and_member_dot() {
-        let tokens = tokenize("...x.y").unwrap();
-        assert_eq!(tokens[0].kind, TokenKind::Ellipsis);
-        assert_eq!(tokens[2].kind, TokenKind::Dot);
-        assert!(tokenize("..").is_err());
-    }
-
-    #[test]
-    fn greedy_0t_and_context_newlines() {
-        // `0t++` is a single greedy 2-trit literal; `0t+ + 1` splits into 1-trit literal `+` 1.
-        let t1 = tokenize("val x = 0t++\nval y = (0t+\n+ 1)").unwrap();
-        assert!(t1.iter().any(|t| matches!(
-            &t.kind,
-            TokenKind::TritLit {
-                raw,
-                single_trit: false
-            } if raw == "++"
-        )));
-        // Inside parens, newlines are suppressed!
-        let paren_idx = t1.iter().position(|t| t.kind == TokenKind::LParen).unwrap();
-        let rparen_idx = t1.iter().position(|t| t.kind == TokenKind::RParen).unwrap();
-        assert!(t1[paren_idx..=rparen_idx]
-            .iter()
-            .all(|t| t.kind != TokenKind::Newline));
-        assert!(matches!(
-            &t1[paren_idx + 1].kind,
-            TokenKind::TritLit {
-                raw,
-                single_trit: true
-            } if raw == "+"
-        ));
-        assert_eq!(t1[paren_idx + 2].kind, TokenKind::Plus);
-    }
-
-    #[test]
-    fn rejects_invalid_escapes_and_underscores() {
-        assert!(tokenize("100__0").is_err());
-        assert!(tokenize("0t+_").is_err());
-        assert!(tokenize("0t+__0").is_err());
-        assert!(tokenize("'bad\\q'").is_err());
-        assert!(tokenize("'line\nbreak'").is_err());
-    }
-
-    #[test]
-    fn lexes_pub_keyword_and_raw_asm_block() {
-        let toks = tokenize(
-            "pub func f() -> unit { unsafe { asm { ADD.27 [x], [a], [b], 1 ; } comment\n SYSCALL [resp], [req] } }",
-        )
-        .unwrap();
-        assert!(matches!(toks[0].kind, TokenKind::Kw(Kw::Pub)));
-        assert!(toks.iter().any(|t| matches!(
-            &t.kind,
-            TokenKind::AsmBody(raw) if raw.contains("ADD.27 [x]") && raw.contains("SYSCALL [resp]")
-        )));
-        assert!(tokenize("asm { ADD.27 [x], [a], [b], 1").is_err());
-    }
 }

@@ -590,22 +590,26 @@ fn parser_disambiguation_and_negative_generic_errors() {
     );
 
     assert!(check_err("func main<T>() -> i27 { return 0 }").contains("cannot have generic"));
-    assert!(check_err(
-        "func f<T>(x: T) -> T { return x }\nfunc main() -> i27 { return f<i27, bool>(1) }"
-    )
-    .contains("generic"));
+    assert!(
+        check_err(
+            "func f<T>(x: T) -> T { return x }\nfunc main() -> i27 { return f<i27, bool>(1) }"
+        )
+        .contains("generic")
+    );
     assert!(check_err(
         "func same<T>(a: T, b: T) -> T { return a }\nfunc main() -> i27 { return same(1, true) }"
     )
     .contains("conflicting types"));
-    assert!(check_err(
-        "func empty<T>() -> i27 { return 0 }\nfunc main() -> i27 { return empty() }"
-    )
-    .contains("cannot infer"));
-    assert!(check_err(
-        "func plain(x: i27) -> i27 { return x }\nfunc main() -> i27 { return plain<i27>(1) }"
-    )
-    .contains("not generic"));
+    assert!(
+        check_err("func empty<T>() -> i27 { return 0 }\nfunc main() -> i27 { return empty() }")
+            .contains("cannot infer")
+    );
+    assert!(
+        check_err(
+            "func plain(x: i27) -> i27 { return x }\nfunc main() -> i27 { return plain<i27>(1) }"
+        )
+        .contains("not generic")
+    );
     assert!(check_err("struct R<T> { val x: T, func drop(var self) -> unit {} }\nfunc main() -> i27 { val r = R { x: 1 }; r.drop(); return 0 }").contains("forbidden"));
     assert!(
         check_err("func<T> T.foo(self) -> i27 { return 0 }\nfunc main() -> i27 { return 0 }")

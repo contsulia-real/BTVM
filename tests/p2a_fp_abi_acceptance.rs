@@ -1,5 +1,5 @@
-use btvm::core::{decode_balanced_i64, encode_balanced_i64, Width, H};
-use btvm::isa::{decode_instruction, DecodeError};
+use btvm::core::{H, Width, decode_balanced_i64, encode_balanced_i64};
+use btvm::isa::{DecodeError, decode_instruction};
 use btvm::tef::TefProgram;
 use btvm::vm::{ExecState, FaultDetail, FaultKind, ScheduleMode, Vm};
 use tasm::{assemble, disassemble};
@@ -129,7 +129,9 @@ fn escape_subtags_validate_before_fetching_the_offset() {
 
 #[test]
 fn fp_restoration_unmapped_values_and_overflow_are_atomic() {
-    let source = format!(".entry 0\n.segment code, 0, x\nSETFP [1270]\nSETFP [FP-270]\nGETFP [1100]\nSETFP [[FP+27]]\nSETFP [FP+1]\n.segment slot, 1027, r\n.word {H}\n.segment saved, 1100, rw\n.word 0");
+    let source = format!(
+        ".entry 0\n.segment code, 0, x\nSETFP [1270]\nSETFP [FP-270]\nGETFP [1100]\nSETFP [[FP+27]]\nSETFP [FP+1]\n.segment slot, 1027, r\n.word {H}\n.segment saved, 1100, rw\n.word 0"
+    );
     let mut vm = Vm::load(&program(&source)).unwrap();
     for _ in 0..4 {
         vm.step();
@@ -150,7 +152,9 @@ fn spawn_resolves_target_frame_fallthrough_then_destination() {
         ("101", "[202]", H - 41, H + 1, FaultKind::AddressOverflow),
         ("101", "[202]", 0, 303, FaultKind::AccessViolation),
     ] {
-        let source = format!(".entry {entry}\n.segment code, {entry}, x\nSPAWN [303], {target}, {frame}\n.segment out, 303, r\n.word -7");
+        let source = format!(
+            ".entry {entry}\n.segment code, {entry}, x\nSPAWN [303], {target}, {frame}\n.segment out, 303, r\n.word -7"
+        );
         let mut vm = Vm::load(&program(&source)).unwrap();
         assert_eq!(vm.run(), ExecState::Faulted);
         assert_eq!(

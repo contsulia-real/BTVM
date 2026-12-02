@@ -114,18 +114,18 @@ pub(super) fn collect_addr_taken(func: &MirFunc, ranges: &[(i64, i64)]) -> HashS
                 _ => {}
             }
             visit_stmt_places(stmt, |p, _| {
-                if let PlaceRoot::Local(id) = p.root {
-                    if p.offset_trits != 0 || p.ty != func.locals[id.0].ty {
-                        out.insert(id);
-                    }
+                if let PlaceRoot::Local(id) = p.root
+                    && (p.offset_trits != 0 || p.ty != func.locals[id.0].ty)
+                {
+                    out.insert(id);
                 }
             });
         }
         visit_term_places(&bb.term, |p| {
-            if let PlaceRoot::Local(id) = p.root {
-                if p.offset_trits != 0 || p.ty != func.locals[id.0].ty {
-                    out.insert(id);
-                }
+            if let PlaceRoot::Local(id) = p.root
+                && (p.offset_trits != 0 || p.ty != func.locals[id.0].ty)
+            {
+                out.insert(id);
             }
         });
     }
@@ -171,10 +171,8 @@ fn invalidate_written_places(
     ranges: &[(i64, i64)],
 ) {
     visit_stmt_places(stmt, |p, is_write| {
-        if is_write {
-            if let PlaceRoot::Local(id) = p.root {
-                invalidate_local(id, consts, copies, ranges);
-            }
+        if is_write && let PlaceRoot::Local(id) = p.root {
+            invalidate_local(id, consts, copies, ranges);
         }
     });
 }
@@ -184,12 +182,11 @@ fn resolve_place(
     copies: &HashMap<LocalId, Place>,
     addr_taken: &HashSet<LocalId>,
 ) -> Place {
-    if let Some(id) = trackable(place, addr_taken) {
-        if let Some(&alias) = copies.get(&id) {
-            if alias.ty == place.ty {
-                return alias;
-            }
-        }
+    if let Some(id) = trackable(place, addr_taken)
+        && let Some(&alias) = copies.get(&id)
+        && alias.ty == place.ty
+    {
+        return alias;
     }
     place
 }
@@ -292,10 +289,9 @@ fn update_const_copy_state(
         MirStmt::Copy { dst, src } => {
             if let (Some(dst_id), Some(_src_id)) =
                 (trackable(*dst, addr_taken), trackable(*src, addr_taken))
+                && dst.ty == src.ty
             {
-                if dst.ty == src.ty {
-                    copies.insert(dst_id, *src);
-                }
+                copies.insert(dst_id, *src);
             }
         }
         _ => {}
@@ -562,11 +558,11 @@ pub(super) fn optimize_block(
         }
 
         // Skip self-copies immediately.
-        if let MirStmt::Copy { dst, src } = stmt {
-            if dst == src {
-                changed = true;
-                continue;
-            }
+        if let MirStmt::Copy { dst, src } = stmt
+            && dst == src
+        {
+            changed = true;
+            continue;
         }
 
         // Fold known constants & algebraic identities cleanly.
@@ -574,11 +570,11 @@ pub(super) fn optimize_block(
             stmt = folded;
             changed = true;
         }
-        if let MirStmt::Copy { dst, src } = stmt {
-            if dst == src {
-                changed = true;
-                continue;
-            }
+        if let MirStmt::Copy { dst, src } = stmt
+            && dst == src
+        {
+            changed = true;
+            continue;
         }
 
         // Update tracked constants & copies after computing statement effects.

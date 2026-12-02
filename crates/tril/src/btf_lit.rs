@@ -5,7 +5,7 @@
 
 use std::cmp::Ordering;
 
-use btvm::btf::{encode27, encode54, DecodedFloat, FloatFormat};
+use btvm::btf::{DecodedFloat, FloatFormat, encode27, encode54};
 use btvm::core::Trit;
 
 #[derive(Clone, Debug, Eq, PartialEq)]

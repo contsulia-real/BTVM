@@ -343,11 +343,13 @@ fn talc_run(args: Vec<OsString>, out: &mut Vec<u8>, err: &mut Vec<u8>) -> i32 {
 #[test]
 fn rejects_module_visibility_ambiguity_cycles_and_reserved_std() {
     // Private item cannot be imported or called.
-    assert!(tril::check_modules(
-        "use m.hidden\nfunc main() -> i27 { return hidden() }",
-        &[("m", "func hidden() -> i27 { return 1 }")]
-    )
-    .is_err());
+    assert!(
+        tril::check_modules(
+            "use m.hidden\nfunc main() -> i27 { return hidden() }",
+            &[("m", "func hidden() -> i27 { return 1 }")]
+        )
+        .is_err()
+    );
 
     // Private field blocks external struct literal construction & external field read.
     assert!(tril::check_modules(
@@ -368,42 +370,50 @@ fn rejects_module_visibility_ambiguity_cycles_and_reserved_std() {
     .is_err());
 
     // Private method on pub struct rejected externally.
-    assert!(tril::check_modules(
-        "use m.S\nfunc main() -> i27 { val s = S { x: 2 }; return s.priv_fn() }",
-        &[(
-            "m",
-            "pub struct S { pub val x: i27, func priv_fn(self) -> i27 { return self.x } }"
-        )]
-    )
-    .is_err());
+    assert!(
+        tril::check_modules(
+            "use m.S\nfunc main() -> i27 { val s = S { x: 2 }; return s.priv_fn() }",
+            &[(
+                "m",
+                "pub struct S { pub val x: i27, func priv_fn(self) -> i27 { return self.x } }"
+            )]
+        )
+        .is_err()
+    );
 
     // Cross-module extension method requires explicit `use`, and ambiguity fails.
-    assert!(tril::check_modules(
-        "use b\nfunc main() -> i27 { return (3).twice() }",
-        &[
-            ("a", "pub func i27.twice(self) -> i27 { return self * 2 }"),
-            ("b", "use a\npub func ok() -> i27 { return 1 }"),
-        ]
-    )
-    .is_err());
-    assert!(tril::check_modules(
-        "use a\nuse b\nfunc main() -> i27 { return (3).twice() }",
-        &[
-            ("a", "pub func i27.twice(self) -> i27 { return self * 2 }"),
-            ("b", "pub func i27.twice(self) -> i27 { return self * 3 }"),
-        ]
-    )
-    .is_err());
+    assert!(
+        tril::check_modules(
+            "use b\nfunc main() -> i27 { return (3).twice() }",
+            &[
+                ("a", "pub func i27.twice(self) -> i27 { return self * 2 }"),
+                ("b", "use a\npub func ok() -> i27 { return 1 }"),
+            ]
+        )
+        .is_err()
+    );
+    assert!(
+        tril::check_modules(
+            "use a\nuse b\nfunc main() -> i27 { return (3).twice() }",
+            &[
+                ("a", "pub func i27.twice(self) -> i27 { return self * 2 }"),
+                ("b", "pub func i27.twice(self) -> i27 { return self * 3 }"),
+            ]
+        )
+        .is_err()
+    );
 
     // Name collision on bare module name errors, while full path works.
-    assert!(tril::check_modules(
-        "use left.dup\nuse right.dup\nfunc main() -> i27 { return dup.f() }",
-        &[
-            ("left.dup", "pub func f() -> i27 { return 1 }"),
-            ("right.dup", "pub func f() -> i27 { return 2 }"),
-        ]
-    )
-    .is_err());
+    assert!(
+        tril::check_modules(
+            "use left.dup\nuse right.dup\nfunc main() -> i27 { return dup.f() }",
+            &[
+                ("left.dup", "pub func f() -> i27 { return 1 }"),
+                ("right.dup", "pub func f() -> i27 { return 2 }"),
+            ]
+        )
+        .is_err()
+    );
 
     // Circular `use` (2-cycle and 3-cycle) forbidden.
     let err2 = tril::check_modules(
@@ -428,21 +438,25 @@ fn rejects_module_visibility_ambiguity_cycles_and_reserved_std() {
     assert!(err_std.message.contains("reserved"), "{err_std}");
 
     // Imported module cannot define `main`.
-    assert!(tril::check_modules(
-        "use m\nfunc main() -> i27 { return 0 }",
-        &[("m", "pub func main() -> i27 { return 1 }")]
-    )
-    .is_err());
+    assert!(
+        tril::check_modules(
+            "use m\nfunc main() -> i27 { return 0 }",
+            &[("m", "pub func main() -> i27 { return 1 }")]
+        )
+        .is_err()
+    );
 
     // `pub use` cannot re-export private item.
-    assert!(tril::check_modules(
-        "use b\nfunc main() -> i27 { return 0 }",
-        &[
-            ("a", "func secret() -> i27 { return 1 }"),
-            ("b", "pub use a.secret"),
-        ]
-    )
-    .is_err());
+    assert!(
+        tril::check_modules(
+            "use b\nfunc main() -> i27 { return 0 }",
+            &[
+                ("a", "func secret() -> i27 { return 1 }"),
+                ("b", "pub use a.secret"),
+            ]
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -605,10 +619,12 @@ fn rejects_invalid_ownership_moves_and_manual_drop() {
     .is_err());
 
     // Direct `.drop()` forbidden.
-    assert!(tril::check(&format!(
-        "{res_def}\nfunc main() -> i27 {{ var a = Res {{ id: 1 }}; a.drop(); return 0 }}"
-    ))
-    .is_err());
+    assert!(
+        tril::check(&format!(
+            "{res_def}\nfunc main() -> i27 {{ var a = Res {{ id: 1 }}; a.drop(); return 0 }}"
+        ))
+        .is_err()
+    );
 
     // Same call overlap `(a, move a)` forbidden.
     assert!(tril::check(&format!(
@@ -673,22 +689,26 @@ fn pointers_nullable_linked_list_offset_casts_and_unsafe_rules() {
 
     // Deref, ptr_of, offset, pointer cast rejected outside `unsafe` & write through read-only `ptr<T>` rejected.
     assert!(tril::check("func main() -> i27 { val x = 1; val p = ptr_of(x); return 0 }").is_err());
-    assert!(tril::check(
-        "func f(p: ptr<i27>) -> i27 { return *p }\nfunc main() -> i27 { return 0 }"
-    )
-    .is_err());
+    assert!(
+        tril::check("func f(p: ptr<i27>) -> i27 { return *p }\nfunc main() -> i27 { return 0 }")
+            .is_err()
+    );
     assert!(tril::check(
         "func f(p: ptr<i27>) -> ptr<i27> { return p.offset(1) }\nfunc main() -> i27 { return 0 }"
     )
     .is_err());
-    assert!(tril::check(
-        "func f(p: ptr<i27>?) -> i27 { unsafe { return *p } }\nfunc main() -> i27 { return 0 }"
-    )
-    .is_err());
-    assert!(tril::check(
-        "func f(p: ptr<i27>) -> unit { unsafe { *p = 5 } }\nfunc main() -> i27 { return 0 }"
-    )
-    .is_err());
+    assert!(
+        tril::check(
+            "func f(p: ptr<i27>?) -> i27 { unsafe { return *p } }\nfunc main() -> i27 { return 0 }"
+        )
+        .is_err()
+    );
+    assert!(
+        tril::check(
+            "func f(p: ptr<i27>) -> unit { unsafe { *p = 5 } }\nfunc main() -> i27 { return 0 }"
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -751,10 +771,12 @@ fn inline_asm_indirect_field_preaddressing_syscall_and_barrier() {
 
     // Reject `asm` outside unsafe, unknown variable in `[...]`, and `[[indirect_param.field]]`.
     assert!(tril::check("func main() -> i27 { asm { NOP }; return 0 }").is_err());
-    assert!(tril::check(
-        "func main() -> i27 { unsafe { asm { ADD.27 [nope], [nope], [nope], 1 } }; return 0 }"
-    )
-    .is_err());
+    assert!(
+        tril::check(
+            "func main() -> i27 { unsafe { asm { ADD.27 [nope], [nope], [nope], 1 } }; return 0 }"
+        )
+        .is_err()
+    );
     assert!(tril::check("struct P { pub val a: i27, pub val b: i27 }\nfunc f(p: P) -> i27 { var r: i27 = 0; unsafe { asm { COPY [r], [[p.b]], 27 } }; return r }\nfunc main() -> i27 { return 0 }").is_err());
 }
 

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use btvm::btf::FloatFormat;
-use btvm::core::{h_bound, Width, H};
+use btvm::core::{H, Width, h_bound};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ListId(pub usize);

@@ -2,7 +2,7 @@ use std::fmt::Write;
 use std::time::{Duration, Instant};
 
 use btvm::btf::{self, FloatFormat::Float54};
-use btvm::core::{encode_balanced_i64, Trit, Width, BANK_SIZE, H};
+use btvm::core::{BANK_SIZE, H, Trit, Width, encode_balanced_i64};
 use btvm::memory::Memory;
 use btvm::tef::TefProgram;
 use btvm::vm::{ExecState, ScheduleMode, Vm};
@@ -32,10 +32,11 @@ fn timed_run(vm: &mut Vm) -> Duration {
     let elapsed = start.elapsed();
     assert_eq!(state, ExecState::Halted, "{:?}", vm.controllers());
     assert!(!vm.any_faulted(), "{:?}", vm.controllers());
-    assert!(vm
-        .controllers()
-        .iter()
-        .all(|c| c.exec_state() == ExecState::Halted));
+    assert!(
+        vm.controllers()
+            .iter()
+            .all(|c| c.exec_state() == ExecState::Halted)
+    );
     elapsed
 }
 
@@ -369,7 +370,9 @@ fn parallel(start: Instant) {
             break;
         }
     }
-    println!("Bank scheduling | {WORKER_ELEMENTS} elements across {BANKS_PER_WORKER} Banks per controller, {WORKER_ROUNDS} rounds of ADD.27 + FMUL.54 + TDOT.27 per sample");
+    println!(
+        "Bank scheduling | {WORKER_ELEMENTS} elements across {BANKS_PER_WORKER} Banks per controller, {WORKER_ROUNDS} rounds of ADD.27 + FMUL.54 + TDOT.27 per sample"
+    );
     println!("Totals across {samples} paired samples per controller count");
     println!(
         "{:>11} {:>12} {:>14} {:>8} {:>25} {:>23}",

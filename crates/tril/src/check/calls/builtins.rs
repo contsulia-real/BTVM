@@ -197,18 +197,16 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     span,
                     |this| this.check_expr_consume(&explicit_args[0], Some(ldef.elem)),
                 )?;
-                if self.reachable {
-                    if let Some(PlacePath {
+                if self.reachable
+                    && let Some(PlacePath {
                         root: (id, false), ..
                     }) = recv_path
-                    {
-                        if !self.init.must_live.contains(&id) {
-                            return Err(CompileError::new(
-                                span,
-                                "list receiver was moved while evaluating push argument",
-                            ));
-                        }
-                    }
+                    && !self.init.must_live.contains(&id)
+                {
+                    return Err(CompileError::new(
+                        span,
+                        "list receiver was moved while evaluating push argument",
+                    ));
                 }
                 let item = self.coerce_to(item, ldef.elem, explicit_args[0].span)?;
                 let (op, ret_ty) = if method == "push" {

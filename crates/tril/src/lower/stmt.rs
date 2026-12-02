@@ -58,10 +58,10 @@ impl<'a> LowerCtx<'a> {
                         } => {
                             let base_p = self.var_place(*root, *is_global, Type::I27);
                             touched_places.push(base_p);
-                            if let PlaceRoot::Local(lid) = base_p.root {
-                                if self.temp_locals.contains(&lid) {
-                                    self.addr_taken_temps.insert(lid);
-                                }
+                            if let PlaceRoot::Local(lid) = base_p.root
+                                && self.temp_locals.contains(&lid)
+                            {
+                                self.addr_taken_temps.insert(lid);
                             }
                             let total_off = *field_offset + *extra_trit_offset;
                             if let PlaceRoot::IndirectParam(_) = base_p.root {
@@ -294,10 +294,10 @@ impl<'a> LowerCtx<'a> {
                     self.pop_and_drop_cleanup_frame();
                     return;
                 }
-                if let PlaceRoot::Local(lid) = iter_p.root {
-                    if self.temp_locals.contains(&lid) {
-                        self.addr_taken_temps.insert(lid);
-                    }
+                if let PlaceRoot::Local(lid) = iter_p.root
+                    && self.temp_locals.contains(&lid)
+                {
+                    self.addr_taken_temps.insert(lid);
                 }
                 let one = self.word(1);
                 let idx_p = self.word(0);
@@ -434,15 +434,15 @@ impl<'a> LowerCtx<'a> {
             }
             self.lower_stmt(stmt);
         }
-        if !self.terminated {
-            if let (Some(dst), Some(res_expr)) = (expr_dst, &arm.result) {
-                self.push_temp_scope();
-                let res = self.lower_expr(res_expr, Some(dst));
-                if !self.terminated && res != dst {
-                    self.emit(MirStmt::Copy { dst, src: res });
-                }
-                self.pop_and_drop_cleanup_frame();
+        if !self.terminated
+            && let (Some(dst), Some(res_expr)) = (expr_dst, &arm.result)
+        {
+            self.push_temp_scope();
+            let res = self.lower_expr(res_expr, Some(dst));
+            if !self.terminated && res != dst {
+                self.emit(MirStmt::Copy { dst, src: res });
             }
+            self.pop_and_drop_cleanup_frame();
         }
         self.pop_and_drop_cleanup_frame();
     }

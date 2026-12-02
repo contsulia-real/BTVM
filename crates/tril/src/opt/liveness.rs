@@ -143,11 +143,9 @@ pub(super) fn transfer_stmt_liveness(
     }
     // Remove covered trackable writes BEFORE adding reads of this statement (e.g. `x = x + 1`).
     visit_stmt_places(stmt, |p, is_write| {
-        if is_write {
-            if let Some(wid) = trackable(p, addr_taken) {
-                let (w_start, w_end) = ranges[wid.0];
-                live.remove_range(w_start, w_end);
-            }
+        if is_write && let Some(wid) = trackable(p, addr_taken) {
+            let (w_start, w_end) = ranges[wid.0];
+            live.remove_range(w_start, w_end);
         }
     });
     visit_stmt_places(stmt, |p, is_write| {

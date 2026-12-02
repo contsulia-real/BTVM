@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use btvm::core::{decode_balanced_i64, encode_balanced_i64, Trit, BANK_SIZE, H};
+use btvm::core::{BANK_SIZE, H, Trit, decode_balanced_i64, encode_balanced_i64};
 use btvm::tef::TefProgram;
 use btvm::vm::{ExecState, Fault, FaultDetail, FaultKind, ScheduleMode, Vm};
 use tasm::{assemble, assemble_to_bytes, disassemble_bytes};
@@ -232,10 +232,12 @@ fn p1b_headers_and_tasm_descriptors_round_trip() {
         ("YIELD", ""),
     ] {
         for width in [1, 3, 9, 27] {
-            assert!(assemble(&format!(
-                ".entry 0\n.segment code, 0, x\n{mnemonic}.{width} {operands}"
-            ))
-            .is_err());
+            assert!(
+                assemble(&format!(
+                    ".entry 0\n.segment code, 0, x\n{mnemonic}.{width} {operands}"
+                ))
+                .is_err()
+            );
         }
     }
     let source = ".entry 0\n.segment code, 0, x\n";
@@ -961,7 +963,7 @@ fn compare_single_controller(program: &TefProgram, sharded_instructions: u64) ->
 
 #[test]
 fn single_instruction_large_vectors_match_across_all_mapped_trits() {
-    use btvm::btf::{encode54, itof, FloatFormat::Float54};
+    use btvm::btf::{FloatFormat::Float54, encode54, itof};
     const N: usize = 1500;
     const TRITS: usize = 27 * N;
     let a = 100_000;
@@ -1159,7 +1161,7 @@ fn zero_vectors_leave_all_data_banks_unallocated() {
 
 #[test]
 fn only_nonzero_sums_allocate_a_destination_bank() {
-    use btvm::btf::{encode54, itof, FloatFormat::Float54};
+    use btvm::btf::{FloatFormat::Float54, encode54, itof};
     let len = 6 * BANK_SIZE;
     let a = -H;
     let b = a + len;

@@ -274,18 +274,23 @@ mod tests {
         let prog = parse(tokenize(src).unwrap()).unwrap();
         assert_eq!(prog.items.len(), 5);
         // `var func` syntax must be rejected
-        assert!(parse(
-            tokenize("struct BadM { var x: i9, var func bump() -> unit { self.x += 1 } }").unwrap()
-        )
-        .is_err());
+        assert!(
+            parse(
+                tokenize("struct BadM { var x: i9, var func bump() -> unit { self.x += 1 } }")
+                    .unwrap()
+            )
+            .is_err()
+        );
         // Same-line struct without comma must fail
         assert!(parse(tokenize("struct Bad { val a: i9 val b: i9 }").unwrap()).is_err());
         // Control header struct literal without parens stops at '{' and fails expecting '}' / body
-        assert!(parse(
-            tokenize("func main() -> i27 { if Color { hue: 0 } == 0 { return 1 }; return 0 }")
-                .unwrap()
-        )
-        .is_err());
+        assert!(
+            parse(
+                tokenize("func main() -> i27 { if Color { hue: 0 } == 0 { return 1 }; return 0 }")
+                    .unwrap()
+            )
+            .is_err()
+        );
     }
 
     #[test]

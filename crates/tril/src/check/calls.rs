@@ -138,13 +138,14 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 self.check_shared_borrow(p, arg.span)?;
             }
         }
-        if let TypedPlaceRoot::Var { id, is_global } = &place.root {
-            if !*is_global && !self.init.must_live.contains(id) {
-                return Err(CompileError::new(
-                    arg.span,
-                    format!("variable '{label_name}' used before initialization or after move"),
-                ));
-            }
+        if let TypedPlaceRoot::Var { id, is_global } = &place.root
+            && !*is_global
+            && !self.init.must_live.contains(id)
+        {
+            return Err(CompileError::new(
+                arg.span,
+                format!("variable '{label_name}' used before initialization or after move"),
+            ));
         }
         let ptr_mut_ok = if place.steps.is_empty() {
             is_fully_var

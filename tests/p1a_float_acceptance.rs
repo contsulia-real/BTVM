@@ -6,8 +6,8 @@ use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use btvm::btf::FloatFormat::{self, Float27, Float54};
-use btvm::core::{decode_balanced_i64, encode_balanced_int, h_bound, pow3, Trit, BANK_SIZE, H};
-use btvm::isa::{Opcode, OpcodeGroup, OPCODE_SPECS};
+use btvm::core::{BANK_SIZE, H, Trit, decode_balanced_i64, encode_balanced_int, h_bound, pow3};
+use btvm::isa::{OPCODE_SPECS, Opcode, OpcodeGroup};
 use btvm::tef::TefProgram;
 use btvm::vm::{ExecState, Fault, FaultDetail, FaultKind, Vm};
 use tasm::{assemble_to_bytes, disassemble_bytes};

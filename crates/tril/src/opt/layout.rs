@@ -4,7 +4,7 @@ use crate::ast::BinaryOp;
 use crate::mir::*;
 use crate::types::TypeRegistry;
 
-use super::liveness::{add_term_reads, transfer_stmt_liveness, LiveRanges};
+use super::liveness::{LiveRanges, add_term_reads, transfer_stmt_liveness};
 use super::{
     is_pure_removable_write, locals_overlap, place_may_overlap, rewrite_term_targets, term_succs,
     trackable, visit_stmt_places, visit_term_places,
@@ -90,13 +90,12 @@ pub(super) fn eliminate_dead_writes_with_live_out(
     let mut keep = vec![true; bb.stmts.len()];
 
     for (idx, stmt) in bb.stmts.iter().enumerate().rev() {
-        if let Some(dst) = is_pure_removable_write(stmt) {
-            if let Some(did) = trackable(dst, addr_taken) {
-                if !live.overlaps_local(did, ranges) {
-                    keep[idx] = false;
-                    continue;
-                }
-            }
+        if let Some(dst) = is_pure_removable_write(stmt)
+            && let Some(did) = trackable(dst, addr_taken)
+            && !live.overlaps_local(did, ranges)
+        {
+            keep[idx] = false;
+            continue;
         }
         transfer_stmt_liveness(stmt, &mut live, addr_taken, ranges);
     }
@@ -226,11 +225,11 @@ pub(super) fn forward_single_use_temp_copies(
             match bb.stmts[scan] {
                 MirStmt::SourceLine(_) => continue,
                 MirStmt::LifetimeStart(lid) => {
-                    if let PlaceRoot::Local(target_id) = target.root {
-                        if locals_overlap(lid, target_id, ranges) {
-                            blocked = true;
-                            break;
-                        }
+                    if let PlaceRoot::Local(target_id) = target.root
+                        && locals_overlap(lid, target_id, ranges)
+                    {
+                        blocked = true;
+                        break;
                     }
                     continue;
                 }
@@ -364,15 +363,15 @@ pub(super) fn prune_unreachable_funcs(mir: &mut MirProgram) {
                     }
                     MirStmt::AsmBlock { parts, .. } => {
                         for part in parts {
-                            if let MirAsmPart::Raw(text) = part {
-                                if text.contains("__fn_") {
-                                    for (idx, candidate) in mir.funcs.iter().enumerate() {
-                                        if !reachable_funcs[idx]
-                                            && text.contains(&format!("__fn_{}", candidate.symbol))
-                                        {
-                                            reachable_funcs[idx] = true;
-                                            queue.push_back(idx);
-                                        }
+                            if let MirAsmPart::Raw(text) = part
+                                && text.contains("__fn_")
+                            {
+                                for (idx, candidate) in mir.funcs.iter().enumerate() {
+                                    if !reachable_funcs[idx]
+                                        && text.contains(&format!("__fn_{}", candidate.symbol))
+                                    {
+                                        reachable_funcs[idx] = true;
+                                        queue.push_back(idx);
                                     }
                                 }
                             }

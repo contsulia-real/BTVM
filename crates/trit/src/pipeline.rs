@@ -5,11 +5,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use tril::{diag::CompileError, CompileKind};
+use tril::{CompileKind, diag::CompileError};
 
 use crate::manifest::{
-    build_package_graph_for_entry, find_lib_entry, validate_package_name, LoadedPackage,
-    ProjectContext, TargetKind,
+    LoadedPackage, ProjectContext, TargetKind, build_package_graph_for_entry, find_lib_entry,
+    validate_package_name,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -284,13 +284,13 @@ pub fn build_context(
                 last_artifact = artifact;
             }
             TargetSelector::Default => {
-                if pkg.kinds.contains(&TargetKind::Lib) {
-                    if let Some((lib_root, lib_entry)) = find_lib_entry(&pkg.dir) {
-                        let graph = build_package_graph_for_entry(pkg, lib_root, false, false)?;
-                        tril::check_file_with_packages(&lib_entry, &graph, CompileKind::Lib)
-                            .map_err(|e| render_compile_error(&lib_entry, &e))?;
-                        let _ = writeln!(out, "   Checked {} (lib)", pkg.pkg_name);
-                    }
+                if pkg.kinds.contains(&TargetKind::Lib)
+                    && let Some((lib_root, lib_entry)) = find_lib_entry(&pkg.dir)
+                {
+                    let graph = build_package_graph_for_entry(pkg, lib_root, false, false)?;
+                    tril::check_file_with_packages(&lib_entry, &graph, CompileKind::Lib)
+                        .map_err(|e| render_compile_error(&lib_entry, &e))?;
+                    let _ = writeln!(out, "   Checked {} (lib)", pkg.pkg_name);
                 }
                 if pkg.kinds.contains(&TargetKind::Bin) {
                     let main_path = pkg.dir.join("src").join("main.tril");
@@ -371,19 +371,19 @@ pub fn locate_btvm_binary() -> PathBuf {
         }
     }
     let exe_name = format!("btvm{}", env::consts::EXE_SUFFIX);
-    if let Ok(self_exe) = env::current_exe() {
-        if let Some(parent) = self_exe.parent() {
-            let sibling = parent.join(&exe_name);
-            if sibling.is_file() {
-                return sibling;
-            }
-            if parent.file_name().is_some_and(|n| n == "deps") {
-                if let Some(grand) = parent.parent() {
-                    let up = grand.join(&exe_name);
-                    if up.is_file() {
-                        return up;
-                    }
-                }
+    if let Ok(self_exe) = env::current_exe()
+        && let Some(parent) = self_exe.parent()
+    {
+        let sibling = parent.join(&exe_name);
+        if sibling.is_file() {
+            return sibling;
+        }
+        if parent.file_name().is_some_and(|n| n == "deps")
+            && let Some(grand) = parent.parent()
+        {
+            let up = grand.join(&exe_name);
+            if up.is_file() {
+                return up;
             }
         }
     }
@@ -500,10 +500,10 @@ pub fn test_context(
                 .and_then(|s| s.to_str())
                 .unwrap_or("test");
             let test_name = format!("{}::{stem}", pkg.pkg_name);
-            if let Some(f) = filter {
-                if !test_name.contains(f) {
-                    continue;
-                }
+            if let Some(f) = filter
+                && !test_name.contains(f)
+            {
+                continue;
             }
 
             let graph = build_package_graph_for_entry(pkg, tests_dir.clone(), true, true)?;

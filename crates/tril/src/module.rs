@@ -219,17 +219,16 @@ impl<'a> Loader<'a> {
         if Self::is_reserved_std(raw_path) {
             return Some((STD_PKG, raw_path.to_vec()));
         }
-        if cur_pkg != STD_PKG {
-            if let Some(pkg) = self.packages.get(cur_pkg.0) {
-                if let Some(&dep_pkg) = pkg.deps.get(&raw_path[0]) {
-                    let mod_path = if raw_path.len() == 1 {
-                        vec!["lib".to_string()]
-                    } else {
-                        raw_path[1..].to_vec()
-                    };
-                    return Some((dep_pkg, mod_path));
-                }
-            }
+        if cur_pkg != STD_PKG
+            && let Some(pkg) = self.packages.get(cur_pkg.0)
+            && let Some(&dep_pkg) = pkg.deps.get(&raw_path[0])
+        {
+            let mod_path = if raw_path.len() == 1 {
+                vec!["lib".to_string()]
+            } else {
+                raw_path[1..].to_vec()
+            };
+            return Some((dep_pkg, mod_path));
         }
         Some((cur_pkg, raw_path.to_vec()))
     }

@@ -220,16 +220,16 @@ impl FnChecker<'_, '_> {
                     span,
                     format!("cannot {action} place while borrowed by a live interface view"),
                 );
-                if !view_path.root.1 {
-                    if let Some(&view_span) = self.var_decl_spans.get(&view_path.root.0) {
-                        err = err.with_note(
-                            view_span,
-                            format!(
-                                "live interface view '{}' declared here",
-                                self.locals[view_path.root.0 .0].name
-                            ),
-                        );
-                    }
+                if !view_path.root.1
+                    && let Some(&view_span) = self.var_decl_spans.get(&view_path.root.0)
+                {
+                    err = err.with_note(
+                        view_span,
+                        format!(
+                            "live interface view '{}' declared here",
+                            self.locals[view_path.root.0.0].name
+                        ),
+                    );
                 }
                 return Err(err);
             }
@@ -237,7 +237,7 @@ impl FnChecker<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn live_view_origins(&self) -> impl Iterator<Item = &BorrowOrigin> {
+    pub(super) fn live_view_origins(&self) -> impl Iterator<Item = &BorrowOrigin> + use<'_> {
         let live = &self.init.may_live;
         self.init
             .borrows
@@ -269,19 +269,18 @@ impl FnChecker<'_, '_> {
         let mut stored = Vec::new();
         for arg in args {
             for origin in self.expr_origins(arg) {
-                if let Some(p) = &origin.path {
-                    if recv_path
+                if let Some(p) = &origin.path
+                    && (recv_path
                         .is_some_and(|r| (mut_self || origin.exclusive) && paths_overlap(r, p))
                         || receiver.iter().any(|r| {
                             (mut_self || r.exclusive || origin.exclusive)
                                 && r.path.as_ref().is_some_and(|q| paths_overlap(q, p))
-                        })
-                    {
-                        return Err(CompileError::new(
-                            span,
-                            "argument overlaps borrowed interface receiver",
-                        ));
-                    }
+                        }))
+                {
+                    return Err(CompileError::new(
+                        span,
+                        "argument overlaps borrowed interface receiver",
+                    ));
                 }
                 union_into(&mut stored, [origin]);
             }
@@ -528,12 +527,10 @@ impl FnChecker<'_, '_> {
         if !self.checker.types.is_move(expr.ty)
             && self.checker.types.contains_var_iface_view(expr.ty)
             && !Self::is_slice_element(expr)
+            && let Some(path) = self.extract_path_from_typed_expr(expr)
+            && !self.path_has_readonly_slice(&path)
         {
-            if let Some(path) = self.extract_path_from_typed_expr(expr) {
-                if !self.path_has_readonly_slice(&path) {
-                    self.check_exclusive_borrow(&path, expr.span, "copy mutable view")?;
-                }
-            }
+            self.check_exclusive_borrow(&path, expr.span, "copy mutable view")?;
         }
         Ok(())
     }

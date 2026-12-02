@@ -334,20 +334,41 @@ fn composite_mutable_views_enforce_exclusivity_on_copy_calls_and_aggregates() {
     ";
     let setup = "var c = Cell { n: 0 }; var h = Holder { v: c as var Counter };";
     for (name, body) in [
-        ("struct copy", "val copy = h; return h.v.inc() + copy.v.inc()"),
-        ("struct copy read", "val copy = h; return h.v.read() + copy.v.read()"),
-        ("vec copy", "val vs = [h]; val vs2 = vs; return vs[0].v.inc() + vs2[0].v.inc()"),
+        (
+            "struct copy",
+            "val copy = h; return h.v.inc() + copy.v.inc()",
+        ),
+        (
+            "struct copy read",
+            "val copy = h; return h.v.read() + copy.v.read()",
+        ),
+        (
+            "vec copy",
+            "val vs = [h]; val vs2 = vs; return vs[0].v.inc() + vs2[0].v.inc()",
+        ),
         ("enum copy", "val e = OptHolder.Live(h); return h.v.inc()"),
-        ("enum double copy", "val e1 = OptHolder.Live(h); val e2 = e1; val e3 = e1; return 0"),
-        ("enum match after copy", "val e1 = OptHolder.Live(h); val e2 = e1; return match e1 { OptHolder.Empty -> 0, OptHolder.Live(x) -> x.v.inc() }"),
+        (
+            "enum double copy",
+            "val e1 = OptHolder.Live(h); val e2 = e1; val e3 = e1; return 0",
+        ),
+        (
+            "enum match after copy",
+            "val e1 = OptHolder.Live(h); val e2 = e1; return match e1 { OptHolder.Empty -> 0, OptHolder.Live(x) -> x.v.inc() }",
+        ),
         ("two struct args", "return both(h, h)"),
         ("struct plus field arg", "return both_field(h, h.v)"),
         ("generic two args", "return both_gen(h, h)"),
         ("method self plus arg", "return h.merge(h)"),
         ("two vec args", "val vs = [h]; return both_vec(vs, vs)"),
         ("vec literal dup", "val vs = [h, h]; return 0"),
-        ("struct literal dup", "val p = Pair { a: h, b: h }; return 0"),
-        ("repeat mut view", "val m = c as var Counter; val xs = [m; 2]; return 0"),
+        (
+            "struct literal dup",
+            "val p = Pair { a: h, b: h }; return 0",
+        ),
+        (
+            "repeat mut view",
+            "val m = c as var Counter; val xs = [m; 2]; return 0",
+        ),
         ("repeat composite view", "val xs = [h; 2]; return 0"),
         (
             "variadic slice composite copy",
@@ -374,10 +395,7 @@ fn composite_mutable_views_enforce_exclusivity_on_copy_calls_and_aggregates() {
             "repeat composite len 1",
             "val xs = [h; 1]; return xs[0].v.inc()",
         ),
-        (
-            "variadic slice composite read",
-            "return peek_slice(h)",
-        ),
+        ("variadic slice composite read", "return peek_slice(h)"),
         (
             "enum Empty allows original access",
             "val e = OptHolder.Empty; return h.v.inc()",

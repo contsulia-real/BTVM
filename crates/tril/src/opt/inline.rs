@@ -493,13 +493,13 @@ fn try_inline_call_in_func(
     }
 
     let mut cont_stmts = Vec::with_capacity(tail_stmts.len() + 1);
-    if let (Some(dst_place), Some(rlid)) = (dst, ret_local) {
-        if ret_width > 0 {
-            cont_stmts.push(MirStmt::Copy {
-                dst: dst_place,
-                src: Place::local(rlid, callee.return_type),
-            });
-        }
+    if let (Some(dst_place), Some(rlid)) = (dst, ret_local)
+        && ret_width > 0
+    {
+        cont_stmts.push(MirStmt::Copy {
+            dst: dst_place,
+            src: Place::local(rlid, callee.return_type),
+        });
     }
     cont_stmts.extend(tail_stmts);
     caller.blocks.push(BasicBlock {

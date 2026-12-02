@@ -30,13 +30,13 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 return Err(CompileError::new(
                     span,
                     "var self method requires a mutable interface view",
-                ))
+                ));
             }
             _ => {
                 return Err(CompileError::new(
                     span,
                     "method cannot be called through an interface view",
-                ))
+                ));
             }
         }
         let params: Vec<_> = method

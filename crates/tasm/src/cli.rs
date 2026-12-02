@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::assembler::{assemble_to_bytes, assemble_to_bytes_with_map};
 use crate::disassembler::disassemble_bytes;
-use btvm::tef::{TefProgram, TEF_VERSION};
+use btvm::tef::{TEF_VERSION, TefProgram};
 
 const VERSION: &str = concat!("tasm ", env!("CARGO_PKG_VERSION"), "\n");
 

@@ -3,11 +3,11 @@
 
 use btvm::btf::*;
 use btvm::core::{
-    decode_balanced_int, encode_balanced_i64, encode_balanced_into, h_bound, pack_5trits,
-    unpack_5trits, Width, BANK_SIZE, H, M,
+    BANK_SIZE, H, M, Width, decode_balanced_int, encode_balanced_i64, encode_balanced_into,
+    h_bound, pack_5trits, unpack_5trits,
 };
 use btvm::isa::*;
-use btvm::tef::{TefProgram, TEF_HEADER_TRITS, TEF_SEGMENT_HEADER_TRITS};
+use btvm::tef::{TEF_HEADER_TRITS, TEF_SEGMENT_HEADER_TRITS, TefProgram};
 use btvm::vm::{ExecState, ScheduleMode, Vm};
 use std::fmt::Write;
 use tasm::{assemble, assemble_to_bytes, disassemble, disassemble_bytes};
@@ -455,10 +455,11 @@ fn run(program: &TefProgram, mode: ScheduleMode, count: usize) -> Vm {
     vm.set_schedule_mode(mode);
     assert_eq!(vm.run(), ExecState::Halted);
     assert_eq!(vm.controllers().len(), count + 1);
-    assert!(vm
-        .controllers()
-        .iter()
-        .all(|c| c.exec_state() == ExecState::Halted));
+    assert!(
+        vm.controllers()
+            .iter()
+            .all(|c| c.exec_state() == ExecState::Halted)
+    );
     vm
 }
 
