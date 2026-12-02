@@ -456,6 +456,12 @@ pub enum MirTerm {
         eq_bb: BlockId,
         gt_bb: BlockId,
     },
+    BranchSign {
+        src: Place,
+        lt_bb: BlockId,
+        eq_bb: BlockId,
+        gt_bb: BlockId,
+    },
     Return,
 }
 

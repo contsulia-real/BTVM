@@ -1459,6 +1459,21 @@ impl<'a> Emitter<'a> {
                 )
                 .unwrap();
             }
+            MirTerm::BranchSign {
+                src,
+                lt_bb,
+                eq_bb,
+                gt_bb,
+            } => {
+                let s = self.resolve_place_addr(func, *src, 0, 0);
+                let w = self.mir.types.width_trits(src.ty);
+                writeln!(
+                    self.code,
+                    "    BRS.{w} {s}, __fn_{}_bb{}, __fn_{}_bb{}, __fn_{}_bb{}",
+                    func.symbol, lt_bb.0, func.symbol, eq_bb.0, func.symbol, gt_bb.0
+                )
+                .unwrap();
+            }
             MirTerm::Return => {
                 writeln!(self.code, "    JMP [FP+0]").unwrap();
             }

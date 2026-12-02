@@ -1115,6 +1115,7 @@ pub(super) fn pack_temp_slots(
                 add(*lhs);
                 add(*rhs);
             }
+            MirTerm::BranchSign { src, .. } => add(*src),
             MirTerm::Goto(_) | MirTerm::Return => {}
         }
         uses
@@ -1147,6 +1148,12 @@ pub(super) fn pack_temp_slots(
                     out_set.extend(&live_in[pos_bb.0]);
                 }
                 MirTerm::BranchCmp {
+                    lt_bb,
+                    eq_bb,
+                    gt_bb,
+                    ..
+                }
+                | MirTerm::BranchSign {
                     lt_bb,
                     eq_bb,
                     gt_bb,

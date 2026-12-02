@@ -41,6 +41,7 @@ fn visit_term_places(term: &MirTerm, mut visit: impl FnMut(Place)) {
     match term {
         MirTerm::BranchBool { cond, .. } => visit(*cond),
         MirTerm::BranchTrit { scrutinee, .. } => visit(*scrutinee),
+        MirTerm::BranchSign { src, .. } => visit(*src),
         MirTerm::BranchCmp { lhs, rhs, .. } => {
             visit(*lhs);
             visit(*rhs);
@@ -50,10 +51,11 @@ fn visit_term_places(term: &MirTerm, mut visit: impl FnMut(Place)) {
 }
 
 pub fn optimize_program(mir: &mut MirProgram) {
-    let types = &mir.types;
+    let types = mir.types.clone();
     for func in &mut mir.funcs {
-        optimize_func(func, types);
+        optimize_func(func, &types);
     }
+    inline_small_funcs(mir, &types);
     prune_unreachable_funcs(mir);
 }
 
@@ -114,6 +116,9 @@ fn optimize_func(func: &mut MirFunc, types: &TypeRegistry) {
     if hoist_loop_invariant_consts(func, types) {
         run_cleanup_passes(func, types, 4);
     }
+    if rotate_while_loops(func) {
+        run_cleanup_passes(func, types, 4);
+    }
     compact_unused_locals(func, types);
 }
 
@@ -136,6 +141,12 @@ fn term_succs(term: &MirTerm) -> Vec<usize> {
             ..
         }
         | MirTerm::BranchCmp {
+            lt_bb: neg_bb,
+            eq_bb: zero_bb,
+            gt_bb: pos_bb,
+            ..
+        }
+        | MirTerm::BranchSign {
             lt_bb: neg_bb,
             eq_bb: zero_bb,
             gt_bb: pos_bb,
@@ -182,6 +193,12 @@ fn rewrite_term_targets(term: &mut MirTerm, mut map_bb: impl FnMut(BlockId) -> B
             eq_bb: zero_bb,
             gt_bb: pos_bb,
             ..
+        }
+        | MirTerm::BranchSign {
+            lt_bb: neg_bb,
+            eq_bb: zero_bb,
+            gt_bb: pos_bb,
+            ..
         } => {
             update(neg_bb);
             update(zero_bb);
@@ -209,6 +226,12 @@ fn simplify_trivial_branches(func: &mut MirFunc) -> bool {
                 ..
             }
             | MirTerm::BranchCmp {
+                lt_bb: neg_bb,
+                eq_bb: zero_bb,
+                gt_bb: pos_bb,
+                ..
+            }
+            | MirTerm::BranchSign {
                 lt_bb: neg_bb,
                 eq_bb: zero_bb,
                 gt_bb: pos_bb,
@@ -875,10 +898,9 @@ fn optimize_block(
                 *rhs = nr;
                 changed = true;
             }
-            let ord = match (
-                get_const(*lhs, &consts, addr_taken),
-                get_const(*rhs, &consts, addr_taken),
-            ) {
+            let lc = get_const(*lhs, &consts, addr_taken);
+            let rc = get_const(*rhs, &consts, addr_taken);
+            let ord = match (lc, rc) {
                 (Some(ConstVal::Int(a, l)), Some(ConstVal::Int(b, r))) if l == r => Some(a.cmp(&b)),
                 (Some(ConstVal::Bool(a)), Some(ConstVal::Bool(b))) => Some(a.cmp(&b)),
                 (Some(ConstVal::Trit(a)), Some(ConstVal::Trit(b))) => Some(a.cmp(&b)),
@@ -886,6 +908,48 @@ fn optimize_block(
             };
             if let Some(ord) = ord {
                 let target = match ord {
+                    Ordering::Less => *lt_bb,
+                    Ordering::Equal => *eq_bb,
+                    Ordering::Greater => *gt_bb,
+                };
+                bb.term = MirTerm::Goto(target);
+                changed = true;
+            } else if matches!(rc, Some(ConstVal::Int(0, _) | ConstVal::Trit(0))) {
+                bb.term = MirTerm::BranchSign {
+                    src: *lhs,
+                    lt_bb: *lt_bb,
+                    eq_bb: *eq_bb,
+                    gt_bb: *gt_bb,
+                };
+                changed = true;
+            } else if matches!(lc, Some(ConstVal::Int(0, _) | ConstVal::Trit(0))) {
+                bb.term = MirTerm::BranchSign {
+                    src: *rhs,
+                    lt_bb: *gt_bb,
+                    eq_bb: *eq_bb,
+                    gt_bb: *lt_bb,
+                };
+                changed = true;
+            }
+        }
+        MirTerm::BranchSign {
+            src,
+            lt_bb,
+            eq_bb,
+            gt_bb,
+        } => {
+            let next = resolve_place(*src, &copies, addr_taken);
+            if next != *src {
+                *src = next;
+                changed = true;
+            }
+            let val = match get_const(*src, &consts, addr_taken) {
+                Some(ConstVal::Int(v, _)) => Some(v),
+                Some(ConstVal::Trit(t)) => Some(i64::from(t)),
+                _ => None,
+            };
+            if let Some(v) = val {
+                let target = match v.cmp(&0) {
                     Ordering::Less => *lt_bb,
                     Ordering::Equal => *eq_bb,
                     Ordering::Greater => *gt_bb,
@@ -1054,7 +1118,10 @@ fn fuse_compare_branches(
     let dst_place = match bb.term {
         MirTerm::BranchBool { cond, .. } => cond,
         MirTerm::BranchTrit { scrutinee, .. } => scrutinee,
-        MirTerm::BranchCmp { .. } | MirTerm::Goto(_) | MirTerm::Return => return false,
+        MirTerm::BranchCmp { .. }
+        | MirTerm::BranchSign { .. }
+        | MirTerm::Goto(_)
+        | MirTerm::Return => return false,
     };
     let Some(dst_id) = trackable(dst_place, addr_taken) else {
         return false;
@@ -1367,6 +1434,7 @@ fn rewrite_term_place(term: &mut MirTerm, from: Place, to: Place) {
     match term {
         MirTerm::BranchBool { cond, .. } if *cond == from => *cond = to,
         MirTerm::BranchTrit { scrutinee, .. } if *scrutinee == from => *scrutinee = to,
+        MirTerm::BranchSign { src, .. } if *src == from => *src = to,
         MirTerm::BranchCmp { lhs, rhs, .. } => {
             if *lhs == from {
                 *lhs = to;
@@ -1379,15 +1447,11 @@ fn rewrite_term_place(term: &mut MirTerm, from: Place, to: Place) {
     }
 }
 
-fn hoist_loop_invariant_consts(func: &mut MirFunc, types: &TypeRegistry) -> bool {
+fn find_natural_loops(func: &MirFunc) -> Vec<(usize, BTreeSet<usize>)> {
     if func.blocks.len() < 2 {
-        return false;
+        return Vec::new();
     }
-    let mut ranges = compute_local_ranges(func, types);
-    let addr_taken = collect_addr_taken(func, &ranges);
-    let live_out = compute_live_out(func, &addr_taken, &ranges);
     let (reachable, dom) = compute_dominators(func);
-
     let n = func.blocks.len();
     let mut preds = vec![Vec::new(); n];
     for (idx, bb) in func.blocks.iter().enumerate() {
@@ -1423,12 +1487,19 @@ fn hoist_loop_invariant_consts(func: &mut MirFunc, types: &TypeRegistry) -> bool
         }
     }
 
-    if loops_by_header.is_empty() {
-        return false;
-    }
-
     let mut loops: Vec<(usize, BTreeSet<usize>)> = loops_by_header.into_iter().collect();
     loops.sort_by_key(|(header, blocks)| (std::cmp::Reverse(blocks.len()), *header));
+    loops
+}
+
+fn hoist_loop_invariant_consts(func: &mut MirFunc, types: &TypeRegistry) -> bool {
+    let loops = find_natural_loops(func);
+    if loops.is_empty() {
+        return false;
+    }
+    let mut ranges = compute_local_ranges(func, types);
+    let addr_taken = collect_addr_taken(func, &ranges);
+    let live_out = compute_live_out(func, &addr_taken, &ranges);
 
     let mut hoisted_any = false;
     let mut const_counter = 0usize;
@@ -1555,6 +1626,622 @@ fn hoist_loop_invariant_consts(func: &mut MirFunc, types: &TypeRegistry) -> bool
     }
 
     hoisted_any
+}
+
+fn rotate_while_loops(func: &mut MirFunc) -> bool {
+    let loops = find_natural_loops(func);
+    if loops.is_empty() {
+        return false;
+    }
+
+    let mut rotated_any = false;
+    for (header, loop_blocks) in loops {
+        if header == 0 {
+            continue;
+        }
+        let succs = term_succs(&func.blocks[header].term);
+        if succs.len() < 2 {
+            continue;
+        }
+        let has_in = succs.iter().any(|s| loop_blocks.contains(s));
+        let has_out = succs.iter().any(|s| !loop_blocks.contains(s));
+        if !has_in || !has_out {
+            continue;
+        }
+        let has_outside_pred = func.blocks.iter().enumerate().any(|(p_idx, bb)| {
+            !loop_blocks.contains(&p_idx) && term_succs(&bb.term).contains(&header)
+        });
+        if !has_outside_pred {
+            continue;
+        }
+
+        let header_stmts = &func.blocks[header].stmts;
+        let has_forbidden = header_stmts.iter().any(|s| {
+            matches!(
+                s,
+                MirStmt::AsmBlock { .. }
+                    | MirStmt::Call { .. }
+                    | MirStmt::IfaceCall { .. }
+                    | MirStmt::SysMemMap { .. }
+                    | MirStmt::SysMemUnmap { .. }
+            )
+        });
+        if has_forbidden {
+            continue;
+        }
+        let real_stmts = header_stmts
+            .iter()
+            .filter(|s| !matches!(s, MirStmt::SourceLine(_) | MirStmt::LifetimeStart(_)))
+            .count();
+        if real_stmts > 4 {
+            continue;
+        }
+
+        let latches: Vec<usize> = loop_blocks
+            .iter()
+            .copied()
+            .filter(|&b| {
+                b != header && matches!(func.blocks[b].term, MirTerm::Goto(t) if t.0 == header)
+            })
+            .collect();
+        if latches.is_empty() || (real_stmts > 0 && latches.len() > 2) {
+            continue;
+        }
+
+        let cloned_stmts = func.blocks[header].stmts.clone();
+        let cloned_term = func.blocks[header].term.clone();
+        for latch in latches {
+            func.blocks[latch].stmts.extend(cloned_stmts.clone());
+            func.blocks[latch].term = cloned_term.clone();
+        }
+        rotated_any = true;
+    }
+
+    rotated_any
+}
+
+fn callee_uses_valid_roots(callee: &MirFunc, types: &TypeRegistry) -> bool {
+    let ret_zero = types.width_trits(callee.return_type) == 0;
+    let check_place = |p: Place| match p.root {
+        PlaceRoot::Local(id) | PlaceRoot::IndirectLocal(id) => id.0 < callee.locals.len(),
+        PlaceRoot::Param(i) => i < callee.params.len() && !callee.params[i].is_indirect,
+        PlaceRoot::IndirectParam(i) => i < callee.params.len() && callee.params[i].is_indirect,
+        PlaceRoot::ReturnSlot => !ret_zero,
+        PlaceRoot::SretPtr => false,
+        PlaceRoot::Global(_) => true,
+    };
+
+    for bb in &callee.blocks {
+        for stmt in &bb.stmts {
+            if matches!(
+                stmt,
+                MirStmt::Call { .. } | MirStmt::IfaceCall { .. } | MirStmt::AsmBlock { .. }
+            ) {
+                return false;
+            }
+            let mut ok = true;
+            visit_stmt_places(stmt, |p, _| {
+                if !check_place(p) {
+                    ok = false;
+                }
+            });
+            if !ok {
+                return false;
+            }
+        }
+        let mut ok = true;
+        visit_term_places(&bb.term, |p| {
+            if !check_place(p) {
+                ok = false;
+            }
+        });
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_inlineable_callee(
+    callee: &MirFunc,
+    caller_id: crate::hir::FuncId,
+    main_id: crate::hir::FuncId,
+    types: &TypeRegistry,
+) -> bool {
+    if callee.id == caller_id
+        || callee.id == main_id
+        || callee.symbol == "__init_globals"
+        || callee.has_sret
+        || callee.blocks.is_empty()
+        || callee.blocks.len() > 12
+        || callee.locals_trits > 2048
+    {
+        return false;
+    }
+    let real_stmts: usize = callee
+        .blocks
+        .iter()
+        .flat_map(|bb| bb.stmts.iter())
+        .filter(|s| !matches!(s, MirStmt::SourceLine(_) | MirStmt::LifetimeStart(_)))
+        .count();
+    if real_stmts > 48 {
+        return false;
+    }
+    callee_uses_valid_roots(callee, types)
+}
+
+fn remap_inlined_place(
+    p: Place,
+    local_remap: &[LocalId],
+    param_locals: &[Option<LocalId>],
+    by_addr_args: &[Option<Place>],
+    ret_local: Option<LocalId>,
+) -> Place {
+    match p.root {
+        PlaceRoot::Local(id) => Place {
+            root: PlaceRoot::Local(local_remap[id.0]),
+            offset_trits: p.offset_trits,
+            ty: p.ty,
+        },
+        PlaceRoot::IndirectLocal(id) => Place {
+            root: PlaceRoot::IndirectLocal(local_remap[id.0]),
+            offset_trits: p.offset_trits,
+            ty: p.ty,
+        },
+        PlaceRoot::Param(i) => {
+            let lid = param_locals[i].expect("by-value param remapped");
+            Place {
+                root: PlaceRoot::Local(lid),
+                offset_trits: p.offset_trits,
+                ty: p.ty,
+            }
+        }
+        PlaceRoot::IndirectParam(i) => {
+            let arg = by_addr_args[i].expect("by-addr param remapped");
+            arg.project(p.offset_trits, p.ty)
+        }
+        PlaceRoot::ReturnSlot => Place {
+            root: PlaceRoot::Local(ret_local.expect("return slot remapped")),
+            offset_trits: p.offset_trits,
+            ty: p.ty,
+        },
+        PlaceRoot::Global(g) => Place {
+            root: PlaceRoot::Global(g),
+            offset_trits: p.offset_trits,
+            ty: p.ty,
+        },
+        PlaceRoot::SretPtr => unreachable!("validated non-sret callee"),
+    }
+}
+
+fn remap_inlined_stmt(
+    stmt: &mut MirStmt,
+    local_remap: &[LocalId],
+    param_locals: &[Option<LocalId>],
+    by_addr_args: &[Option<Place>],
+    ret_local: Option<LocalId>,
+) {
+    let rp = |p: &mut Place| {
+        *p = remap_inlined_place(*p, local_remap, param_locals, by_addr_args, ret_local);
+    };
+    match stmt {
+        MirStmt::ConstString { dst, .. }
+        | MirStmt::ConstInt { dst, .. }
+        | MirStmt::ConstTrit { dst, .. }
+        | MirStmt::ConstBool { dst, .. }
+        | MirStmt::ConstFloat { dst, .. }
+        | MirStmt::ZeroRange { dst, .. }
+        | MirStmt::VtableAddr { dst, .. }
+        | MirStmt::VecFillConstInt { dst, .. }
+        | MirStmt::VecFillConstTrit { dst, .. }
+        | MirStmt::VecFillConstBool { dst, .. } => rp(dst),
+        MirStmt::Copy { dst, src }
+        | MirStmt::WidenInt { dst, src }
+        | MirStmt::NarrowInt { dst, src }
+        | MirStmt::IntToFloat { dst, src }
+        | MirStmt::FloatToInt { dst, src }
+        | MirStmt::FloatCvt { dst, src }
+        | MirStmt::BoolToTrit { dst, src }
+        | MirStmt::Unary { dst, src, .. }
+        | MirStmt::AddrOf { dst, src }
+        | MirStmt::VecRepeatCopy { dst, elem: src, .. }
+        | MirStmt::VecUnary { dst, src, .. }
+        | MirStmt::VecSum { dst, src, .. } => {
+            rp(dst);
+            rp(src);
+        }
+        MirStmt::Cmp3 { dst, lhs, rhs }
+        | MirStmt::Binary { dst, lhs, rhs, .. }
+        | MirStmt::VecBinary { dst, lhs, rhs, .. }
+        | MirStmt::VecDot { dst, lhs, rhs, .. } => {
+            rp(dst);
+            rp(lhs);
+            rp(rhs);
+        }
+        MirStmt::VecTDot {
+            dst,
+            int_vec,
+            trit_vec,
+            ..
+        } => {
+            rp(dst);
+            rp(int_vec);
+            rp(trit_vec);
+        }
+        MirStmt::VecSelect3 {
+            dst,
+            mask,
+            neg,
+            zero,
+            pos,
+            ..
+        } => {
+            rp(dst);
+            rp(mask);
+            rp(neg);
+            rp(zero);
+            rp(pos);
+        }
+        MirStmt::BoundsCheck { index, .. } => rp(index),
+        MirStmt::DynamicBoundsCheck { index, len } => {
+            rp(index);
+            rp(len);
+        }
+        MirStmt::IndexAddr {
+            dst_ptr,
+            base,
+            index,
+            ..
+        } => {
+            rp(dst_ptr);
+            rp(base);
+            rp(index);
+        }
+        MirStmt::DynamicIndexAddr {
+            dst_ptr,
+            data_addr,
+            index,
+            ..
+        } => {
+            rp(dst_ptr);
+            rp(data_addr);
+            rp(index);
+        }
+        MirStmt::PtrOffset {
+            dst, ptr, count, ..
+        } => {
+            rp(dst);
+            rp(ptr);
+            rp(count);
+        }
+        MirStmt::ListSum {
+            dst,
+            data_addr,
+            len,
+            ..
+        } => {
+            rp(dst);
+            rp(data_addr);
+            rp(len);
+        }
+        MirStmt::CopyDynamic {
+            dst_addr,
+            src_addr,
+            len_trits,
+        } => {
+            rp(dst_addr);
+            rp(src_addr);
+            rp(len_trits);
+        }
+        MirStmt::SysMemMap {
+            sys_buf,
+            dst_addr,
+            dst_status,
+            len_trits,
+        } => {
+            rp(sys_buf);
+            rp(dst_addr);
+            rp(dst_status);
+            rp(len_trits);
+        }
+        MirStmt::SysMemUnmap {
+            sys_buf,
+            addr,
+            len_trits,
+        } => {
+            rp(sys_buf);
+            rp(addr);
+            rp(len_trits);
+        }
+        MirStmt::LifetimeStart(lid) => {
+            *lid = local_remap[lid.0];
+        }
+        MirStmt::SourceLine(_) => {}
+        MirStmt::AsmBlock { .. } | MirStmt::IfaceCall { .. } | MirStmt::Call { .. } => {
+            unreachable!("validated leaf callee without calls or asm")
+        }
+    }
+}
+
+fn remap_inlined_term(
+    term: &mut MirTerm,
+    local_remap: &[LocalId],
+    param_locals: &[Option<LocalId>],
+    by_addr_args: &[Option<Place>],
+    ret_local: Option<LocalId>,
+    block_base: usize,
+    cont_bb: BlockId,
+) {
+    let rp = |p: &mut Place| {
+        *p = remap_inlined_place(*p, local_remap, param_locals, by_addr_args, ret_local);
+    };
+    let rb = |bb: &mut BlockId| {
+        *bb = BlockId(block_base + bb.0);
+    };
+    match term {
+        MirTerm::Goto(bb) => rb(bb),
+        MirTerm::BranchBool {
+            cond,
+            true_bb,
+            false_bb,
+        } => {
+            rp(cond);
+            rb(true_bb);
+            rb(false_bb);
+        }
+        MirTerm::BranchTrit {
+            scrutinee,
+            neg_bb,
+            zero_bb,
+            pos_bb,
+        } => {
+            rp(scrutinee);
+            rb(neg_bb);
+            rb(zero_bb);
+            rb(pos_bb);
+        }
+        MirTerm::BranchCmp {
+            lhs,
+            rhs,
+            lt_bb,
+            eq_bb,
+            gt_bb,
+        } => {
+            rp(lhs);
+            rp(rhs);
+            rb(lt_bb);
+            rb(eq_bb);
+            rb(gt_bb);
+        }
+        MirTerm::BranchSign {
+            src,
+            lt_bb,
+            eq_bb,
+            gt_bb,
+        } => {
+            rp(src);
+            rb(lt_bb);
+            rb(eq_bb);
+            rb(gt_bb);
+        }
+        MirTerm::Return => *term = MirTerm::Goto(cont_bb),
+    }
+}
+
+fn call_matches_callee(args: &[CallArg], callee: &MirFunc) -> bool {
+    args.len() == callee.params.len()
+        && args.iter().zip(&callee.params).all(|(arg, param)| {
+            matches!(
+                (arg, param.is_indirect),
+                (CallArg::ByValue(_), false) | (CallArg::ByAddr(_), true)
+            )
+        })
+}
+
+fn find_inlineable_call(
+    caller: &MirFunc,
+    snapshot: &[MirFunc],
+    caller_id: crate::hir::FuncId,
+    main_id: crate::hir::FuncId,
+    types: &TypeRegistry,
+) -> Option<(usize, usize, crate::hir::FuncId)> {
+    if caller.blocks.len() > 128 {
+        return None;
+    }
+    let loops = find_natural_loops(caller);
+    if loops.is_empty() {
+        return None;
+    }
+    let mut loop_bbs = BTreeSet::new();
+    for (_, blocks) in loops {
+        loop_bbs.extend(blocks);
+    }
+    for (bb_idx, bb) in caller.blocks.iter().enumerate() {
+        if !loop_bbs.contains(&bb_idx) {
+            continue;
+        }
+        for (stmt_idx, stmt) in bb.stmts.iter().enumerate() {
+            if let MirStmt::Call { func, args, .. } = stmt {
+                let callee = &snapshot[func.0];
+                if is_inlineable_callee(callee, caller_id, main_id, types)
+                    && call_matches_callee(args, callee)
+                {
+                    return Some((bb_idx, stmt_idx, *func));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn try_inline_call_in_func(
+    caller: &mut MirFunc,
+    bb_idx: usize,
+    call_idx: usize,
+    callee: &MirFunc,
+    types: &TypeRegistry,
+) -> bool {
+    let MirStmt::Call { dst, args, .. } = caller.blocks[bb_idx].stmts[call_idx].clone() else {
+        return false;
+    };
+    if !call_matches_callee(&args, callee) {
+        return false;
+    }
+
+    let caller_base = caller.locals_trits;
+    let mut local_remap = Vec::with_capacity(callee.locals.len());
+    for cloc in &callee.locals {
+        let new_id = LocalId(caller.locals.len());
+        local_remap.push(new_id);
+        caller.locals.push(MirLocal {
+            id: new_id,
+            name: format!("__inl_{}_{}", callee.symbol, cloc.name),
+            ty: cloc.ty,
+            fp_neg_offset: caller_base + cloc.fp_neg_offset,
+        });
+    }
+    caller.locals_trits += callee.locals_trits;
+
+    let mut param_locals = Vec::with_capacity(callee.params.len());
+    let mut by_addr_args = Vec::with_capacity(callee.params.len());
+    let mut pre_stmts = Vec::new();
+    for (idx, (param, arg)) in callee.params.iter().zip(args.iter()).enumerate() {
+        match arg {
+            CallArg::ByValue(arg_place) => {
+                let w = i64::from(types.width_trits(param.ty));
+                let lid = LocalId(caller.locals.len());
+                caller.locals_trits += w;
+                caller.locals.push(MirLocal {
+                    id: lid,
+                    name: format!("__inl_{}_p{idx}", callee.symbol),
+                    ty: param.ty,
+                    fp_neg_offset: caller.locals_trits,
+                });
+                if w > 0 {
+                    pre_stmts.push(MirStmt::Copy {
+                        dst: Place::local(lid, param.ty),
+                        src: *arg_place,
+                    });
+                }
+                param_locals.push(Some(lid));
+                by_addr_args.push(None);
+            }
+            CallArg::ByAddr(arg_place) => {
+                param_locals.push(None);
+                by_addr_args.push(Some(*arg_place));
+            }
+        }
+    }
+
+    let ret_width = i64::from(types.width_trits(callee.return_type));
+    let ret_local = if ret_width > 0 {
+        let lid = LocalId(caller.locals.len());
+        caller.locals_trits += ret_width;
+        caller.locals.push(MirLocal {
+            id: lid,
+            name: format!("__inl_{}_ret", callee.symbol),
+            ty: callee.return_type,
+            fp_neg_offset: caller.locals_trits,
+        });
+        Some(lid)
+    } else {
+        None
+    };
+
+    let tail_stmts = caller.blocks[bb_idx].stmts.split_off(call_idx + 1);
+    caller.blocks[bb_idx].stmts.pop(); // remove Call stmt
+    caller.blocks[bb_idx].stmts.extend(pre_stmts);
+
+    let callee_entry_bb = BlockId(caller.blocks.len());
+    let cont_bb = BlockId(caller.blocks.len() + callee.blocks.len());
+    let orig_term = std::mem::replace(
+        &mut caller.blocks[bb_idx].term,
+        MirTerm::Goto(callee_entry_bb),
+    );
+
+    for (offset, cbb) in callee.blocks.iter().enumerate() {
+        let mut stmts: Vec<MirStmt> = cbb
+            .stmts
+            .iter()
+            .filter(|s| !matches!(s, MirStmt::SourceLine(_)))
+            .cloned()
+            .collect();
+        for stmt in &mut stmts {
+            remap_inlined_stmt(stmt, &local_remap, &param_locals, &by_addr_args, ret_local);
+        }
+        let mut term = cbb.term.clone();
+        remap_inlined_term(
+            &mut term,
+            &local_remap,
+            &param_locals,
+            &by_addr_args,
+            ret_local,
+            callee_entry_bb.0,
+            cont_bb,
+        );
+        caller.blocks.push(BasicBlock {
+            id: BlockId(callee_entry_bb.0 + offset),
+            stmts,
+            term,
+        });
+    }
+
+    let mut cont_stmts = Vec::with_capacity(tail_stmts.len() + 1);
+    if let (Some(dst_place), Some(rlid)) = (dst, ret_local) {
+        if ret_width > 0 {
+            cont_stmts.push(MirStmt::Copy {
+                dst: dst_place,
+                src: Place::local(rlid, callee.return_type),
+            });
+        }
+    }
+    cont_stmts.extend(tail_stmts);
+    caller.blocks.push(BasicBlock {
+        id: cont_bb,
+        stmts: cont_stmts,
+        term: orig_term,
+    });
+    true
+}
+
+fn inline_small_funcs(mir: &mut MirProgram, types: &TypeRegistry) {
+    for _round in 0..2 {
+        let snapshot = mir.funcs.clone();
+        let mut inlined_any = false;
+        for caller_idx in 0..mir.funcs.len() {
+            let caller_id = mir.funcs[caller_idx].id;
+            let mut did_caller = false;
+            for _ in 0..16 {
+                let Some((bb_idx, call_idx, callee_id)) = find_inlineable_call(
+                    &mir.funcs[caller_idx],
+                    &snapshot,
+                    caller_id,
+                    mir.main_id,
+                    types,
+                ) else {
+                    break;
+                };
+                if try_inline_call_in_func(
+                    &mut mir.funcs[caller_idx],
+                    bb_idx,
+                    call_idx,
+                    &snapshot[callee_id.0],
+                    types,
+                ) {
+                    did_caller = true;
+                    inlined_any = true;
+                } else {
+                    break;
+                }
+            }
+            if did_caller {
+                optimize_func(&mut mir.funcs[caller_idx], types);
+            }
+        }
+        if !inlined_any {
+            break;
+        }
+    }
 }
 
 fn stmt_may_trap_or_call(stmt: &MirStmt) -> bool {
@@ -2084,6 +2771,12 @@ fn merge_linear_gotos(func: &mut MirFunc) -> bool {
                     ..
                 }
                 | MirTerm::BranchCmp {
+                    lt_bb: neg_bb,
+                    eq_bb: zero_bb,
+                    gt_bb: pos_bb,
+                    ..
+                }
+                | MirTerm::BranchSign {
                     lt_bb: neg_bb,
                     eq_bb: zero_bb,
                     gt_bb: pos_bb,
@@ -3051,9 +3744,9 @@ mod tests {
             func tight_sum(limit: i27) -> i27 {
                 var sum: i27 = 0
                 var n: i27 = limit
-                while n > 0 {
+                while n > 1 {
                     sum += n
-                    n -= 1
+                    n -= 2
                 }
                 return sum
             }
@@ -3073,7 +3766,7 @@ mod tests {
             }
 
             func main() -> i27 {
-                if tight_sum(10) == 55 && nested_loops(3, 4) == 42 {
+                if tight_sum(10) == 30 && nested_loops(3, 4) == 42 {
                     return 0
                 }
                 return 1
@@ -3081,32 +3774,32 @@ mod tests {
         "#;
         let mir = compile_to_mir(src).unwrap();
         let tight = mir.funcs.iter().find(|f| f.symbol == "tight_sum").unwrap();
-        let brcmp_blocks: Vec<&BasicBlock> = tight
+        let loop_bb = tight
             .blocks
             .iter()
-            .filter(|bb| matches!(bb.term, MirTerm::BranchCmp { .. }))
-            .collect();
-        assert_eq!(brcmp_blocks.len(), 1, "tight_sum MIR:\n{tight:?}");
-        for bb in tight.blocks.iter().skip(1) {
-            if !matches!(bb.term, MirTerm::Return) {
-                assert!(
-                    !bb.stmts
-                        .iter()
-                        .any(|s| matches!(s, MirStmt::ConstInt { .. })),
-                    "loop block still contains ConstInt in tight_sum:\n{tight:?}"
-                );
-            }
-        }
+            .find(|bb| matches!(bb.term, MirTerm::BranchCmp { gt_bb, .. } if gt_bb == bb.id))
+            .unwrap_or_else(|| panic!("expected rotated BranchCmp loop in tight_sum:\n{tight:?}"));
+        assert!(
+            !loop_bb
+                .stmts
+                .iter()
+                .any(|s| matches!(s, MirStmt::ConstInt { .. })),
+            "rotated loop block still contains ConstInt in tight_sum:\n{tight:?}"
+        );
 
         let tasm = crate::compile_to_tasm(src).unwrap();
         let start = tasm.find("__fn_tight_sum:").unwrap();
         let end = tasm[start..].find("__fn_nested_loops:").unwrap() + start;
         let tight_asm = &tasm[start..end];
         assert!(tight_asm.contains("BRCMP.27"), "tight_asm:\n{tight_asm}");
-        let bb1_pos = tight_asm.find("__fn_tight_sum_bb1:").unwrap();
+        let loop_lbl = format!("__fn_tight_sum_bb{}:", loop_bb.id.0);
+        let loop_pos = tight_asm.find(&loop_lbl).unwrap();
+        let ret_pos = tight_asm[loop_pos..]
+            .find("JMP [FP+0]")
+            .map_or(tight_asm.len(), |off| loop_pos + off);
         assert!(
-            !tight_asm[bb1_pos..].contains("FILL.27"),
-            "loop still contains FILL.27:\n{tight_asm}"
+            !tight_asm[loop_pos..ret_pos].contains("FILL.27"),
+            "rotated loop still contains FILL.27:\n{tight_asm}"
         );
 
         let tef = compile_to_tef(src).unwrap();
@@ -3140,6 +3833,132 @@ mod tests {
                 .any(|s| matches!(s, MirStmt::ConstInt { value: 0, .. }))
         });
         assert!(has_zero_assign, "x = 0 inside loop should remain ConstInt");
+
+        let tef = compile_to_tef(src).unwrap();
+        let mut vm = Vm::load(&tef).unwrap();
+        assert_eq!(vm.run(), ExecState::Halted);
+        assert_eq!(vm.exit_code(), Some(0));
+    }
+
+    #[test]
+    fn brs_zero_compare_specialization() {
+        let src = r#"
+            func check_signs(a: i27, t: trit) -> i27 {
+                var score: i27 = 0
+                if a > 0 { score += 1 }
+                if 0 < a { score += 2 }
+                if a == 0 { score += 4 }
+                if t == 0t0 { score += 8 }
+                return score
+            }
+
+            func main() -> i27 {
+                if check_signs(-5, 0t0) == 8 && check_signs(0, 0t0) == 12 && check_signs(5, 0t+) == 3 {
+                    return 0
+                }
+                return 1
+            }
+        "#;
+        let mir = compile_to_mir(src).unwrap();
+        let f = mir
+            .funcs
+            .iter()
+            .find(|f| f.symbol == "check_signs")
+            .unwrap();
+        let brs_count = f
+            .blocks
+            .iter()
+            .filter(|bb| matches!(bb.term, MirTerm::BranchSign { .. }))
+            .count();
+        assert_eq!(brs_count, 4, "expected 4 BranchSign terms:\n{f:#?}");
+
+        let tasm = crate::compile_to_tasm(src).unwrap();
+        assert!(tasm.contains("BRS.27"));
+        assert!(tasm.contains("BRS.1"));
+
+        let tef = compile_to_tef(src).unwrap();
+        let mut vm = Vm::load(&tef).unwrap();
+        assert_eq!(vm.run(), ExecState::Halted);
+        assert_eq!(vm.exit_code(), Some(0));
+    }
+
+    #[test]
+    fn loop_rotation_turns_while_into_tail_tested_loop() {
+        let src = r#"
+            func main() -> i27 {
+                var sum: i27 = 0
+                var n: i27 = 100
+                while n > 0 {
+                    sum += n
+                    n -= 1
+                }
+                if sum == 5050 { return 0 }
+                return 1
+            }
+        "#;
+        let mir = compile_to_mir(src).unwrap();
+        let main = &mir.funcs[mir.main_id.0];
+        let self_loop = main.blocks.iter().find(|bb| {
+            matches!(
+                bb.term,
+                MirTerm::BranchSign { gt_bb, .. } if gt_bb == bb.id
+            )
+        });
+        assert!(
+            self_loop.is_some(),
+            "expected rotated self-loop:\n{main:#?}"
+        );
+        let loop_bb = self_loop.unwrap();
+        assert_eq!(
+            loop_bb
+                .stmts
+                .iter()
+                .filter(|s| !matches!(s, MirStmt::SourceLine(_) | MirStmt::LifetimeStart(_)))
+                .count(),
+            2
+        );
+
+        let tasm = crate::compile_to_tasm(src).unwrap();
+        assert!(tasm.contains("BRS.27"));
+
+        let tef = compile_to_tef(src).unwrap();
+        let mut vm = Vm::load(&tef).unwrap();
+        assert_eq!(vm.run(), ExecState::Halted);
+        assert_eq!(vm.exit_code(), Some(0));
+    }
+
+    #[test]
+    fn small_leaf_inlining_eliminates_call_and_preserves_by_addr() {
+        let src = r#"
+            func bump_and_sum(var acc: i27, step: i27) -> i27 {
+                acc += step * 2
+                return acc + 1
+            }
+
+            func main() -> i27 {
+                var total: i27 = 5
+                var sum_ret: i27 = 0
+                var i: i27 = 1
+                while i <= 3 {
+                    sum_ret += bump_and_sum(total, i)
+                    i += 1
+                }
+                // total = 5 + 2 + 4 + 6 = 17; returns = 8 + 12 + 18 = 38
+                if total == 17 && sum_ret == 38 { return 0 }
+                return 1
+            }
+        "#;
+        let mir = compile_to_mir(src).unwrap();
+        assert_eq!(mir.funcs.len(), 1);
+        let main = &mir.funcs[0];
+        assert!(
+            !main
+                .blocks
+                .iter()
+                .flat_map(|bb| bb.stmts.iter())
+                .any(|s| matches!(s, MirStmt::Call { .. })),
+            "expected loop-hot leaf helper call to be inlined:\n{main:#?}"
+        );
 
         let tef = compile_to_tef(src).unwrap();
         let mut vm = Vm::load(&tef).unwrap();
