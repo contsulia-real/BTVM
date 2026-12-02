@@ -69,3 +69,16 @@ fn sandbox_wordcount_example() {
         b"lines=2 words=5 bytes=35\n"
     );
 }
+
+#[test]
+fn expr_eval_example() {
+    let src = include_str!("../../../examples/tril/expr_eval.tril");
+    assert_tasm_roundtrip(src);
+    let (code, state, capture, _) = execute_with_mem(src, MemoryHost::new);
+    assert_eq!(state, ExecState::Halted);
+    assert_eq!(code, 0);
+    assert_eq!(
+        capture.stdout,
+        b"a=7(0t+-+) b=34(0t++-+) c=24(0t+0-0) d=-12(0t--0)\n"
+    );
+}

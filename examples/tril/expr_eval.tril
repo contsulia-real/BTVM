@@ -1,0 +1,192 @@
+use std.io
+use std.str
+use std.option.Option
+use std.collections.{StringMap, Queue}
+
+func is_ident_start(b: i9) -> bool {
+    return (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
+}
+
+func tokenize(src: string) -> Result<Queue<string>, Error> {
+    var tokens: Queue<string> = Queue<string>.new()
+    val total = src.len
+    var i: i27 = 0
+    while i < total {
+        val b = src.byte_at(i)
+        if b == 32 or b == 9 or b == 13 {
+            i += 1
+            continue
+        }
+        if b == 40 or b == 41 or b == 42 or b == 47 or b == 43 or b == 45 {
+            val op = src.slice(i, i + 1)?
+            tokens.push(op)?
+            i += 1
+            continue
+        }
+        val start = i
+        if is_ident_start(b) {
+            i += 1
+            while i < total and (is_ident_start(src.byte_at(i)) or (src.byte_at(i) >= 48 and src.byte_at(i) <= 57)) {
+                i += 1
+            }
+        } else if b >= 48 and b <= 57 {
+            i += 1
+            if b == 48 and i < total and src.byte_at(i) == 116 {
+                i += 1
+                while i < total {
+                    val tb = src.byte_at(i)
+                    if tb == 43 or tb == 45 or tb == 48 or tb == 95 {
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+            } else {
+                while i < total and (src.byte_at(i) >= 48 and src.byte_at(i) <= 57) {
+                    i += 1
+                }
+            }
+        } else {
+            return Err(Error { code: -2 })
+        }
+        val tok = src.slice(start, i)?
+        tokens.push(tok)?
+    }
+    return Ok(tokens)
+}
+
+struct Parser {
+    var toks: list<string>
+    var pos: i27
+
+    func peek(self) -> string {
+        if self.pos >= self.toks.len {
+            return ""
+        }
+        return self.toks[self.pos].clone
+    }
+
+    func bump(var self) -> unit {
+        self.pos += 1
+    }
+}
+
+func parse_factor(var p: Parser, env: StringMap<i27>) -> Result<i27, Error> {
+    val tok = p.peek()
+    if tok == "(" {
+        p.bump
+        val v = parse_expr(p, env)?
+        if p.peek() != ")" {
+            return Err(Error { code: -2 })
+        }
+        p.bump
+        return Ok(v)
+    }
+    if tok == "-" {
+        p.bump
+        val inner = parse_factor(p, env)?
+        return Ok(-inner)
+    }
+    p.bump
+    if tok.starts_with("0t") {
+        return tok.parse_trit_i27()
+    }
+    val b = if tok.len > 0 { tok.byte_at(0) } else { 0 }
+    if b >= 48 and b <= 57 {
+        return tok.parse_i27()
+    }
+    match env.get(tok) {
+        Option.Some(val0) -> return Ok(val0)
+        Option.None -> return Err(Error { code: -2 })
+    }
+}
+
+func parse_term(var p: Parser, env: StringMap<i27>) -> Result<i27, Error> {
+    var acc = parse_factor(p, env)?
+    while true {
+        val op = p.peek()
+        if op == "*" {
+            p.bump
+            acc *= parse_factor(p, env)?
+        } else if op == "/" {
+            p.bump
+            val rhs = parse_factor(p, env)?
+            if rhs == 0 {
+                return Err(Error { code: -2 })
+            }
+            acc /= rhs
+        } else {
+            break
+        }
+    }
+    return Ok(acc)
+}
+
+func parse_expr(var p: Parser, env: StringMap<i27>) -> Result<i27, Error> {
+    var acc = parse_term(p, env)?
+    while true {
+        val op = p.peek()
+        if op == "+" {
+            p.bump
+            acc += parse_term(p, env)?
+        } else if op == "-" {
+            p.bump
+            acc -= parse_term(p, env)?
+        } else {
+            break
+        }
+    }
+    return Ok(acc)
+}
+
+func eval_script(script: string) -> Result<StringMap<i27>, Error> {
+    var env: StringMap<i27> = StringMap<i27>.new()
+    val lines = script.lines()?
+    var i: i27 = 0
+    while i < lines.len {
+        val line = lines[i].trim()?
+        if line.len == 0 or line.starts_with("#") {
+            i += 1
+            continue
+        }
+        match line.find("=") {
+            Option.Some(eq_pos) -> {
+                val name = line.slice(0, eq_pos)?.trim()?
+                val rhs = line.slice(eq_pos + 1, line.len)?.trim()?
+                var q = tokenize(rhs)?
+                var vec_toks: list<string> = list<string>.new()
+                while !q.is_empty {
+                    val popped = q.pop()
+                    match move popped {
+                        Option.Some(t) -> vec_toks.try_push(t)?
+                        Option.None -> { break }
+                    }
+                }
+                var parser = Parser { toks: vec_toks, pos: 0 }
+                val value = parse_expr(parser, env)?
+                val _new = env.insert(name, value)?
+            }
+            Option.None -> return Err(Error { code: -2 })
+        }
+        i += 1
+    }
+    return Ok(env)
+}
+
+func main() -> Result<i27, Error> {
+    val script = "# Balanced-ternary expression evaluation\n a = 0t+-+\n b = (a + 5) * 3 - 2\n c = b / 2 + a\n d = -(0t++0)\n"
+    val env = eval_script(script)?
+    val va = env.get_or("a", 0)
+    val vb = env.get_or("b", 0)
+    val vc = env.get_or("c", 0)
+    val vd = env.get_or("d", 0)
+    val ta = str.format_balanced_ternary(va)?
+    val tb = str.format_balanced_ternary(vb)?
+    val tc = str.format_balanced_ternary(vc)?
+    val td = str.format_balanced_ternary(vd)?
+    io.println("a=${va}(${ta}) b=${vb}(${tb}) c=${vc}(${tc}) d=${vd}(${td})")
+    if va == 7 and vb == 34 and vc == 24 and vd == -12 {
+        return Ok(0)
+    }
+    return Ok(1)
+}

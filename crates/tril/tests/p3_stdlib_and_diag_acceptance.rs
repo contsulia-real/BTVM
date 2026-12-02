@@ -383,3 +383,164 @@ fn multi_file_diagnostics_point_to_exact_submodule_and_source_line() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn std_str_advanced_parsing_and_slicing() {
+    let src = r#"
+        use std.str
+        use std.sys
+        use std.io.println
+        use std.option.Option
+
+        func main() -> Result<i27, Error> {
+            // rfind
+            val hay = "alpha-beta-alpha-end"
+            if hay.rfind("alpha").unwrap_or(-1) != 11 { return Ok(1) }
+            if hay.rfind("").unwrap_or(-1) != hay.len { return Ok(2) }
+            if hay.rfind("missing").is_some { return Ok(3) }
+
+            // strip_prefix / strip_suffix
+            val p: string = hay.strip_prefix("alpha-").unwrap_or("err")
+            if p != "beta-alpha-end" { return Ok(4) }
+            val s: string = p.strip_suffix("-end").unwrap_or("err")
+            if s != "beta-alpha" { return Ok(5) }
+            if hay.strip_prefix("beta").is_some or hay.strip_suffix("beta").is_some {
+                return Ok(6)
+            }
+
+            // lines (LF, CRLF, trailing newline vs no trailing newline, empty)
+            val empty_lines = "".lines()?
+            if empty_lines.len != 0 { return Ok(7) }
+            val multi = "one\r\ntwo\n\nthree\n".lines()?
+            if multi.len != 4 or multi[0] != "one" or multi[1] != "two" or multi[2] != "" or multi[3] != "three" {
+                return Ok(8)
+            }
+            val notrail = "x\ny".lines()?
+            if notrail.len != 2 or notrail[0] != "x" or notrail[1] != "y" { return Ok(9) }
+
+            // split_whitespace
+            val ws = "  \t foo   bar\r\nbaz  ".split_whitespace()?
+            if ws.len != 3 or ws[0] != "foo" or ws[1] != "bar" or ws[2] != "baz" {
+                return Ok(10)
+            }
+            if "   \n\t  ".split_whitespace()?.len != 0 { return Ok(11) }
+
+            // parse_trit_i27 + format_balanced_ternary round-trip
+            if "0t0".parse_trit_i27()? != 0 { return Ok(12) }
+            if "0t+-+".parse_trit_i27()? != 7 { return Ok(13) }
+            if "+-0_+".parse_trit_i27()? != 19 { return Ok(14) }
+            if "0t---------------------------".parse_trit_i27()? != -3812798742493 { return Ok(15) }
+            if "0t+++++++++++++++++++++++++++".parse_trit_i27()? != 3812798742493 { return Ok(16) }
+
+            val f0 = str.format_balanced_ternary(0)?
+            val f7 = str.format_balanced_ternary(7)?
+            val fn5 = str.format_balanced_ternary(-5)?
+            val fmin = str.format_balanced_ternary(-3812798742493)?
+            val fmax = str.format_balanced_ternary(3812798742493)?
+            if f0 != "0t0" or f7 != "0t+-+" or fn5 != "0t-++" { return Ok(17) }
+            if fmin.parse_trit_i27()? != -3812798742493 or fmax.parse_trit_i27()? != 3812798742493 {
+                return Ok(18)
+            }
+
+            val b_bad1 = match "".parse_trit_i27() { Ok(_v) -> 0, Err(e) -> e.code }
+            val b_bad2 = match "0t_+".parse_trit_i27() { Ok(_v) -> 0, Err(e) -> e.code }
+            val b_bad3 = match "0t+_".parse_trit_i27() { Ok(_v) -> 0, Err(e) -> e.code }
+            val b_bad4 = match "0t1".parse_trit_i27() { Ok(_v) -> 0, Err(e) -> e.code }
+            val b_ov = match "0t+000000000000000000000000000".parse_trit_i27() { Ok(_v) -> 0, Err(e) -> e.code }
+            if b_bad1 != sys.EINVAL or b_bad2 != sys.EINVAL or b_bad3 != sys.EINVAL or b_bad4 != sys.EINVAL {
+                return Ok(19)
+            }
+            if b_ov != sys.EOVERFLOW { return Ok(20) }
+
+            // parse_f54
+            val v1 = "0".parse_f54()?
+            val v2 = "-12.5".parse_f54()?
+            val v3 = "+3.25e2".parse_f54()?
+            val v4 = "125e-2".parse_f54()?
+            if v1 != 0.0 or v2 != -12.5 or v3 != 325.0 or v4 != 1.25 { return Ok(21) }
+            val f_bad1 = match "".parse_f54() { Ok(_v) -> 0, Err(e) -> e.code }
+            val f_bad2 = match ".e1".parse_f54() { Ok(_v) -> 0, Err(e) -> e.code }
+            val f_bad3 = match "1.2e".parse_f54() { Ok(_v) -> 0, Err(e) -> e.code }
+            val f_bad4 = match "1.2x".parse_f54() { Ok(_v) -> 0, Err(e) -> e.code }
+            if f_bad1 != sys.EINVAL or f_bad2 != sys.EINVAL or f_bad3 != sys.EINVAL or f_bad4 != sys.EINVAL {
+                return Ok(22)
+            }
+
+            println("${f7}|${fmin.len}|${v3}")
+            return Ok(0)
+        }
+    "#;
+    let (code, stdout, stderr) = run_ok(src);
+    assert_eq!(code, 0);
+    assert!(stderr.is_empty());
+    assert_eq!(stdout, b"0t+-+|29|325.0\n");
+}
+
+#[test]
+fn std_collections_queue_and_min_heap() {
+    let src = r#"
+        use std.collections.{Queue, MinHeap}
+        use std.option.Option
+        use std.io.println
+
+        func main() -> Result<i27, Error> {
+            // Queue<i27> interleaved push/pop across reversals
+            var qi = Queue<i27>.new()
+            if !qi.is_empty or qi.len != 0 { return Ok(1) }
+            qi.push(10)?
+            qi.push(20)?
+            qi.push(30)?
+            if qi.len != 3 or qi.pop().unwrap_or(-1) != 10 { return Ok(2) }
+            qi.push(40)?
+            if qi.pop().unwrap_or(-1) != 20 { return Ok(3) }
+            if qi.pop().unwrap_or(-1) != 30 { return Ok(4) }
+            if qi.pop().unwrap_or(-1) != 40 { return Ok(5) }
+            if qi.pop().is_some or !qi.is_empty { return Ok(6) }
+
+            // Queue<string> with owned interpolated strings (RAII safety)
+            var qs = Queue<string>.new()
+            var k: i27 = 1
+            while k <= 5 {
+                qs.push("item-${k}")?
+                k += 1
+            }
+            val first: string = qs.pop().unwrap_or("none")
+            val second: string = qs.pop().unwrap_or("none")
+            qs.push("tail".clone)?
+            if first != "item-1" or second != "item-2" or qs.len != 4 { return Ok(7) }
+            qs.clear
+            if !qs.is_empty or qs.pop().is_some { return Ok(8) }
+
+            // MinHeap
+            var h = MinHeap.new()
+            if !h.is_empty or h.peek().is_some { return Ok(9) }
+            h.push(42)?
+            h.push(-7)?
+            h.push(19)?
+            h.push(-100)?
+            h.push(0)?
+            h.push(-7)?
+            if h.len != 6 or h.peek().unwrap_or(999) != -100 { return Ok(10) }
+
+            var sorted: list<i27> = list<i27>.new()
+            while !h.is_empty {
+                match h.pop() {
+                    Option.Some(v) -> sorted.try_push(v)?
+                    Option.None -> { break }
+                }
+            }
+            if sorted.len != 6 or sorted[0] != -100 or sorted[1] != -7 or sorted[2] != -7 or sorted[3] != 0 or sorted[4] != 19 or sorted[5] != 42 {
+                return Ok(11)
+            }
+            h.clear
+            if h.pop().is_some { return Ok(12) }
+
+            println("${first}|${second}|top=${sorted[0]}")
+            return Ok(0)
+        }
+    "#;
+    let (code, stdout, stderr) = run_ok(src);
+    assert_eq!(code, 0);
+    assert!(stderr.is_empty());
+    assert_eq!(stdout, b"item-1|item-2|top=-100\n");
+}

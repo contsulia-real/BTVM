@@ -319,3 +319,303 @@ pub func string.parse_i27(self) -> Result<i27, Error> {
     }
     return Ok(acc)
 }
+
+pub func string.rfind(self, needle: string) -> Option<i27> {
+    val hlen = self.len
+    val nlen = needle.len
+    if nlen == 0 {
+        return Option<i27>.Some(hlen)
+    }
+    if nlen > hlen {
+        return Option<i27>.None
+    }
+    var i = hlen - nlen
+    while i >= 0 {
+        if match_at(self, i, needle) {
+            return Option<i27>.Some(i)
+        }
+        i -= 1
+    }
+    return Option<i27>.None
+}
+
+pub func string.strip_prefix(self, prefix: string) -> Option<string> {
+    if !self.starts_with(prefix) {
+        return Option<string>.None
+    }
+    match self.slice(prefix.len, self.len) {
+        Ok(rest) -> return Option<string>.Some(rest)
+        Err(_e) -> return Option<string>.None
+    }
+}
+
+pub func string.strip_suffix(self, suffix: string) -> Option<string> {
+    val slen = suffix.len
+    if !self.ends_with(suffix) {
+        return Option<string>.None
+    }
+    match self.slice(0, self.len - slen) {
+        Ok(rest) -> return Option<string>.Some(rest)
+        Err(_e) -> return Option<string>.None
+    }
+}
+
+pub func string.lines(self) -> Result<list<string>, Error> {
+    var out: list<string> = list<string>.new()
+    val total = self.len
+    if total == 0 {
+        return Ok(out)
+    }
+    var start: i27 = 0
+    var i: i27 = 0
+    while i < total {
+        if self.byte_at(i) == 10 {
+            var end = i
+            if end > start and self.byte_at(end - 1) == 13 {
+                end -= 1
+            }
+            val seg = self.slice(start, end)?
+            out.try_push(seg)?
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < total {
+        var end = total
+        if end > start and self.byte_at(end - 1) == 13 {
+            end -= 1
+        }
+        val tail = self.slice(start, end)?
+        out.try_push(tail)?
+    }
+    return Ok(out)
+}
+
+pub func string.split_whitespace(self) -> Result<list<string>, Error> {
+    var out: list<string> = list<string>.new()
+    val total = self.len
+    var i: i27 = 0
+    while i < total {
+        while i < total and is_ascii_space(self.byte_at(i)) {
+            i += 1
+        }
+        if i >= total {
+            break
+        }
+        val start = i
+        while i < total and !is_ascii_space(self.byte_at(i)) {
+            i += 1
+        }
+        val tok = self.slice(start, i)?
+        out.try_push(tok)?
+    }
+    return Ok(out)
+}
+
+pub func string.parse_trit_i27(self) -> Result<i27, Error> {
+    val total = self.len
+    if total == 0 {
+        return Err(Error { code: sys.EINVAL })
+    }
+    var i: i27 = 0
+    if total >= 2 and self.byte_at(0) == 48 and self.byte_at(1) == 116 {
+        i = 2
+    }
+    if i >= total {
+        return Err(Error { code: sys.EINVAL })
+    }
+    // (3^26 - 1) / 2 = 1270932914164; multiplying any value outside [-max_div3, +max_div3] by 3 overflows I27.
+    val max_div3: i27 = 1270932914164
+    var acc: i27 = 0
+    var saw_digit = false
+    var prev_sep = false
+    while i < total {
+        val b = self.byte_at(i)
+        if b == 95 {
+            if !saw_digit or prev_sep {
+                return Err(Error { code: sys.EINVAL })
+            }
+            prev_sep = true
+            i += 1
+            continue
+        }
+        var d: i27 = 0
+        if b == 43 {
+            d = 1
+        } else if b == 45 {
+            d = -1
+        } else if b == 48 {
+            d = 0
+        } else {
+            return Err(Error { code: sys.EINVAL })
+        }
+        if acc > max_div3 or acc < -max_div3 {
+            return Err(Error { code: sys.EOVERFLOW })
+        }
+        acc = acc * 3 + d
+        saw_digit = true
+        prev_sep = false
+        i += 1
+    }
+    if !saw_digit or prev_sep {
+        return Err(Error { code: sys.EINVAL })
+    }
+    return Ok(acc)
+}
+
+pub func format_balanced_ternary(n: i27) -> Result<string, Error> {
+    if n == 0 {
+        return Ok("0t0")
+    }
+    var rev: vec<i9, 27> = [0; 27]
+    var count: i27 = 0
+    var cur = n
+    while cur != 0 {
+        var r = cur % 3
+        var next = cur / 3
+        if r == 2 {
+            r = -1
+            next += 1
+        } else if r == -2 {
+            r = 1
+            next -= 1
+        }
+        rev[count] = if r > 0 { 43 } else if r < 0 { 45 } else { 48 }
+        count += 1
+        cur = next
+    }
+    val out_len = count + 2
+    val out_addr = sys.mem_map(out_len * 9, sys.PERM_RW)?
+    unsafe {
+        val dst = out_addr as var ptr<i9>
+        *dst = 48
+        *(dst.offset(1)) = 116
+        var k: i27 = 0
+        while k < count {
+            *(dst.offset(2 + k)) = rev[count - 1 - k]
+            k += 1
+        }
+    }
+    return Ok(unsafe { string.from_raw_parts(out_addr, out_len, out_len) })
+}
+
+func scale_f54_pow10(val0: f54, exp: i27) -> f54 {
+    if exp == 0 or val0 == 0.0 {
+        return val0
+    }
+    var cur = val0
+    var rem = if exp < 0 { -exp } else { exp }
+    val mul_up = exp > 0
+    while rem > 0 {
+        var step = rem
+        if step > 500 {
+            step = 500
+        }
+        var pow10: f54 = 1.0
+        var base: f54 = 10.0
+        var e = step
+        while e > 0 {
+            if (e % 2) != 0 {
+                pow10 *= base
+            }
+            e /= 2
+            if e > 0 {
+                base *= base
+            }
+        }
+        if mul_up {
+            cur *= pow10
+        } else {
+            cur /= pow10
+        }
+        rem -= step
+    }
+    return cur
+}
+
+pub func string.parse_f54(self) -> Result<f54, Error> {
+    val total = self.len
+    if total == 0 {
+        return Err(Error { code: sys.EINVAL })
+    }
+    var i: i27 = 0
+    var neg = false
+    val first = self.byte_at(0)
+    if first == 45 {
+        neg = true
+        i = 1
+    } else if first == 43 {
+        i = 1
+    }
+    var mant: f54 = 0.0
+    var digits: i27 = 0
+    while i < total {
+        val b = self.byte_at(i)
+        if b < 48 or b > 57 {
+            break
+        }
+        mant = mant * 10.0 + ((b - 48) as i27 as f54)
+        digits += 1
+        i += 1
+    }
+    var frac_digits: i27 = 0
+    if i < total and self.byte_at(i) == 46 {
+        i += 1
+        while i < total {
+            val b = self.byte_at(i)
+            if b < 48 or b > 57 {
+                break
+            }
+            mant = mant * 10.0 + ((b - 48) as i27 as f54)
+            frac_digits += 1
+            digits += 1
+            i += 1
+        }
+    }
+    if digits == 0 {
+        return Err(Error { code: sys.EINVAL })
+    }
+    var exp_val: i27 = 0
+    if i < total and (self.byte_at(i) == 101 or self.byte_at(i) == 69) {
+        i += 1
+        if i >= total {
+            return Err(Error { code: sys.EINVAL })
+        }
+        var exp_neg = false
+        val esign = self.byte_at(i)
+        if esign == 45 {
+            exp_neg = true
+            i += 1
+        } else if esign == 43 {
+            i += 1
+        }
+        if i >= total {
+            return Err(Error { code: sys.EINVAL })
+        }
+        var exp_mag: i27 = 0
+        var exp_digits: i27 = 0
+        while i < total {
+            val b = self.byte_at(i)
+            if b < 48 or b > 57 {
+                return Err(Error { code: sys.EINVAL })
+            }
+            if exp_mag <= 100000 {
+                exp_mag = exp_mag * 10 + ((b - 48) as i27)
+            }
+            exp_digits += 1
+            i += 1
+        }
+        if exp_digits == 0 {
+            return Err(Error { code: sys.EINVAL })
+        }
+        exp_val = if exp_neg { -exp_mag } else { exp_mag }
+    }
+    if i != total {
+        return Err(Error { code: sys.EINVAL })
+    }
+    var out = scale_f54_pow10(mant, exp_val - frac_digits)
+    if neg {
+        out = -out
+    }
+    return Ok(out)
+}

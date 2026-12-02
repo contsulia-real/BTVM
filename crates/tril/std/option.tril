@@ -4,7 +4,7 @@ pub enum Option<T> {
 
     pub func is_some(self) -> bool {
         return match self {
-            Option.Some(_v) -> true
+            Option.Some(_) -> true
             Option.None -> false
         }
     }

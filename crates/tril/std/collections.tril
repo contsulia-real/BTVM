@@ -486,3 +486,135 @@ pub struct IntSet {
         return self.inner.keys()
     }
 }
+
+pub struct Queue<T> {
+    var front: list<T>
+    var back: list<T>
+
+    pub func new() -> Queue<T> {
+        return Queue<T> {
+            front: list<T>.new(),
+            back: list<T>.new()
+        }
+    }
+
+    pub func len(self) -> i27 {
+        return self.front.len + self.back.len
+    }
+
+    pub func is_empty(self) -> bool {
+        return self.front.len == 0 and self.back.len == 0
+    }
+
+    pub func push(var self, move value: T) -> Result<unit, Error> {
+        return self.back.try_push(move value)
+    }
+
+    pub func pop(var self) -> Option<T> {
+        if self.front.len == 0 {
+            while self.back.len > 0 {
+                val popped = self.back.pop()
+                match move popped {
+                    Ok(v) -> {
+                        match self.front.try_push(move v) {
+                            Ok -> {}
+                            Err(_e) -> { break }
+                        }
+                    }
+                    Err(_e) -> { break }
+                }
+            }
+        }
+        val popped_front = self.front.pop()
+        match move popped_front {
+            Ok(v) -> return Option<T>.Some(move v)
+            Err(_e) -> return Option<T>.None
+        }
+    }
+
+    pub func clear(var self) -> unit {
+        self.front.clear
+        self.back.clear
+    }
+}
+
+pub struct MinHeap {
+    var data: list<i27>
+
+    pub func new() -> MinHeap {
+        return MinHeap {
+            data: list<i27>.new()
+        }
+    }
+
+    pub func len(self) -> i27 {
+        return self.data.len
+    }
+
+    pub func is_empty(self) -> bool {
+        return self.data.len == 0
+    }
+
+    pub func push(var self, value: i27) -> Result<unit, Error> {
+        var idx = self.data.len
+        self.data.try_push(value)?
+        while idx > 0 {
+            val parent = (idx - 1) / 2
+            val pval = self.data[parent]
+            val cval = self.data[idx]
+            if pval <= cval {
+                break
+            }
+            self.data[parent] = cval
+            self.data[idx] = pval
+            idx = parent
+        }
+        return Ok
+    }
+
+    pub func peek(self) -> Option<i27> {
+        if self.data.len == 0 {
+            return Option<i27>.None
+        }
+        return Option<i27>.Some(self.data[0])
+    }
+
+    pub func pop(var self) -> Option<i27> {
+        val n = self.data.len
+        if n == 0 {
+            return Option<i27>.None
+        }
+        val top = self.data[0]
+        match self.data.pop() {
+            Ok(last) -> {
+                val m = self.data.len
+                if m > 0 {
+                    var hole: i27 = 0
+                    while true {
+                        val left = (2 * hole) + 1
+                        if left >= m {
+                            break
+                        }
+                        var best = left
+                        val right = left + 1
+                        if right < m and self.data[right] < self.data[left] {
+                            best = right
+                        }
+                        if last <= self.data[best] {
+                            break
+                        }
+                        self.data[hole] = self.data[best]
+                        hole = best
+                    }
+                    self.data[hole] = last
+                }
+                return Option<i27>.Some(top)
+            }
+            Err(_e) -> return Option<i27>.None
+        }
+    }
+
+    pub func clear(var self) -> unit {
+        self.data.clear
+    }
+}
