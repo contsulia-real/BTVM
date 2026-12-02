@@ -247,10 +247,38 @@ impl PackedBank {
 
 const BANK_SHARDS: usize = 64;
 
+#[derive(Default)]
+struct BankIdHasher(u64);
+
+impl std::hash::Hasher for BankIdHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h ^ u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        let mut x = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        x ^= x >> 32;
+        self.0 = x;
+    }
+}
+
+type BankMap = HashMap<i64, RwLock<PackedBank>, std::hash::BuildHasherDefault<BankIdHasher>>;
+
 #[repr(align(64))]
 #[derive(Default)]
 struct BankShard {
-    banks: RwLock<HashMap<i64, RwLock<PackedBank>>>,
+    banks: RwLock<BankMap>,
 }
 
 pub struct Memory {
@@ -673,9 +701,15 @@ impl Memory {
         access: AccessKind,
     ) -> Result<(), MemoryError> {
         let (mut cursor, end) = Self::range_bounds(start, len)?;
-        let index = self
-            .regions
-            .partition_point(|region| region.end() <= cursor);
+        let index = if self.regions.len() <= 8 {
+            self.regions
+                .iter()
+                .position(|region| region.end() > cursor)
+                .unwrap_or(self.regions.len())
+        } else {
+            self.regions
+                .partition_point(|region| region.end() <= cursor)
+        };
         for region in &self.regions[index..] {
             if region.start > cursor {
                 break;

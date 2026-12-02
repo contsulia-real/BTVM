@@ -16,6 +16,7 @@ cap-std = { version = "4.0.3", optional = true }
 
 [dev-dependencies]
 tasm = { path = "crates/tasm" }
+tril = { path = "crates/tril" }
 
 [lib]
 path = "src/lib.rs"

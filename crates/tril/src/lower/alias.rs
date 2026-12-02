@@ -1111,6 +1111,10 @@ pub(super) fn pack_temp_slots(
         match term {
             MirTerm::BranchBool { cond, .. } => add(*cond),
             MirTerm::BranchTrit { scrutinee, .. } => add(*scrutinee),
+            MirTerm::BranchCmp { lhs, rhs, .. } => {
+                add(*lhs);
+                add(*rhs);
+            }
             MirTerm::Goto(_) | MirTerm::Return => {}
         }
         uses
@@ -1141,6 +1145,16 @@ pub(super) fn pack_temp_slots(
                     out_set.extend(&live_in[neg_bb.0]);
                     out_set.extend(&live_in[zero_bb.0]);
                     out_set.extend(&live_in[pos_bb.0]);
+                }
+                MirTerm::BranchCmp {
+                    lt_bb,
+                    eq_bb,
+                    gt_bb,
+                    ..
+                } => {
+                    out_set.extend(&live_in[lt_bb.0]);
+                    out_set.extend(&live_in[eq_bb.0]);
+                    out_set.extend(&live_in[gt_bb.0]);
                 }
                 MirTerm::Return => {}
             }

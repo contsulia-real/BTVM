@@ -19,8 +19,8 @@
   - **P1-A 原生平衡三进制浮点 BTF（扩展操作码 `78`，12 条）**：纯整数 `U256` SoftFPU 实现 `Float27`（21T+6T）与 `Float54`（45T+9T），全零即唯一规范 `0.0`，采用最近可表示值、等距向零舍入，包含 `FADD`/`FSUB`/`FMUL`/`FDIV`/`FNEG`/`FABS`/`FSQRT`/`FCMP`/`FCLASS`/`ITOF`/`FTOI`/`FCVT`。
   - **P1-B 多控制器并发与原子操作（扩展操作码 `79`，6 条）**：提供 `CAS`/`XCHG`/`SPAWN`/`JOIN`/`CID`/`YIELD`、单控制器异常隔离、两阶段 `JOIN` 权限重检与死锁检测（`ControllerDeadlock`），以及**确定性轮转（`round-robin`）与持久线程池跨 Bank 并行（`parallel`）双模式顺序一致性引擎**。
   - **P2 系统接口、统一 `FP` 寻址与 ATI v1（新增 3 条：`SYSCALL`/`GETFP`/`SETFP` + 13 个原生系统调用）**：全指令对称支持 12 态寻址（Abs / PC 相对 / FP 相对各 4 态 + 4T `next`）、ATI v1 分离调用帧 ABI（天然支持独立编译、递归与多控制器重入）、内存消息块 `SYSCALL [D_resp], [A_req]`（9T UTF-8 字节流 + 1T 5T/Byte 原始 Trit 块流、能力沙箱文件 I/O、动态内存、时钟与命令行参数）及可插拔 `Host` / `MemoryHost` / `StdHost`。
-- **高性能解码与内存到内存执行引擎**：支持特化 5T/Byte 查表解包、栈内联零堆分配指令解码、O(1) `code_epoch` 失效直接映射指令解码缓存（`DecodeCache`），以及同相位 5T 压缩块直算（`COPY`/`FILL.1`/`NOT`/`AND`/`OR`/`XOR`）。
-- **P3 原生高级语言 Tril 与 `tric` 编译器（`crates/tril`）**：目标驱动 `TCIM-MIR` 及跨基本块常量传播/活跃性优化器（`opt`）、多文件源码级高亮诊断（含次级对照 `note:` 标签与多错误聚合）、TASM 源码行号注释（`--emit=tasm`）、明确 `Move`/`Borrow`/`Drop` 与编译期 RAII、全量单态化泛型、`interface` 静/动双态多态、栈打包可变参数与 `Display`、完整标准库（`std.{sys,io,fs,env,parallel,option,math,str,collections,algo}`，含 `StringSet`/`IntSet` 与迭代堆排序/二分查找），以及直通 BTVM 硬件的 `unsafe { asm { ... } }`，全编译器 0 外部依赖、0 `unsafe`。
+- **高性能解码与内存到内存执行引擎**：支持特化 5T/Byte 查表解包、栈内联零堆分配指令解码、O(1) `code_epoch` 失效直接映射指令解码缓存（`DecodeCache`）、无 SipHash 开销的 Bank-ID 整数快速哈希、栈内联 Bank 冲突追踪、标量 `count == 1` / 短 `COPY` 零栈清空快路径，以及同相位 5T 压缩块直算（`COPY`/`FILL.1`/`NOT`/`AND`/`OR`/`XOR`）。
+- **P3 原生高级语言 Tril 与 `tric` 编译器（`crates/tril`）**：目标驱动 `TCIM-MIR` 及跨基本块优化器（`opt`，含精确区间活跃性、`BranchCmp`/`BRCMP` 比较分支融合、循环常量外提 LICM、fallthrough `JMP` 省略、常量传播、死函数及虚表裁剪、单次使用临时槽转发与栈帧压缩）、多文件源码级高亮诊断（含次级对照 `note:` 标签与多错误聚合）、TASM 源码行号注释（`--emit=tasm`）、明确 `Move`/`Borrow`/`Drop` 与编译期 RAII、全量单态化泛型、`interface` 静/动双态多态、栈打包可变参数与 `Display`、完整标准库（`std.{sys,io,fs,env,parallel,option,math,str,collections,algo}`，含 `StringSet`/`IntSet` 与迭代堆排序/二分查找），以及直通 BTVM 硬件的 `unsafe { asm { ... } }`，全编译器 0 外部依赖、0 `unsafe`。
 - **完整无损工具链**：`tric` 编译器（`check`/`build`）、独立 `tasm` 双遍汇编与无损反汇编器（含 `.utf8` 与 `FP` 语法，严格满足 `assemble(disassemble(P)) == P`）、原生 TEF（`.tef`）可执行映像格式与 `btvm run` 虚拟机运行时 CLI。
 
 ---
@@ -113,33 +113,41 @@ cargo test --workspace --release
 cargo run --release --example btvm_bench
 ```
 
-当前全工作区共包含 **358 项测试**（140 项单元测试 + 218 项集成/验收/示范/压测：其中 `btvm` 175 项、`tasm` 16 项、`tril` 167 项），全部零警告、零 Rust `unsafe` 通过。
+当前全工作区共包含 **366 项测试**（148 项单元测试 + 218 项集成/验收/示范/压测：其中 `btvm` 175 项、`tasm` 16 项、`tril` 175 项），全部零警告、零 Rust `unsafe` 通过。
 
 ---
 
 ## 实测性能基准（Release）
 
-在 20 逻辑核宿主上运行 `cargo run --release --example btvm_bench` 的参考实测结果（不含汇编与校验时间；启用特化编解码、`O(1)` epoch 解码缓存、同相位 5T 压缩块直算、持久常驻线程池与单指令跨 Bank 分片；每项均断言 `RoundRobin` 与 `BankParallel` 全部映射内存逐 Trit 完全相等）：
+在 20 逻辑核宿主上运行 `cargo run --release --example btvm_bench` 的同批次参考实测结果（不含汇编与校验时间；启用特化编解码、`O(1)` epoch 解码缓存、Bank-ID 整数快速哈希、栈内联 Bank 追踪与 `count == 1` 快路径、同相位 5T 压缩块直算、持久常驻线程池与单指令跨 Bank 分片，以及 Tril `BRCMP` 融合与 LICM；每项均断言 `RoundRobin` 与 `BankParallel` 全部映射内存逐 Trit 完全相等）：
 
-- **标量紧循环控制流**（`200,000` 次迭代，每轮 3 条指令 `ADD.27 + SUB.27 + BRCMP.27`，`RoundRobin`）：**393.825 ms**（**1.52 M insns/s**）
+- **标量紧循环控制流**（`200,000` 次迭代，每轮 3 条指令 `ADD.27 + SUB.27 + BRCMP.27`，`RoundRobin`）：**271.011 ms**（**2.21 M insns/s**）
 
 ### 单控制器大向量跨 Bank 并行（1 个 BTVM 控制器，每项重复 8 轮，下表时间为 8 轮累计耗时）
 
 | 向量运算 | 规模 | `RoundRobin`（8 轮累计） | `BankParallel`（8 轮累计） | 实测加速比 | 吞吐（单核 → 并行） |
 |---|---:|---:|---:|---:|---|
-| `ADD.27` | 65,536 元素（1,769,472T） | 74.965 ms | 16.372 ms | **4.58×** | 188.8 → **864.6 M trits/s**（32.02 M elements/s） |
-| `TDOT.27` | 65,536 元素 | 17.955 ms | 6.046 ms | **2.97×** | 29.20 → **86.72 M MACs/s** |
-| `COPY` | 262,144 Trit | 2.163 ms | 2.080 ms | 1.04×\* | **969.6 → 1,008.2 M trits/s** |
-| `LUT3` | 262,144 Trit | 11.290 ms | 3.949 ms | **2.86×** | 185.7 → **531.0 M trits/s** |
-| `FADD.54` | 8,192 元素 | 80.522 ms | 19.187 ms | **4.20×** | 813.9K → **3.42 M ops/s** |
-| `FMUL.54` | 8,192 元素 | 208.810 ms | 37.835 ms | **5.52×** | 313.9K → **1.73 M ops/s** |
-| `FSQRT.54` | 8,192 元素 | 353.707 ms | 63.414 ms | **5.58×** | 185.3K → **1.03 M ops/s** |
+| `ADD.27` | 65,536 元素（1,769,472T） | 51.952 ms | 13.067 ms | **3.98×** | 10.092 → **40.123 M elements/s**（272.5 → **1,083.3 M trits/s**） |
+| `TDOT.27` | 65,536 元素 | 11.032 ms | 3.912 ms | **2.82×** | 47.524 → **134.031 M MACs/s** |
+| `COPY` | 262,144 Trit | 1.227 ms | 1.270 ms | 0.97×\* | **1,709.2 → 1,651.8 M trits/s** |
+| `LUT3` | 262,144 Trit | 7.906 ms | 3.248 ms | **2.43×** | 265.254 → **645.715 M trits/s** |
+| `FADD.54` | 8,192 元素 | 65.237 ms | 15.702 ms | **4.15×** | 1.005 → **4.174 M ops/s** |
+| `FMUL.54` | 8,192 元素 | 173.976 ms | 34.533 ms | **5.04×** | 0.377 → **1.898 M ops/s** |
+| `FSQRT.54` | 8,192 元素 | 298.763 ms | 46.674 ms | **6.40×** | 0.219 → **1.404 M ops/s** |
 
-> \* `COPY` 启用同相位 5T 压缩块直拷后，262,144 Trit（压缩后约 52 KB）单次指令平均耗时约 0.26 ms（并行吞吐约 **1,008.2 M trits/s**）；在该规模下多线程唤醒与同步开销与并行收益基本持平。
+> \* `COPY` 启用同相位 5T 压缩块直拷后，262,144 Trit（压缩后约 52 KB）单次指令平均耗时约 0.153 ms（单核吞吐达 **1,709.2 M trits/s**）；在该规模下多线程唤醒与同步开销略高于直接单核内存块拷贝。
 
-### 多控制器独立 Bank 并行（持久常驻线程池，每控制器 2,048 元素跨 23 个独立 Bank，1 组配对样本 × 16 轮 `ADD.27 + FMUL.54 + TDOT.27`）
+### 多控制器独立 Bank 并行（持久常驻线程池，每控制器 2,048 元素跨 23 个独立 Bank，2 组配对样本 × 16 轮 `ADD.27 + FMUL.54 + TDOT.27`）
 
-| 控制器数 | `RoundRobin` 耗时 | `BankParallel` 耗时 | 实测加速比 | 并行批次数 | 最大并行批次 |
+| 控制器数 | `RoundRobin` 累计 | `BankParallel` 累计 | 实测加速比 | 并行批次数 | 最大并行批次 |
 |---:|---:|---:|---:|---:|---:|
-| 4 | 397.828 ms | 299.414 ms | **1.329×** | 56 | 4 |
-| 8 | 899.219 ms | 405.414 ms | **2.218×** | 60 | 8 |
+| 4 | 767.897 ms | 552.061 ms | **1.391×** | 112 | 4 |
+| 8 | 1,515.052 ms | 609.385 ms | **2.486×** | 120 | 8 |
+
+### Tril 编译产物 vs 手写 TASM 与标准库对比基准
+
+| 基准项 | 手写 TASM | Tril 编译产物 | 说明 |
+|---|---|---|---|
+| 标量紧循环（`200,000` 次迭代） | 271.011 ms（600,001 insns，144 B TEF） | **304.097 ms**（**800,034 insns**，**563 B TEF**） | 经 `BRCMP` 融合与 LICM 从 `1,800,039` 降至 `800,034` 条指令（每轮 4 条），耗时缩至手写汇编 **`1.12×`** |
+| 向量 `ADD.27 + TDOT.27`（2,048 元素 × 16 轮） | RR 4.399 ms / Par 5.450 ms（229 B TEF） | RR 4.532 ms / Par 3.914 ms（**962 B TEF**） | 向量运算与并行下达到与手写 TASM 持平乃至更快的执行表现 |
+| `std.algo` 堆排序 + 验证 + 二分查找（512 `i27`） | — | **149.814 ms**（**333,461 insns**，2.23 M insns/s） | 死函数裁剪 + `BRCMP`/LICM 后 TEF 体积 **10,674 B** |

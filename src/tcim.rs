@@ -35,13 +35,41 @@ pub(crate) enum Control {
     },
 }
 
+#[derive(Clone, Copy)]
+struct BankRanges<const CAP: usize> {
+    items: [(i64, i64); CAP],
+    len: u8,
+}
+
+impl<const CAP: usize> BankRanges<CAP> {
+    const fn new() -> Self {
+        Self {
+            items: [(0, 0); CAP],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, range: RangeInclusive<i64>) {
+        let idx = self.len as usize;
+        assert!(idx < CAP, "BankRanges capacity {CAP} exceeded");
+        self.items[idx] = (*range.start(), *range.end());
+        self.len += 1;
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[(i64, i64)] {
+        &self.items[..self.len as usize]
+    }
+}
+
 pub(crate) struct Plan {
     pub pc: i64,
     pub opcode: Opcode,
     pub control: Control,
     operation: Operation,
-    read_banks: Vec<RangeInclusive<i64>>,
-    write_banks: Vec<RangeInclusive<i64>>,
+    read_banks: BankRanges<16>,
+    write_banks: BankRanges<4>,
     pub writes_exec_region: bool,
     is_lifecycle: bool,
 }
@@ -145,20 +173,22 @@ impl Plan {
     }
 
     pub(crate) fn conflicts_with(&self, other: &Self) -> bool {
-        fn overlap(a: &RangeInclusive<i64>, b: &RangeInclusive<i64>) -> bool {
-            a.start() <= b.end() && b.start() <= a.end()
+        #[inline]
+        fn overlap(a: (i64, i64), b: (i64, i64)) -> bool {
+            a.0 <= b.1 && b.0 <= a.1
         }
 
-        self.write_banks.iter().any(|a| {
-            other
-                .read_banks
-                .iter()
-                .chain(&other.write_banks)
-                .any(|b| overlap(a, b))
-        }) || self
-            .read_banks
+        let self_w = self.write_banks.as_slice();
+        let self_r = self.read_banks.as_slice();
+        let other_w = other.write_banks.as_slice();
+        let other_r = other.read_banks.as_slice();
+
+        self_w
             .iter()
-            .any(|a| other.write_banks.iter().any(|b| overlap(a, b)))
+            .any(|&a| other_r.iter().chain(other_w.iter()).any(|&b| overlap(a, b)))
+            || self_r
+                .iter()
+                .any(|&a| other_w.iter().any(|&b| overlap(a, b)))
     }
 
     pub(crate) fn commit_sharded(&self, memory: &mut Arc<Memory>, pool: &mut WorkerPool) -> bool {
@@ -327,12 +357,12 @@ pub(crate) fn plan(
         fp: controllers[index].fp(),
         pc,
         len,
-        read_banks: track_banks.then(Vec::new),
+        read_banks: track_banks.then(BankRanges::new),
         operation: Operation::None,
     };
     planner.track_read(pc, len as i64);
     let control = planner.instruction(&instruction, controllers, index)?;
-    let mut write_banks = Vec::new();
+    let mut write_banks = BankRanges::new();
     let mut writes_exec_region = false;
     if track_banks || check_smc {
         for span in planner.operation.write_spans() {
@@ -349,7 +379,7 @@ pub(crate) fn plan(
         opcode: instruction.opcode,
         control,
         operation: planner.operation,
-        read_banks: planner.read_banks.unwrap_or_default(),
+        read_banks: planner.read_banks.unwrap_or_else(BankRanges::new),
         write_banks,
         writes_exec_region,
         is_lifecycle: matches!(
@@ -364,7 +394,7 @@ struct Planner<'a> {
     memory: &'a mut Memory,
     pc: i64,
     len: usize,
-    read_banks: Option<Vec<RangeInclusive<i64>>>,
+    read_banks: Option<BankRanges<16>>,
     operation: Operation,
 }
 
@@ -1046,6 +1076,13 @@ fn packed_vector(
     inputs: &[Span],
     value: i64,
 ) {
+    if op == Opcode::COPY && dst.len <= 81 {
+        let len = dst.len as usize;
+        let mut buf = [0 as Trit; 81];
+        memory.read_into(inputs[0].start, &mut buf[..len]);
+        memory.write_trits(dst.start, &buf[..len]);
+        return;
+    }
     let backwards = op == Opcode::COPY && dst.start > inputs[0].start && dst.overlaps(inputs[0]);
     let mut remaining = dst.len;
     while remaining > 0 {
@@ -1181,6 +1218,10 @@ fn scalar_chunk(
 }
 
 fn fill(memory: &mut MemoryAccess<'_>, destination: Span, value: i64) {
+    if destination.len == destination.element_trits {
+        destination.write(memory, 0, value);
+        return;
+    }
     let mut buffer = [0; 540];
     let width = destination.element_trits as usize;
     let (element, remaining) = buffer.split_at_mut(width);
@@ -1277,10 +1318,22 @@ fn apply_integer_batch(
     inputs: &[Span],
     count: i64,
 ) {
+    let wt = width.trits();
+    if count == 1 {
+        let a = inputs[0].read(memory, 0);
+        let b = inputs[1].read(memory, 0);
+        let result = match opcode {
+            Opcode::ADD => core::add_mod(a, b, wt),
+            Opcode::SUB => core::sub_mod(a, b, wt),
+            Opcode::MUL => core::mul_mod(a, b, wt),
+            _ => unreachable!("opcode has no batched integer arithmetic"),
+        };
+        destination.write(memory, 0, result);
+        return;
+    }
     let mut a = [0; ELEMENT_CHUNK * 27];
     let mut b = [0; ELEMENT_CHUNK * 27];
     let w = width.trits() as usize;
-    let wt = width.trits();
     for i in (0..count).step_by(ELEMENT_CHUNK) {
         let len = (count - i).min(ELEMENT_CHUNK as i64) as usize * w;
         let (output, rhs) = (&mut a[..len], &mut b[..len]);
@@ -1387,6 +1440,22 @@ fn apply_float_batch(
     count: i64,
 ) {
     use Opcode::*;
+
+    if count == 1 {
+        let a = inputs[0].read_float(memory, 0);
+        let value = match opcode {
+            FADD => btf::fadd(a, inputs[1].read_float(memory, 0), format),
+            FSUB => btf::fsub(a, inputs[1].read_float(memory, 0), format),
+            FMUL => btf::fmul(a, inputs[1].read_float(memory, 0), format),
+            FDIV => btf::fdiv(a, inputs[1].read_float(memory, 0), format),
+            FNEG => btf::fneg(a),
+            FABS => btf::fabs(a),
+            FSQRT => btf::fsqrt(a, format),
+            _ => unreachable!("opcode has no batched floating-point arithmetic"),
+        };
+        destination.write_float(memory, 0, value);
+        return;
+    }
 
     let mut a = [0; ELEMENT_CHUNK * 54];
     let mut b = [0; ELEMENT_CHUNK * 54];

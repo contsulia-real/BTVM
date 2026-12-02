@@ -555,7 +555,8 @@ impl<'a> Emitter<'a> {
                 }
                 self.emit_stmt(func, frame_locals, probed_to, stmt);
             }
-            self.emit_term(func, &bb.term);
+            let next_bb = (idx + 1 < func.blocks.len()).then_some(BlockId(idx + 1));
+            self.emit_term(func, &bb.term, next_bb);
         }
     }
 
@@ -1410,10 +1411,12 @@ impl<'a> Emitter<'a> {
         writeln!(self.code, "{done_lbl}:").unwrap();
     }
 
-    fn emit_term(&mut self, func: &MirFunc, term: &MirTerm) {
+    fn emit_term(&mut self, func: &MirFunc, term: &MirTerm, next_bb: Option<BlockId>) {
         match term {
             MirTerm::Goto(bb) => {
-                writeln!(self.code, "    JMP __fn_{}_bb{}", func.symbol, bb.0).unwrap();
+                if next_bb != Some(*bb) {
+                    writeln!(self.code, "    JMP __fn_{}_bb{}", func.symbol, bb.0).unwrap();
+                }
             }
             MirTerm::BranchBool {
                 cond,
@@ -1436,6 +1439,23 @@ impl<'a> Emitter<'a> {
                     self.code,
                     "    BR3 {s}, __fn_{}_bb{}, __fn_{}_bb{}, __fn_{}_bb{}",
                     func.symbol, neg_bb.0, func.symbol, zero_bb.0, func.symbol, pos_bb.0
+                )
+                .unwrap();
+            }
+            MirTerm::BranchCmp {
+                lhs,
+                rhs,
+                lt_bb,
+                eq_bb,
+                gt_bb,
+            } => {
+                let l = self.resolve_place_addr(func, *lhs, 0, 0);
+                let r = self.resolve_place_addr(func, *rhs, 0, 1);
+                let w = self.mir.types.width_trits(lhs.ty);
+                writeln!(
+                    self.code,
+                    "    BRCMP.{w} {l}, {r}, __fn_{}_bb{}, __fn_{}_bb{}, __fn_{}_bb{}",
+                    func.symbol, lt_bb.0, func.symbol, eq_bb.0, func.symbol, gt_bb.0
                 )
                 .unwrap();
             }

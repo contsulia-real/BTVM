@@ -392,7 +392,7 @@ fn parallel(start: Instant) {
     }
 }
 
-fn scalar_loop() {
+fn scalar_loop() -> (Duration, usize, u64) {
     const ITERS: usize = 200_000;
     let source = format!(
         ".entry 0
@@ -409,7 +409,8 @@ fn scalar_loop() {
          one: .word 1
          zero: .word 0"
     );
-    let program = assemble(&source);
+    let tef_bytes = assemble_to_bytes(&source).unwrap();
+    let program = TefProgram::from_bytes(&tef_bytes).unwrap();
     let mut vm = Vm::load(&program).unwrap();
     vm.set_schedule_mode(ScheduleMode::RoundRobin);
     let elapsed = timed_run(&mut vm);
@@ -418,11 +419,177 @@ fn scalar_loop() {
         vm.memory().read_int(DATA.into(), Width::W27).unwrap(),
         expected
     );
-    let instrs = ITERS as f64 * 3.0 + 1.0;
+    let instrs = ITERS as u64 * 3 + 1;
     println!(
         "Scalar loop ({ITERS} iters, 3 insns/iter, RoundRobin): {:.3} ms ({:.2} M insns/s)",
         millis(elapsed),
-        instrs / elapsed.as_secs_f64() * 1e-6
+        instrs as f64 / elapsed.as_secs_f64() * 1e-6
+    );
+    (elapsed, tef_bytes.len(), instrs)
+}
+
+fn measure_tril_tef(tef_bytes: &[u8]) -> (Duration, u64, Option<i64>) {
+    let program = TefProgram::from_bytes(tef_bytes).unwrap();
+    let mut timed_vm = Vm::load(&program).unwrap();
+    timed_vm.set_schedule_mode(ScheduleMode::RoundRobin);
+    let elapsed = timed_run(&mut timed_vm);
+
+    let mut prof_vm = Vm::load(&program).unwrap();
+    prof_vm.set_schedule_mode(ScheduleMode::RoundRobin);
+    prof_vm.enable_profiling(true);
+    let state = prof_vm.run();
+    assert_eq!(state, ExecState::Halted);
+    let instrs = prof_vm.profile().unwrap().total_instructions;
+    (elapsed, instrs, timed_vm.exit_code())
+}
+
+fn tril_vs_tasm(tasm_scalar: (Duration, usize, u64)) {
+    println!("Tril vs Hand-written TASM & Stdlib benchmarks");
+
+    // 1. Scalar tight loop comparison
+    let tril_scalar_src = r#"
+        func main() -> i27 {
+            var sum: i27 = 0
+            var n: i27 = 200000
+            while n > 0 {
+                sum += n
+                n -= 1
+            }
+            if sum == 20000100000 { return 0 }
+            return 1
+        }
+    "#;
+    let tril_scalar_tef = tril::compile_to_tef_bytes(tril_scalar_src).unwrap();
+    let (tril_s_ms, tril_s_insns, tril_s_exit) = measure_tril_tef(&tril_scalar_tef);
+    assert_eq!(tril_s_exit, Some(0));
+    let (tasm_s_dur, tasm_s_bytes, tasm_s_insns) = tasm_scalar;
+    println!(
+        "  Scalar loop (200k): TASM {:.3} ms ({tasm_s_insns} insns, {tasm_s_bytes} B TEF) vs Tril {:.3} ms ({tril_s_insns} insns, {} B TEF, {:.2}x time)",
+        millis(tasm_s_dur),
+        millis(tril_s_ms),
+        tril_scalar_tef.len(),
+        millis(tril_s_ms) / millis(tasm_s_dur),
+    );
+
+    // 2. Vector ADD + TDOT reduction comparison (N=2048, 16 rounds)
+    const VN: usize = 2048;
+    const VROUNDS: usize = 16;
+    const VTRITS: usize = VN * 27;
+    let tasm_vec_src = format!(
+        ".entry 0
+         .segment code, 0, rx
+         FILL.27 [a], {LEFT}, {VN}
+         FILL.27 [b], {RIGHT}, {VN}
+         FILL.1 [w], 1, {VN}
+         loop:
+             ADD.27 [a], [a], [b], {VN}
+             TDOT.27 [dot], [a], [w], {VN}
+             ADD.27 [acc], [acc], [dot], 1
+             SUB.27 [rem], [rem], [one], 1
+             BRCMP.27 [rem], [zero], halt, halt, loop
+         halt:
+             HALT
+         .segment data, {DATA}, rw
+         acc: .word 0
+         dot: .word 0
+         rem: .word {VROUNDS}
+         one: .word 1
+         zero: .word 0
+         a: .reserve {VTRITS}
+         b: .reserve {VTRITS}
+         w: .reserve {VN}"
+    );
+    let tasm_vec_bytes = assemble_to_bytes(&tasm_vec_src).unwrap();
+    let tasm_vec_prog = TefProgram::from_bytes(&tasm_vec_bytes).unwrap();
+    let [mut tasm_rr, mut tasm_par] =
+        [ScheduleMode::RoundRobin, ScheduleMode::BankParallel].map(|mode| {
+            let mut vm = Vm::load(&tasm_vec_prog).unwrap();
+            vm.set_schedule_mode(mode);
+            vm
+        });
+    let tasm_v_rr = timed_run(&mut tasm_rr);
+    let tasm_v_par = timed_run(&mut tasm_par);
+
+    let expected_acc: i64 = (1..=VROUNDS as i64)
+        .map(|r| (LEFT + r * RIGHT) * VN as i64)
+        .sum();
+    assert_eq!(
+        tasm_rr.memory().read_int(DATA.into(), Width::W27).unwrap(),
+        expected_acc
+    );
+    assert_eq!(
+        tasm_par.memory().read_int(DATA.into(), Width::W27).unwrap(),
+        expected_acc
+    );
+
+    let tril_vec_src = format!(
+        "func main() -> i27 {{
+            var a: vec<i27, {VN}> = [{LEFT}; {VN}]
+            val b: vec<i27, {VN}> = [{RIGHT}; {VN}]
+            val w: vec<trit, {VN}> = [0t+; {VN}]
+            var acc: i27 = 0
+            var r: i27 = 0
+            while r < {VROUNDS} {{
+                a = a + b
+                acc += a tdot w
+                r += 1
+            }}
+            if acc == {expected_acc} {{ return 0 }}
+            return 1
+        }}"
+    );
+    let tril_vec_bytes = tril::compile_to_tef_bytes(&tril_vec_src).unwrap();
+    let tril_vec_prog = TefProgram::from_bytes(&tril_vec_bytes).unwrap();
+    let [mut tril_rr, mut tril_par] =
+        [ScheduleMode::RoundRobin, ScheduleMode::BankParallel].map(|mode| {
+            let mut vm = Vm::load(&tril_vec_prog).unwrap();
+            vm.set_schedule_mode(mode);
+            vm
+        });
+    let tril_v_rr = timed_run(&mut tril_rr);
+    let tril_v_par = timed_run(&mut tril_par);
+    assert_eq!(tril_rr.exit_code(), Some(0));
+    assert_eq!(tril_par.exit_code(), Some(0));
+    println!(
+        "  Vector ({VN} elems x {VROUNDS} rounds ADD+TDOT): TASM RR/Par {:.3}/{:.3} ms ({} B TEF) vs Tril RR/Par {:.3}/{:.3} ms ({} B TEF)",
+        millis(tasm_v_rr),
+        millis(tasm_v_par),
+        tasm_vec_bytes.len(),
+        millis(tril_v_rr),
+        millis(tril_v_par),
+        tril_vec_bytes.len(),
+    );
+
+    // 3. Tril std.algo heapsort + binary search workload (512 integers)
+    let tril_algo_src = r#"
+        use std.algo
+
+        func main() -> Result<i27, Error> {
+            var xs: list<i27> = list<i27>.with_capacity(512)?
+            var seed: i27 = 13579
+            var i: i27 = 0
+            while i < 512 {
+                seed = (seed * 110351 + 12345) % 999983
+                xs.try_push(seed - 500000)?
+                i += 1
+            }
+            algo.sort_i27(xs)
+            if !algo.is_sorted_i27(xs) { return Ok(1) }
+            val mn = algo.min_i27(xs).unwrap_or(0)
+            val mx = algo.max_i27(xs).unwrap_or(0)
+            if algo.binary_search_i27(xs, mn).is_none { return Ok(2) }
+            if algo.binary_search_i27(xs, mx).is_none { return Ok(3) }
+            return Ok(0)
+        }
+    "#;
+    let tril_algo_bytes = tril::compile_to_tef_bytes(tril_algo_src).unwrap();
+    let (algo_ms, algo_insns, algo_exit) = measure_tril_tef(&tril_algo_bytes);
+    assert_eq!(algo_exit, Some(0));
+    println!(
+        "  Tril std.algo (512 i27 sort + verify + bsearch): {:.3} ms ({algo_insns} insns, {:.2} M insns/s, {} B pruned TEF)",
+        millis(algo_ms),
+        algo_insns as f64 / algo_ms.as_secs_f64() * 1e-6,
+        tril_algo_bytes.len(),
     );
 }
 
@@ -430,7 +597,7 @@ fn main() {
     let start = Instant::now();
     let threads = std::thread::available_parallelism().map_or(1, |count| count.get());
     println!("BTVM benchmark | logical CPUs available: {threads}");
-    scalar_loop();
+    let scalar_stats = scalar_loop();
     println!("Single controller | execution time excludes loading, setup and result checks");
     println!(
         "{:<9} {:>8} {:>7} {:>10} {:>10}  speedup   throughput (RR / parallel)",
@@ -440,6 +607,7 @@ fn main() {
     copy_and_lut();
     floats();
     parallel(start);
+    tril_vs_tasm(scalar_stats);
     println!(
         "Wall time including assembly, loading and verification: {:.3} s",
         start.elapsed().as_secs_f64()

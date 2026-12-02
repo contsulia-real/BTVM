@@ -449,6 +449,13 @@ pub enum MirTerm {
         zero_bb: BlockId,
         pos_bb: BlockId,
     },
+    BranchCmp {
+        lhs: Place,
+        rhs: Place,
+        lt_bb: BlockId,
+        eq_bb: BlockId,
+        gt_bb: BlockId,
+    },
     Return,
 }
 
