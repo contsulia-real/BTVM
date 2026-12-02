@@ -188,6 +188,21 @@ impl ExecutionProfile {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TraceEvent {
+    pub step: u64,
+    pub controller_id: i64,
+    pub pc: i64,
+    pub opcode: Opcode,
+}
+
+#[derive(Clone, Debug, Default)]
+struct TraceBuffer {
+    limit: usize,
+    total: u64,
+    events: Vec<TraceEvent>,
+}
+
 pub struct Vm {
     memory: Arc<Memory>,
     host: Box<dyn Host>,
@@ -202,6 +217,10 @@ pub struct Vm {
     exit_code: Option<i64>,
     syscalls_executed: u64,
     profile: Option<ExecutionProfile>,
+    trace: Option<TraceBuffer>,
+    max_steps: Option<u64>,
+    executed_steps: u64,
+    step_limit_reached: bool,
 }
 
 impl Vm {
@@ -238,6 +257,10 @@ impl Vm {
             exit_code: None,
             syscalls_executed: 0,
             profile: None,
+            trace: None,
+            max_steps: None,
+            executed_steps: 0,
+            step_limit_reached: false,
         }
     }
 
@@ -253,10 +276,57 @@ impl Vm {
         self.profile.as_ref()
     }
 
+    pub fn enable_tracing(&mut self, limit: usize) {
+        self.trace = Some(TraceBuffer {
+            limit,
+            total: 0,
+            events: Vec::new(),
+        });
+    }
+
+    pub fn disable_tracing(&mut self) {
+        self.trace = None;
+    }
+
+    pub fn trace_events(&self) -> &[TraceEvent] {
+        self.trace
+            .as_ref()
+            .map_or(&[], |trace| trace.events.as_slice())
+    }
+
+    pub fn trace_total(&self) -> u64 {
+        self.trace.as_ref().map_or(0, |trace| trace.total)
+    }
+
+    pub fn set_max_steps(&mut self, limit: Option<u64>) {
+        self.max_steps = limit;
+        self.step_limit_reached = false;
+    }
+
+    pub fn executed_steps(&self) -> u64 {
+        self.executed_steps
+    }
+
+    pub fn step_limit_reached(&self) -> bool {
+        self.step_limit_reached
+    }
+
     #[inline]
-    fn record_profile(&mut self, pc: i64, opcode: Opcode) {
+    fn record_execution(&mut self, controller_id: i64, pc: i64, opcode: Opcode) {
+        self.executed_steps += 1;
         if let Some(ref mut profile) = self.profile {
             profile.record(pc, opcode);
+        }
+        if let Some(ref mut trace) = self.trace {
+            trace.total += 1;
+            if trace.events.len() < trace.limit {
+                trace.events.push(TraceEvent {
+                    step: self.executed_steps,
+                    controller_id,
+                    pc,
+                    opcode,
+                });
+            }
         }
     }
 
@@ -796,8 +866,9 @@ impl Vm {
 
     fn execute_serial(&mut self, index: usize, plan: Result<tcim::Plan, Fault>) {
         let writes_exec = plan.as_ref().is_ok_and(|p| p.writes_exec_region);
+        let cid = self.controllers[index].id();
         let control = plan.map(|plan| {
-            self.record_profile(plan.pc, plan.opcode);
+            self.record_execution(cid, plan.pc, plan.opcode);
             plan.commit(MemoryAccess::Exclusive(Self::exclusive(&mut self.memory)));
             plan.control
         });
@@ -821,6 +892,12 @@ impl Vm {
         let len = self.controllers.len();
         let mut batch: Vec<(usize, tcim::Plan)> = Vec::new();
         for index in (first..len).chain(0..first) {
+            if self
+                .max_steps
+                .is_some_and(|limit| self.executed_steps + (batch.len() as u64) >= limit)
+            {
+                break;
+            }
             if !self.controllers[index].is_ready() {
                 continue;
             }
@@ -850,7 +927,8 @@ impl Vm {
         if batch.len() == 1 {
             let (index, plan) = batch.pop().unwrap();
             if plan.commit_sharded(&mut self.memory, &mut self.pool) {
-                self.record_profile(plan.pc, plan.opcode);
+                let cid = self.controllers[index].id();
+                self.record_execution(cid, plan.pc, plan.opcode);
                 self.single_runs += 1;
                 if plan.writes_exec_region {
                     Self::exclusive(&mut self.memory).bump_code_epoch();
@@ -862,8 +940,9 @@ impl Vm {
             }
             return;
         }
-        for (_, plan) in &batch {
-            self.record_profile(plan.pc, plan.opcode);
+        for (index, plan) in &batch {
+            let cid = self.controllers[*index].id();
+            self.record_execution(cid, plan.pc, plan.opcode);
         }
         let batch = Arc::new(batch);
         let tasks = (0..batch.len())
@@ -924,7 +1003,14 @@ impl Vm {
     }
 
     pub fn run(&mut self) -> ExecState {
-        while self.schedule(self.mode) {}
+        if let Some(limit) = self.max_steps {
+            while self.executed_steps < limit && self.schedule(self.mode) {}
+            if self.executed_steps >= limit && self.exec_state() == ExecState::Running {
+                self.step_limit_reached = true;
+            }
+        } else {
+            while self.schedule(self.mode) {}
+        }
         self.exec_state()
     }
 }
@@ -1727,6 +1813,48 @@ mod tests {
             }
             vm.enable_profiling(false);
             assert!(vm.profile().is_none());
+        }
+    }
+
+    #[test]
+    fn tracing_and_max_steps_stop_cleanly_in_both_schedule_modes() {
+        let child_pc = 120_000i64;
+        let spawn = code(
+            SPAWN,
+            Width::W27,
+            vec![
+                Addr(Absolute9(0)),
+                target(Absolute27(child_pc)),
+                Addr(Absolute9(27)),
+            ],
+        );
+        let parent_loop_pc = PC + spawn.len() as i64;
+        let parent_code = [
+            spawn,
+            code(JMP, Width::W27, vec![target(Absolute27(parent_loop_pc))]),
+        ]
+        .concat();
+        let loop_code = code(JMP, Width::W27, vec![target(Absolute27(child_pc))]);
+
+        let make_two_controller_vm = |mode| {
+            let mut memory = Memory::new();
+            load(&mut memory, 0, 60, RW, &[0; 60]);
+            load(&mut memory, PC, parent_code.len() as i64, X, &parent_code);
+            load(&mut memory, child_pc, loop_code.len() as i64, X, &loop_code);
+            Vm::with_schedule_mode(memory, PC, mode)
+        };
+
+        for mode in [ScheduleMode::RoundRobin, ScheduleMode::BankParallel] {
+            let mut vm = make_two_controller_vm(mode);
+            vm.enable_tracing(4);
+            vm.set_max_steps(Some(7));
+            assert_eq!(vm.run(), ExecState::Running);
+            assert!(vm.step_limit_reached());
+            assert_eq!(vm.executed_steps(), 7);
+            assert_eq!(vm.trace_total(), 7);
+            assert_eq!(vm.trace_events().len(), 4);
+            assert_eq!(vm.trace_events()[0].step, 1);
+            assert_eq!(vm.trace_events()[0].opcode, SPAWN);
         }
     }
 }

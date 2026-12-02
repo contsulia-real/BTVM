@@ -7,6 +7,8 @@ use std::io::Write;
 use std::path::Path;
 use std::process;
 
+const VERSION: &str = concat!("tric ", env!("CARGO_PKG_VERSION"), "\n");
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum EmitKind {
     Tef,
@@ -15,7 +17,11 @@ enum EmitKind {
 }
 
 fn usage() -> &'static str {
-    "usage:\n  tric build <input.tril> -o <output.tef> [--emit=tef|mir|tasm]\n  tric check <input.tril> [--emit=mir]"
+    "usage:\n  tric build <input.tril> -o <output.tef> [--emit=tef|mir|tasm] [--emit-map <output.map>]\n  tric check <input.tril> [--emit=mir]\n  tric --help | -h\n  tric --version | -V"
+}
+
+fn looks_like_option(arg: &OsString) -> bool {
+    arg.as_encoded_bytes().starts_with(b"-")
 }
 
 pub fn run_args<I>(args: I, out: &mut dyn Write, err: &mut dyn Write) -> i32
@@ -29,13 +35,19 @@ where
     };
 
     match cmd.as_str() {
+        "--help" | "-h" => i32::from(writeln!(out, "{}", usage()).is_err()),
+        "--version" | "-V" => i32::from(out.write_all(VERSION.as_bytes()).is_err()),
         "check" => {
             let mut input: Option<OsString> = None;
             let mut emit = EmitKind::Tef;
             for arg in it {
-                if arg == "--emit=mir" {
+                if arg == "--help" || arg == "-h" {
+                    return i32::from(writeln!(out, "{}", usage()).is_err());
+                } else if arg == "--version" || arg == "-V" {
+                    return i32::from(out.write_all(VERSION.as_bytes()).is_err());
+                } else if arg == "--emit=mir" {
                     emit = EmitKind::Mir;
-                } else if arg.to_string_lossy().starts_with('-') {
+                } else if looks_like_option(&arg) {
                     let _ = writeln!(
                         err,
                         "tric check: unknown option {}\n{}",
@@ -78,21 +90,40 @@ where
         "build" => {
             let mut input: Option<OsString> = None;
             let mut output: Option<OsString> = None;
+            let mut emit_map: Option<OsString> = None;
             let mut emit = EmitKind::Tef;
             while let Some(arg) = it.next() {
-                if arg == "-o" {
-                    let Some(p) = it.next() else {
+                if arg == "--help" || arg == "-h" {
+                    return i32::from(writeln!(out, "{}", usage()).is_err());
+                } else if arg == "--version" || arg == "-V" {
+                    return i32::from(out.write_all(VERSION.as_bytes()).is_err());
+                } else if arg == "-o" {
+                    if output.is_some() {
+                        let _ = writeln!(err, "tric build: -o can only be specified once");
+                        return 2;
+                    }
+                    let Some(p) = it.next().filter(|p| !looks_like_option(p)) else {
                         let _ = writeln!(err, "tric build: missing path after -o");
                         return 2;
                     };
                     output = Some(p);
+                } else if arg == "--emit-map" {
+                    if emit_map.is_some() {
+                        let _ = writeln!(err, "tric build: --emit-map can only be specified once");
+                        return 2;
+                    }
+                    let Some(p) = it.next().filter(|p| !looks_like_option(p)) else {
+                        let _ = writeln!(err, "tric build: missing path after --emit-map");
+                        return 2;
+                    };
+                    emit_map = Some(p);
                 } else if arg == "--emit=mir" {
                     emit = EmitKind::Mir;
                 } else if arg == "--emit=tasm" {
                     emit = EmitKind::Tasm;
                 } else if arg == "--emit=tef" {
                     emit = EmitKind::Tef;
-                } else if arg.to_string_lossy().starts_with('-') {
+                } else if looks_like_option(&arg) {
                     let _ = writeln!(
                         err,
                         "tric build: unknown option {}\n{}",
@@ -106,6 +137,14 @@ where
                     let _ = writeln!(err, "tric build: unexpected argument\n{}", usage());
                     return 2;
                 }
+            }
+            if emit != EmitKind::Tef && emit_map.is_some() {
+                let _ = writeln!(
+                    err,
+                    "tric build: --emit-map requires --emit=tef\n{}",
+                    usage()
+                );
+                return 2;
             }
             let Some(in_path) = input else {
                 let _ = writeln!(err, "{}", usage());
@@ -132,21 +171,49 @@ where
                         let _ = writeln!(err, "tric build: missing -o <output.tef>");
                         return 2;
                     };
-                    match tril::compile_file_to_tef_bytes(in_file) {
-                        Ok(bytes) => match fs::write(&out_path, bytes) {
-                            Ok(()) => 0,
+                    if let Some(map_path) = emit_map {
+                        match tril::compile_file_to_tef_bytes_with_map(in_file) {
+                            Ok((bytes, map)) => {
+                                if let Err(e) = fs::write(&out_path, bytes) {
+                                    let _ = writeln!(
+                                        err,
+                                        "tric: failed to write '{}': {e}",
+                                        out_path.to_string_lossy()
+                                    );
+                                    return 1;
+                                }
+                                if let Err(e) = fs::write(&map_path, map) {
+                                    let _ = writeln!(
+                                        err,
+                                        "tric: failed to write '{}': {e}",
+                                        map_path.to_string_lossy()
+                                    );
+                                    return 1;
+                                }
+                                0
+                            }
                             Err(e) => {
-                                let _ = writeln!(
-                                    err,
-                                    "tric: failed to write '{}': {e}",
-                                    out_path.to_string_lossy()
-                                );
+                                report_compile_error(in_file, &e, err);
                                 1
                             }
-                        },
-                        Err(e) => {
-                            report_compile_error(in_file, &e, err);
-                            1
+                        }
+                    } else {
+                        match tril::compile_file_to_tef_bytes(in_file) {
+                            Ok(bytes) => match fs::write(&out_path, bytes) {
+                                Ok(()) => 0,
+                                Err(e) => {
+                                    let _ = writeln!(
+                                        err,
+                                        "tric: failed to write '{}': {e}",
+                                        out_path.to_string_lossy()
+                                    );
+                                    1
+                                }
+                            },
+                            Err(e) => {
+                                report_compile_error(in_file, &e, err);
+                                1
+                            }
                         }
                     }
                 }
@@ -249,5 +316,83 @@ mod tests {
         assert!(text.contains("--> "), "{text}");
         assert!(text.contains("val x: i27 = \"bad\""), "{text}");
         assert!(text.contains('^'), "{text}");
+    }
+
+    #[test]
+    fn tric_help_version_and_emit_map_work() {
+        for flag in ["--help", "-h"] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_args([OsString::from(flag)], &mut out, &mut err);
+            assert_eq!(code, 0);
+            assert!(err.is_empty());
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.contains("--emit-map"), "{text}");
+        }
+        for flag in ["--version", "-V"] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_args([OsString::from(flag)], &mut out, &mut err);
+            assert_eq!(code, 0);
+            assert!(err.is_empty());
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                format!("tric {}\n", env!("CARGO_PKG_VERSION"))
+            );
+        }
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("tric-map-{}-{stamp}", process::id()));
+        fs::create_dir(&dir).unwrap();
+        let src = dir.join("app.tril");
+        let tef = dir.join("app.tef");
+        let map = dir.join("app.map");
+        fs::write(
+            &src,
+            "use std.io.println;\nfunc main() -> i27 {\n    println(\"ok\");\n    return 0;\n}\n",
+        )
+        .unwrap();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_args(
+            [
+                OsString::from("build"),
+                src.as_os_str().to_os_string(),
+                OsString::from("-o"),
+                tef.as_os_str().to_os_string(),
+                OsString::from("--emit-map"),
+                map.as_os_str().to_os_string(),
+            ],
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        assert!(tef.exists());
+        let map_text = fs::read_to_string(&map).unwrap();
+        assert!(map_text.contains("__fn_main"), "{map_text}");
+        assert!(map_text.contains("app.tril:"), "{map_text}");
+
+        let mut out2 = Vec::new();
+        let mut err2 = Vec::new();
+        let bad = run_args(
+            [
+                OsString::from("build"),
+                src.as_os_str().to_os_string(),
+                OsString::from("--emit=mir"),
+                OsString::from("--emit-map"),
+                map.as_os_str().to_os_string(),
+            ],
+            &mut out2,
+            &mut err2,
+        );
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(bad, 2);
+        assert!(String::from_utf8(err2)
+            .unwrap()
+            .contains("--emit-map requires --emit=tef"));
     }
 }

@@ -1,6 +1,6 @@
 # Tril v0.1 语言与 `tric` 编译器规范（P3 冻结版）
 
-**状态**：v0.1 正式冻结并完成全量实现与验收（P3-A1 ~ P3-B4 + 跨块 TCIM-MIR 优化（含精确区间活跃性、`BranchCmp`/`BRCMP` 比较分支融合、循环常量外提 LICM、fallthrough `JMP` 省略、死函数/虚表裁剪、临时拷贝转发与栈帧压缩）、语言人体工学增强、前端模块化、标准库扩充（含 `std.collections` 集合与 `std.algo`）、次级诊断标签/多错误聚合及 TASM 源码注释，175 项 Tril 专项测试通过）
+**状态**：v0.1 正式冻结并完成全量实现与验收（P3-A1 ~ P3-B4 + 跨块 TCIM-MIR 优化（含精确区间活跃性、`BranchCmp`/`BRCMP` 与 `BranchSign`/`BRS` 比较分支融合/特化、循环常量外提 LICM、循环旋转、循环内小叶函数内联、fallthrough `JMP` 省略、死函数/虚表裁剪、临时拷贝转发与栈帧压缩）、语言人体工学增强、前端模块化、标准库扩充（含 `std.str` 切分/平衡三进制与浮点解析/格式化、`std.collections` `Queue`/`MinHeap`/`StringMap`/`IntMap`/`StringSet`/`IntSet` 与 `std.algo`）、次级诊断标签/多错误聚合、TASM 源码注释及 `--emit-map`/`--help`/`--version`，182 项 Tril 专项测试通过）
 **语言名称**：Tril（`.tril`）  
 **编译器 CLI**：`tric`（仓库子 crate `crates/tril`，零第三方依赖、零 `unsafe`）  
 **执行目标**：BTVM v0.1.0（纯平衡三进制 TCIM 61 条原生指令 + 13 个原生系统调用 + ATI v1 分离调用帧；**不修改既有 ISA 或系统调用表**）
@@ -306,7 +306,7 @@ Tril 是专为 **BTVM 存算一体（TCIM）无通用寄存器架构**设计的*
 
 ## 8. `tric` 工程组织与 P3-A → P3-B 无循环依赖切分
 
-- Workspace 成员 `crates/tril`（库 `tril`、CLI `tric`，零第三方依赖、全项目零 `unsafe`，依赖 `btvm` `--no-default-features`），提供 `tric build`、`tric check`、`--emit=mir|tasm`、`TCIM-MIR` 保守优化（常量传播、精确区间活跃性死写消除、`BranchCmp`/`BRCMP` 比较分支融合、循环常量外提 LICM、fallthrough `JMP` 省略、死函数/虚表裁剪、单次临时拷贝转发与栈帧压缩）、多文件次级对照标签与多错误聚合诊断以及 `--emit=tasm` 源码行号注释。
+- Workspace 成员 `crates/tril`（库 `tril`、CLI `tric`，零第三方依赖、全项目零 `unsafe`，依赖 `btvm` `--no-default-features`），提供 `tric build`（含 `--emit=tef|mir|tasm`、`--emit-map <file.map>`）、`tric check`、`--help`/`-h`、`--version`/`-V`、`TCIM-MIR` 保守优化（常量传播、精确区间活跃性死写消除、`BranchCmp`/`BRCMP` 与 `BranchSign`/`BRS` 比较分支融合/特化、循环常量外提 LICM、循环旋转、循环内小叶函数内联、fallthrough `JMP` 省略、死函数/虚表裁剪、单次临时拷贝转发与栈帧压缩）、多文件次级对照标签与多错误聚合诊断以及 `--emit=tasm` 源码行号注释。
 - **分期实施表（从 P3-A1 起直接构建 Place-based MIR 子集，绝不写完再推翻）**：
 
 | 阶段 | 核心实现范围 | 阶段可运行验收目标 |

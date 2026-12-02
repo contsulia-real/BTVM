@@ -6,21 +6,38 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use crate::assembler::assemble_to_bytes;
+use crate::assembler::{assemble_to_bytes, assemble_to_bytes_with_map};
 use crate::disassembler::disassemble_bytes;
+use btvm::tef::{TefProgram, TEF_VERSION};
+
+const VERSION: &str = concat!("tasm ", env!("CARGO_PKG_VERSION"), "\n");
 
 const HELP: &str = "\
 Usage:
-  tasm <input.tasm> -o <output.tef>
+  tasm <input.tasm> -o <output.tef> [--emit-map <output.map>]
   tasm -d <input.tef> -o <output.tasm>
   tasm --disassemble <input.tef> -o <output.tasm>
-  tasm --help
+  tasm --inspect <input.tef>
+  tasm --help | -h
+  tasm --version | -V
 ";
 
+enum Mode {
+    Assemble { emit_map: Option<PathBuf> },
+    Disassemble,
+    Inspect,
+}
+
 struct Options {
-    disassemble: bool,
+    mode: Mode,
     input: PathBuf,
-    output: PathBuf,
+    output: Option<PathBuf>,
+}
+
+enum Action {
+    Help,
+    Version,
+    Run(Options),
 }
 
 fn looks_like_option(arg: &OsStr) -> bool {
@@ -31,7 +48,7 @@ fn file_error(action: &str, path: &Path, error: io::Error) -> String {
     format!("could not {action} '{}': {error}", path.display())
 }
 
-fn parse_cli<I, S>(args: I) -> Result<Option<Options>, String>
+fn parse_cli<I, S>(args: I) -> Result<Action, String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
@@ -44,10 +61,15 @@ where
         return Err(String::new());
     }
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        return Ok(None);
+        return Ok(Action::Help);
+    }
+    if args.iter().any(|arg| arg == "--version" || arg == "-V") {
+        return Ok(Action::Version);
     }
 
     let mut disassemble = false;
+    let mut inspect = false;
+    let mut emit_map = None;
     let mut input = None;
     let mut output = None;
     let mut iter = args.into_iter();
@@ -58,6 +80,22 @@ where
                     return Err("-d/--disassemble can only be specified once".into());
                 }
                 disassemble = true;
+            }
+            Some("--inspect") => {
+                if inspect {
+                    return Err("--inspect can only be specified once".into());
+                }
+                inspect = true;
+            }
+            Some("--emit-map") => {
+                if emit_map.is_some() {
+                    return Err("--emit-map can only be specified once".into());
+                }
+                let path = iter
+                    .next()
+                    .filter(|path| !looks_like_option(path))
+                    .ok_or("--emit-map requires a map file")?;
+                emit_map = Some(PathBuf::from(path));
             }
             Some("-o") => {
                 if output.is_some() {
@@ -77,25 +115,84 @@ where
         }
     }
 
+    if inspect && disassemble {
+        return Err("--inspect cannot be combined with -d/--disassemble".into());
+    }
+    if inspect && emit_map.is_some() {
+        return Err("--inspect cannot be combined with --emit-map".into());
+    }
+    if inspect && output.is_some() {
+        return Err("--inspect does not accept -o".into());
+    }
+    if disassemble && emit_map.is_some() {
+        return Err("--emit-map cannot be combined with -d/--disassemble".into());
+    }
+
     let input = input.ok_or("missing input file")?;
-    let output = output.ok_or("missing -o <output file>")?;
-    Ok(Some(Options {
-        disassemble,
+    let mode = if inspect {
+        Mode::Inspect
+    } else if disassemble {
+        if output.is_none() {
+            return Err("missing -o <output file>".into());
+        }
+        Mode::Disassemble
+    } else {
+        if output.is_none() {
+            return Err("missing -o <output file>".into());
+        }
+        Mode::Assemble { emit_map }
+    };
+
+    Ok(Action::Run(Options {
+        mode,
         input,
         output,
     }))
 }
 
-fn execute(options: Options) -> Result<(), Box<dyn Error>> {
-    if options.disassemble {
-        let bytes = fs::read(&options.input).map_err(|e| file_error("read", &options.input, e))?;
-        let source = disassemble_bytes(&bytes)?;
-        fs::write(&options.output, source).map_err(|e| file_error("write", &options.output, e))?;
-    } else {
-        let source = fs::read_to_string(&options.input)
-            .map_err(|e| file_error("read", &options.input, e))?;
-        let bytes = assemble_to_bytes(&source)?;
-        fs::write(&options.output, bytes).map_err(|e| file_error("write", &options.output, e))?;
+fn execute(options: Options, out: &mut dyn Write) -> Result<(), Box<dyn Error>> {
+    match options.mode {
+        Mode::Disassemble => {
+            let output = options.output.expect("checked in parse_cli");
+            let bytes =
+                fs::read(&options.input).map_err(|e| file_error("read", &options.input, e))?;
+            let source = disassemble_bytes(&bytes)?;
+            fs::write(&output, source).map_err(|e| file_error("write", &output, e))?;
+        }
+        Mode::Assemble { emit_map } => {
+            let output = options.output.expect("checked in parse_cli");
+            let source = fs::read_to_string(&options.input)
+                .map_err(|e| file_error("read", &options.input, e))?;
+            if let Some(map_path) = emit_map {
+                let (bytes, map) = assemble_to_bytes_with_map(&source)?;
+                fs::write(&output, bytes).map_err(|e| file_error("write", &output, e))?;
+                fs::write(&map_path, map).map_err(|e| file_error("write", &map_path, e))?;
+            } else {
+                let bytes = assemble_to_bytes(&source)?;
+                fs::write(&output, bytes).map_err(|e| file_error("write", &output, e))?;
+            }
+        }
+        Mode::Inspect => {
+            let bytes =
+                fs::read(&options.input).map_err(|e| file_error("read", &options.input, e))?;
+            let program = TefProgram::from_bytes(&bytes)?;
+            writeln!(out, "TEF v{TEF_VERSION}")?;
+            writeln!(out, "File size: {} bytes", bytes.len())?;
+            writeln!(out, "Entry PC: {}", program.entry)?;
+            writeln!(out, "Segments: {}", program.segments.len())?;
+            for (idx, seg) in program.segments.iter().enumerate() {
+                writeln!(
+                    out,
+                    "  [{idx}] addr={} size={} init={} perms={}{}{}",
+                    seg.address,
+                    seg.memory_size,
+                    seg.data.len(),
+                    if seg.perms.read { 'r' } else { '-' },
+                    if seg.perms.write { 'w' } else { '-' },
+                    if seg.perms.exec { 'x' } else { '-' },
+                )?;
+            }
+        }
     }
     Ok(())
 }
@@ -119,8 +216,9 @@ where
     S: AsRef<OsStr>,
 {
     match parse_cli(args) {
-        Ok(None) => i32::from(out.write_all(HELP.as_bytes()).is_err()),
-        Ok(Some(options)) => match execute(options) {
+        Ok(Action::Help) => i32::from(out.write_all(HELP.as_bytes()).is_err()),
+        Ok(Action::Version) => i32::from(out.write_all(VERSION.as_bytes()).is_err()),
+        Ok(Action::Run(options)) => match execute(options, out) {
             Ok(()) => 0,
             Err(error) => {
                 let _ = writeln!(err, "tasm: {error}");
@@ -287,5 +385,65 @@ mod tests {
         assert_eq!(status, 1);
         assert!(err.contains("truncated TEF"), "{err}");
         assert!(!output.exists());
+    }
+
+    #[test]
+    fn version_emit_map_and_inspect_work_and_reject_conflicts() {
+        for flag in ["--version", "-V"] {
+            let (status, out, err) = invoke([flag]);
+            assert_eq!(status, 0, "{err}");
+            assert_eq!(out, format!("tasm {}\n", env!("CARGO_PKG_VERSION")));
+            assert!(err.is_empty());
+        }
+
+        let directory = TempDir::new();
+        let source = directory.0.join("app.tasm");
+        let tef = directory.0.join("app.tef");
+        let map = directory.0.join("app.map");
+        fs::write(
+            &source,
+            ".entry 0\n.segment code, 0, rx\n; app.tril:7\n__fn_main:\n    HALT\n\
+             .segment data, 500, rw\nbuf: .reserve 9\n",
+        )
+        .unwrap();
+
+        let (status, out, err) = invoke([
+            source.as_os_str(),
+            "-o".as_ref(),
+            tef.as_os_str(),
+            "--emit-map".as_ref(),
+            map.as_os_str(),
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert!(out.is_empty());
+        let map_text = fs::read_to_string(&map).unwrap();
+        assert!(map_text.contains("L 0 __fn_main\n"), "{map_text}");
+        assert!(map_text.contains("S 0 app.tril:7\n"), "{map_text}");
+
+        let (status, out, err) = invoke(["--inspect".as_ref(), tef.as_os_str()]);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty());
+        assert!(out.contains("TEF v1\n"), "{out}");
+        assert!(out.contains("Entry PC: 0\n"), "{out}");
+        assert!(out.contains("Segments: 2\n"), "{out}");
+        assert!(out.contains("[0] addr=0 size="), "{out}");
+        assert!(out.contains("perms=r-x\n"), "{out}");
+        assert!(
+            out.contains("[1] addr=500 size=9 init=0 perms=rw-\n"),
+            "{out}"
+        );
+
+        for args in [
+            vec!["--inspect", "-d", "a.tef"],
+            vec!["--inspect", "a.tef", "-o", "b.txt"],
+            vec!["--inspect", "a.tef", "--emit-map", "a.map"],
+            vec!["-d", "a.tef", "-o", "a.tasm", "--emit-map", "a.map"],
+            vec!["a.tasm", "-o", "a.tef", "--emit-map"],
+        ] {
+            let (status, out, err) = invoke(args);
+            assert_eq!(status, 2, "{err}");
+            assert!(out.is_empty());
+            assert!(err.contains("Usage:"));
+        }
     }
 }

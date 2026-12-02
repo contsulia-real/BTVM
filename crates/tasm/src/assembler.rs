@@ -615,7 +615,7 @@ fn count<'a>(input: &'a str, symbols: &Symbols<'a>, equs: &mut Equs<'a>) -> Chec
     Ok(value as i64)
 }
 
-fn before_comment(line: &str) -> &str {
+fn split_comment(line: &str) -> (&str, Option<&str>) {
     let mut quoted = false;
     let mut chars = line.char_indices();
     while let Some((i, ch)) = chars.next() {
@@ -624,11 +624,48 @@ fn before_comment(line: &str) -> &str {
                 chars.next();
             }
             '"' => quoted = !quoted,
-            ';' if !quoted => return &line[..i],
+            ';' if !quoted => return (&line[..i], Some(&line[i + 1..])),
             _ => {}
         }
     }
-    line
+    (line, None)
+}
+
+fn parse_source_comment(
+    comment: &str,
+    current_file: &mut Option<String>,
+    current_line: &mut Option<u32>,
+) {
+    let trimmed = comment.trim();
+    if let Some(rest) = trimmed.strip_prefix("line ") {
+        if current_file.is_some() {
+            if let Ok(ln) = rest.trim().parse::<u32>() {
+                if ln > 0 {
+                    *current_line = Some(ln);
+                }
+            }
+        }
+        return;
+    }
+    if let Some((file, line_str)) = trimmed.rsplit_once(':') {
+        let file = file.trim();
+        let line_str = line_str.trim();
+        if !file.is_empty()
+            && !line_str.is_empty()
+            && line_str.chars().all(|c| c.is_ascii_digit())
+            && (file.ends_with(".tril")
+                || file.ends_with(".tasm")
+                || file == "<input>"
+                || !file.chars().any(char::is_whitespace))
+        {
+            if let Ok(ln) = line_str.parse::<u32>() {
+                if ln > 0 {
+                    *current_file = Some(file.to_string());
+                    *current_line = Some(ln);
+                }
+            }
+        }
+    }
 }
 
 fn utf8_literal(input: &str) -> Checked<String> {
@@ -785,19 +822,35 @@ struct Layout<'a> {
     names: HashSet<&'a str>,
     segments: Vec<Segment<'a>>,
     entry: Option<(usize, Expr<'a>)>,
+    exec_labels: Vec<(i64, String)>,
+    source_lines: Vec<(i64, String, u32)>,
+    current_file: Option<String>,
+    current_line: Option<u32>,
+    last_recorded_src: Option<(String, u32)>,
 }
 
 impl<'a> Layout<'a> {
     fn read_line(&mut self, source: &'a str, line: usize) -> Checked<()> {
-        let mut input = before_comment(source).trim();
+        let (code, comment) = split_comment(source);
+        if let Some(comment) = comment {
+            parse_source_comment(comment, &mut self.current_file, &mut self.current_line);
+        }
+        let mut input = code.trim();
         let label = identifier(input);
         if let Some(rest) = input[label.len()..].trim_start().strip_prefix(':') {
             check_name(label)?;
-            let segment = self
-                .segments
-                .last()
-                .ok_or("label requires an active segment")?;
-            self.define(label, Symbol::Label(segment.address + segment.size))?;
+            let (addr, is_exec) = {
+                let segment = self
+                    .segments
+                    .last()
+                    .ok_or("label requires an active segment")?;
+                (segment.address + segment.size, segment.perms.exec)
+            };
+            self.define(label, Symbol::Label(addr))?;
+            if is_exec {
+                self.exec_labels.push((addr, label.to_string()));
+                self.last_recorded_src = None;
+            }
             input = rest.trim_start();
         }
         if input.is_empty() {
@@ -825,10 +878,16 @@ impl<'a> Layout<'a> {
                         .layout_value(&Expr::parse(args[1], &self.symbols)?, &self.symbols)?,
                     Width::W27,
                 )?;
+                let perms = permissions(args[2])?;
+                if !perms.exec {
+                    self.current_file = None;
+                    self.current_line = None;
+                }
+                self.last_recorded_src = None;
                 self.segments.push(Segment {
                     line,
                     address,
-                    perms: permissions(args[2])?,
+                    perms,
                     size: 0,
                     reserving: false,
                     items: Vec::new(),
@@ -899,9 +958,23 @@ impl<'a> Layout<'a> {
                     }
                     _ => {
                         let pc = segment.address + segment.size;
+                        let is_exec = segment.perms.exec;
                         let instruction = InstructionPlan::parse(command, args, pc, &self.symbols)?;
                         // All field widths are fixed. Encoding zeroes gives the exact length.
                         let size = instruction.encode(|_| Ok(0))?.len() as i64;
+                        if is_exec {
+                            if let (Some(file), Some(ln)) = (&self.current_file, self.current_line)
+                            {
+                                let changed = self
+                                    .last_recorded_src
+                                    .as_ref()
+                                    .is_none_or(|(f, l)| f != file || *l != ln);
+                                if changed {
+                                    self.source_lines.push((pc, file.clone(), ln));
+                                    self.last_recorded_src = Some((file.clone(), ln));
+                                }
+                            }
+                        }
                         (Item::Instruction(instruction), size)
                     }
                 };
@@ -917,6 +990,24 @@ impl<'a> Layout<'a> {
             return Err(format!("duplicate symbol '{name}'"));
         }
         Ok(())
+    }
+
+    fn format_map(&self) -> String {
+        use std::fmt::Write;
+        let mut out = String::from("# BTVM symbol map v1\n");
+        let mut labels = self.exec_labels.clone();
+        labels.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        labels.dedup();
+        for (pc, name) in labels {
+            let _ = writeln!(out, "L {pc} {name}");
+        }
+        let mut lines = self.source_lines.clone();
+        lines.sort_by_key(|a| a.0);
+        lines.dedup_by_key(|(pc, _, _)| *pc);
+        for (pc, file, line) in lines {
+            let _ = writeln!(out, "S {pc} {file}:{line}");
+        }
+        out
     }
 
     fn emit(self, last_line: usize) -> Result<TefProgram, AsmError> {
@@ -964,18 +1055,30 @@ impl<'a> Layout<'a> {
 }
 
 pub fn assemble(source: &str) -> Result<TefProgram, AsmError> {
+    assemble_with_map(source).map(|(program, _)| program)
+}
+
+pub fn assemble_with_map(source: &str) -> Result<(TefProgram, String), AsmError> {
     let mut layout = Layout::default();
     let mut last_line = 1;
     for (index, source_line) in source.lines().enumerate() {
         last_line = index + 1;
         on_line(layout.read_line(source_line, last_line), last_line)?;
     }
-    layout.emit(last_line)
+    let map = layout.format_map();
+    let program = layout.emit(last_line)?;
+    Ok((program, map))
 }
 
 pub fn assemble_to_bytes(source: &str) -> Result<Vec<u8>, AsmError> {
     let program = assemble(source)?;
     on_line(program.to_bytes().map_err(|error| error.to_string()), 1)
+}
+
+pub fn assemble_to_bytes_with_map(source: &str) -> Result<(Vec<u8>, String), AsmError> {
+    let (program, map) = assemble_with_map(source)?;
+    let bytes = on_line(program.to_bytes().map_err(|error| error.to_string()), 1)?;
+    Ok((bytes, map))
 }
 
 #[cfg(test)]
@@ -1443,5 +1546,32 @@ FILL.1 [PC - len + 2], 0, len
         let program = code("HALT\n.segment far, -3812798742493, x\nJMP rel(3812798742493)");
         assert!(program.unwrap_err().message.contains("27T integer range"));
         assert!(code("HALT\n.segment far, 3812798742477, x\nJMP PC+100").is_ok());
+    }
+
+    #[test]
+    fn assemble_with_map_captures_exec_labels_and_source_lines() {
+        let src = "\
+.entry 0
+.segment code, 0, rx
+; C:\\work\\app.tril:10
+__fn_main:
+__fn_main_bb0:
+    ; line 12
+    FILL.27 [buf], 1, 1
+    ; line 15
+    HALT
+.segment data, 2000, rw
+; ignored data comment.tril:99
+buf: .reserve 27
+";
+        let (bytes, map) = assemble_to_bytes_with_map(src).unwrap();
+        assert_eq!(bytes, assemble_to_bytes(src).unwrap());
+        assert!(map.starts_with("# BTVM symbol map v1\n"), "{map}");
+        assert!(map.contains("L 0 __fn_main\n"), "{map}");
+        assert!(map.contains("L 0 __fn_main_bb0\n"), "{map}");
+        assert!(!map.contains("buf"), "{map}");
+        assert!(map.contains("S 0 C:\\work\\app.tril:12\n"), "{map}");
+        assert!(map.contains("C:\\work\\app.tril:15\n"), "{map}");
+        assert!(!map.contains("ignored data comment"), "{map}");
     }
 }

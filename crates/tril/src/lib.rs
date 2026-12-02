@@ -116,6 +116,21 @@ fn assemble_tasm(tasm: &str) -> Result<TefProgram, CompileError> {
     })
 }
 
+fn assemble_tasm_with_map(tasm: &str) -> Result<(TefProgram, String), CompileError> {
+    tasm::assemble_with_map(tasm).map_err(|err| {
+        CompileError::new(
+            span::Span::default(),
+            format!("internal assembler error: {err}\n--- emitted TASM ---\n{tasm}"),
+        )
+    })
+}
+
+fn encode_tef_bytes(program: &TefProgram) -> Result<Vec<u8>, CompileError> {
+    program
+        .to_bytes()
+        .map_err(|err| CompileError::new(span::Span::default(), format!("TEF encode error: {err}")))
+}
+
 /// Compiles Tril source code to an executable in-memory TEF program image.
 pub fn compile_to_tef(source: &str) -> Result<TefProgram, CompileError> {
     let tasm = compile_to_tasm(source)?;
@@ -140,15 +155,29 @@ pub fn compile_file_to_tef(entry_path: &Path) -> Result<TefProgram, CompileError
 /// Compiles Tril source code to serialized TEF binary bytes.
 pub fn compile_to_tef_bytes(source: &str) -> Result<Vec<u8>, CompileError> {
     let program = compile_to_tef(source)?;
-    program
-        .to_bytes()
-        .map_err(|err| CompileError::new(span::Span::default(), format!("TEF encode error: {err}")))
+    encode_tef_bytes(&program)
+}
+
+/// Compiles Tril source code to serialized TEF bytes and a symbol/source-line map.
+pub fn compile_to_tef_bytes_with_map(source: &str) -> Result<(Vec<u8>, String), CompileError> {
+    let tasm = compile_to_tasm(source)?;
+    let (program, map) = assemble_tasm_with_map(&tasm)?;
+    let bytes = encode_tef_bytes(&program)?;
+    Ok((bytes, map))
 }
 
 /// Compiles a Tril file and its imported modules to serialized TEF binary bytes.
 pub fn compile_file_to_tef_bytes(entry_path: &Path) -> Result<Vec<u8>, CompileError> {
     let program = compile_file_to_tef(entry_path)?;
-    program
-        .to_bytes()
-        .map_err(|err| CompileError::new(span::Span::default(), format!("TEF encode error: {err}")))
+    encode_tef_bytes(&program)
+}
+
+/// Compiles a Tril file and its imported modules to serialized TEF bytes and a symbol/source-line map.
+pub fn compile_file_to_tef_bytes_with_map(
+    entry_path: &Path,
+) -> Result<(Vec<u8>, String), CompileError> {
+    let tasm = compile_file_to_tasm(entry_path)?;
+    let (program, map) = assemble_tasm_with_map(&tasm)?;
+    let bytes = encode_tef_bytes(&program)?;
+    Ok((bytes, map))
 }

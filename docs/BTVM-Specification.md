@@ -572,13 +572,14 @@ TDOT.27 [sum], [values], [weights], 729
 ### 9.5 命令行入口
 
 ```sh
-tasm program.tasm -o program.tef
+tasm program.tasm -o program.tef [--emit-map program.map]
 tasm -d program.tef -o program.tasm
 tasm --disassemble program.tef -o program.tasm
-btvm run program.tef [--schedule <round-robin|parallel>] [--dir <path>]... [--ro-dir <path>]... [--memory <addr>:<len>]... [-- <prog_args>...]
+tasm --inspect program.tef
+btvm run program.tef [--schedule <round-robin|parallel>] [--profile] [--symbols <file.map>] [--trace] [--trace-limit <N>] [--max-steps <N>] [--dir <path>]... [--ro-dir <path>]... [--memory <addr>:<len>]... [-- <prog_args>...]
 ```
 
-`--memory address:length` 打印指定地址起连续 Trit 及可解释的原生数值；读取宿主可见的最终机器状态，不引入程序内存访问指令。P2 新增 `--dir <path>`（读写挂载沙箱目录）、`--ro-dir <path>`（只读挂载沙箱目录，按出现顺序分配 `dir_id = 0, 1, ...`）与 `-- <prog_args>...`（透传给 `SYS_ARGC`/`SYS_ARGV`）。运行结果包括 PC、EXEC、退出码（若有 `SYS_EXIT`）与 Fault（若有）。当程序使用标准 I/O（或启用 `SYSCALL`）时，Guest 的 `stdout`/`stderr` 直通宿主标准流；VM 自身的状态摘要与 `--memory` 诊断输出不得污染 Guest 的 `stdout`（可输出至 `stderr` 或在静默模式下省略），确保 Guest 标准输出可直接参与宿主管道组合。
+三个二进制（`btvm`、`tasm`、`tric`）均支持 `-h`/`--help` 与 `-V`/`--version`。`tasm --emit-map`（与 `tric build --emit-map`）在不改变 TEF v1 线缆格式与无损往返属性的前提下生成附属符号与源码行号映射表（`# BTVM symbol map v1`）；`tasm --inspect` 输出 TEF 头与段权限布局摘要。`--memory address:length` 读取宿主可见的最终机器状态（不引入程序内存访问指令）；`--dir <path>`（读写）与 `--ro-dir <path>`（只读）按出现顺序挂载能力沙箱目录（`dir_id = 0, 1, ...`）；`-- <prog_args>...` 透传命令行参数给 `SYS_ARGC`/`SYS_ARGV`；`--symbols` 为 `--profile`、`--trace`/`--trace-limit` 及 Fault 报告附加函数与源码定位；`--max-steps` 用于限制失控循环执行步数（超限返回非零退出码）。当程序使用标准 I/O（或启用 `SYSCALL`）时，Guest 的 `stdout`/`stderr` 直通宿主标准流；VM 自身的状态摘要、`--memory`、`--profile` 与 `--trace` 诊断输出均只进入 `stderr`（或静默），确保 Guest 标准输出可直接参与宿主管道组合。
 
 ### 9.6 完整执行示例
 
@@ -920,4 +921,4 @@ Rust 引擎新增 `src/host.rs` 定义 `pub trait Host`，将宿主 I/O、时钟
 
 ### 13.5 当前状态
 
-P0、P1、P2（61 条原生语义指令、统一 12 态 `FP` 寻址、ATI v1、13 个原生系统调用、动态内存与 Bank 回收、`Host`/`MemoryHost`/`StdHost` + `cap-std = "4.0.3"` 沙箱 I/O、持久线程池、单指令跨 Bank 并行、5T 压缩块直算与 64 路按需稀疏 Bank，并新增特化编解码、O(1) `code_epoch` 失效 `DecodeCache` / 栈内联零分配解码与 Bank 追踪、整数快速 Bank 哈希、`count == 1` 标量快路径、独立 `tasm` 工具箱 `crates/tasm` 与 `btvm run --profile` 执行热点剖析）以及 P3（Tril v0.1 原生高级语言、`tric` 编译器、跨基本块 `TCIM-MIR` 保守优化器 `opt`（含精确区间活跃性、`BranchCmp`/`BRCMP` 融合、循环常量外提 LICM、fallthrough `JMP` 省略、死函数/虚表裁剪、单次临时写转发与栈帧压缩）、含 `StringSet`/`IntSet`/`std.algo` 在内的扩展标准库、多文件次级标签与多错误聚合诊断、TASM 源码行号注释、4 个 `.tril` 端到端示范程序）均已在 Rust 中完整实现并通过全量验收测试（工作区共 **366 项测试**：`btvm` 175 项 + `tasm` 16 项 + `tril` 175 项，全部零警告通过，核心库、`tasm` 与 `tril` 零外部依赖、全工作区 Rust 源码零 `unsafe`），当前版本号保持 `0.1.0`（TEF Version `+1`）不变。
+P0、P1、P2（61 条原生语义指令、统一 12 态 `FP` 寻址、ATI v1、13 个原生系统调用、动态内存与 Bank 回收、`Host`/`MemoryHost`/`StdHost` + `cap-std = "4.0.3"` 沙箱 I/O、持久线程池、单指令跨 Bank 并行、5T 压缩块直算与 64 路按需稀疏 Bank，并新增特化编解码、O(1) `code_epoch` 失效 `DecodeCache` / 栈内联零分配解码与 Bank 追踪、整数快速 Bank 哈希、`count == 1` 标量快路径、独立 `tasm` 工具箱 `crates/tasm`（含 `--emit-map` 与 `--inspect`）以及 `btvm run` `--profile`/`--symbols`/`--trace`/`--max-steps` 执行观测）以及 P3（Tril v0.1 原生高级语言、`tric` 编译器（含 `--emit-map`/`--help`/`--version`）、跨基本块 `TCIM-MIR` 保守优化器 `opt`（含精确区间活跃性、`BranchCmp`/`BRCMP` 与 `BranchSign`/`BRS` 融合/特化、循环常量外提 LICM、循环旋转、循环内小叶函数内联、fallthrough `JMP` 省略、死函数/虚表裁剪、单次临时写转发与栈帧压缩）、含 `Queue`/`MinHeap`/`StringSet`/`IntSet`/`std.str` 扩展与 `std.algo` 在内的完整标准库、多文件次级标签与多错误聚合诊断、TASM 源码行号注释、5 个 `.tril` 端到端示范程序）与跨平台 CI 工程化检查均已在 Rust 中完整实现并通过全量验收测试（工作区共 **378 项测试**：`btvm` 178 项 + `tasm` 18 项 + `tril` 182 项，全部零警告通过，核心库、`tasm` 与 `tril` 零外部依赖、全工作区 Rust 源码零 `unsafe`），当前版本号保持 `0.1.0`（TEF Version `+1`）不变。
