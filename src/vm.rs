@@ -11,6 +11,7 @@ use crate::tcim;
 use crate::tef::{TefError, TefProgram};
 use crate::worker_pool::WorkerPool;
 
+mod backtrace;
 mod dyna_loader;
 mod dyna_rt;
 mod scheduler;
@@ -19,6 +20,8 @@ mod syscall;
 mod tests;
 #[cfg(test)]
 mod tests_control;
+
+pub use backtrace::BacktraceFrame;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(i8)]
 pub enum ExecState {

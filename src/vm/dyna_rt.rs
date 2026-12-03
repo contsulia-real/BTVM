@@ -235,56 +235,9 @@ impl Vm {
             return Ok((handle, 0));
         }
 
-        if self.opening_dyna_keys.contains(&canon_key) {
-            return Err(SysError::Einval);
-        }
-        let image = DynaImage::from_bytes(&bytes).map_err(|_| SysError::Einval)?;
-        let total_span = image.validate().map_err(|_| SysError::Einval)?;
-        let (lib_base, seg_ranges) = self.map_and_relocate_dyna(&image, total_span)?;
-
-        if let Some(init) = image.init {
-            let init_seg = &image.segments[init.seg_idx as usize];
-            let init_abs = lib_base + init_seg.rel_addr + init.offset;
-            self.opening_dyna_keys.insert(canon_key.clone());
-            let hook_res = self.run_dyna_hook_serial(index, init_abs);
-            self.opening_dyna_keys.remove(&canon_key);
-            if let Err(err) = hook_res {
-                unmap_seg_ranges(self, &seg_ranges);
-                return Err(err);
-            }
-        }
-
-        let fini_abs = image.fini.map(|f| {
-            let fseg = &image.segments[f.seg_idx as usize];
-            lib_base + fseg.rel_addr + f.offset
-        });
-        let exports = image
-            .exports
-            .into_iter()
-            .map(|e| (e.name.clone(), e))
-            .collect();
-
-        let handle = self.next_dyna_handle;
-        if handle > H - 1 {
-            unmap_seg_ranges(self, &seg_ranges);
-            return Err(SysError::Enomem);
-        }
-        self.next_dyna_handle += 1;
-        self.dyna_by_key.insert(canon_key.clone(), handle);
-        self.dyna_libs.insert(
-            handle,
-            LoadedDynaLib {
-                key: canon_key,
-                base_addr: lib_base,
-                total_span,
-                seg_ranges,
-                exports,
-                fini_abs,
-                refcount: 1,
-                deferred_close: false,
-            },
-        );
-        self.dyna_load_order.push(handle);
+        let handle = self
+            .load_dyna_with_deps(index, canon_key, &bytes)
+            .map_err(|e| e.sys)?;
         Ok((handle, 0))
     }
 
@@ -343,6 +296,7 @@ impl Vm {
             self.dyna_by_key.remove(&lib.key);
         }
         self.dyna_libs.remove(&handle);
+        self.dyna_load_order.retain(|&h| h != handle);
         unmap_seg_ranges(self, &lib.seg_ranges);
     }
 

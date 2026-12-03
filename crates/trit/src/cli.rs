@@ -4,9 +4,12 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::manifest::{discover_manifest, load_project_context};
-use crate::pipeline::inspect::{cmd_ldd, cmd_store_add, cmd_store_list, cmd_store_path};
+use crate::pipeline::inspect::{
+    cmd_ldd, cmd_store_add, cmd_store_gc, cmd_store_list, cmd_store_path, cmd_store_verify,
+};
 use crate::pipeline::{
     EmitMode, RunOptions, TargetSelector, build_context, check_context, run_context, test_context,
+    update_context,
 };
 use crate::templates::{create_from_template, list_templates};
 
@@ -21,7 +24,10 @@ Usage:
   trit store path
   trit store list
   trit store add <file.dyna>
+  trit store verify
+  trit store gc [--manifest-path <path>]... [--lock <trit.lock>]...
   trit ldd <file.tef|file.dyna> [--store <dir>]... [--dyna-dir <dir>]...
+  trit update [--manifest-path <path>]
   trit check [--manifest-path <path>] [--lib | --bin | --dyna | --example <name>]
   trit build [--manifest-path <path>] [--lib | --bin | --dyna | --example <name>] [--emit=tef|mir|tasm]
   trit run [--manifest-path <path>] [--example <name>] [--schedule <round-robin|parallel>] [--profile] [--trace] [--trace-limit <N>] [--max-steps <N>] [--dir <path>]... [--ro-dir <path>]... [--store <dir>]... [--dyna-dir <path>]... [-- <args>...]
@@ -123,6 +129,7 @@ where
         Some("template") => handle_template(rest, out),
         Some("store") => handle_store(rest, out),
         Some("ldd") => handle_ldd(rest, out),
+        Some("update") => handle_update(rest, out),
         Some("check") => handle_check_or_build(rest, false, out, err),
         Some("build") => handle_check_or_build(rest, true, out, err),
         Some("run") => handle_run(rest, out, err, live_stdio),
@@ -578,13 +585,55 @@ fn handle_test(
     test_context(&ctx, filter.as_deref(), &opts, out, err).map_err(runtime_err)
 }
 
+fn handle_update(args: Vec<OsString>, out: &mut dyn Write) -> Result<i32, CliErr> {
+    if has_top_flag(&args, "--help", "-h") {
+        return Ok(i32::from(out.write_all(HELP.as_bytes()).is_err()));
+    }
+    if has_top_flag(&args, "--version", "-V") {
+        return Ok(i32::from(out.write_all(VERSION.as_bytes()).is_err()));
+    }
+    let mut manifest_path: Option<PathBuf> = None;
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        match arg.to_str() {
+            Some("--manifest-path") => {
+                let p = it
+                    .next()
+                    .filter(|p| !looks_like_option(p))
+                    .ok_or_else(|| usage_err("--manifest-path requires a path"))?;
+                manifest_path = Some(PathBuf::from(p));
+            }
+            _ if looks_like_option(&arg) => {
+                return Err(usage_err(format!(
+                    "unknown option '{}'",
+                    arg.to_string_lossy()
+                )));
+            }
+            _ => {
+                return Err(usage_err(format!(
+                    "unexpected argument '{}'",
+                    arg.to_string_lossy()
+                )));
+            }
+        }
+    }
+    let cwd =
+        env::current_dir().map_err(|e| runtime_err(format!("cannot read current dir: {e}")))?;
+    let manifest = discover_manifest(manifest_path.as_deref(), &cwd).map_err(runtime_err)?;
+    let ctx = load_project_context(&manifest).map_err(runtime_err)?;
+    update_context(&ctx, out).map_err(runtime_err)?;
+    Ok(0)
+}
+
 fn handle_store(args: Vec<OsString>, out: &mut dyn Write) -> Result<i32, CliErr> {
     if has_top_flag(&args, "--help", "-h") {
         return Ok(i32::from(out.write_all(HELP.as_bytes()).is_err()));
     }
     let mut it = args.into_iter();
     let Some(sub) = it.next() else {
-        return Err(usage_err("store requires a subcommand (path | list | add)"));
+        return Err(usage_err(
+            "store requires a subcommand (path | list | add | verify | gc)",
+        ));
     };
     match sub.to_str() {
         Some("path") => {
@@ -616,6 +665,50 @@ fn handle_store(args: Vec<OsString>, out: &mut dyn Write) -> Result<i32, CliErr>
                 )));
             }
             cmd_store_add(Path::new(&file), out).map_err(runtime_err)
+        }
+        Some("verify") => {
+            if let Some(extra) = it.next() {
+                return Err(usage_err(format!(
+                    "unexpected argument '{}'",
+                    extra.to_string_lossy()
+                )));
+            }
+            cmd_store_verify(out).map_err(runtime_err)
+        }
+        Some("gc") => {
+            let mut manifests = Vec::new();
+            let mut locks = Vec::new();
+            while let Some(arg) = it.next() {
+                match arg.to_str() {
+                    Some("--manifest-path") => {
+                        let p = it
+                            .next()
+                            .filter(|p| !looks_like_option(p))
+                            .ok_or_else(|| usage_err("--manifest-path requires a path"))?;
+                        manifests.push(PathBuf::from(p));
+                    }
+                    Some("--lock") => {
+                        let p = it
+                            .next()
+                            .filter(|p| !looks_like_option(p))
+                            .ok_or_else(|| usage_err("--lock requires a path"))?;
+                        locks.push(PathBuf::from(p));
+                    }
+                    _ if looks_like_option(&arg) => {
+                        return Err(usage_err(format!(
+                            "unknown option '{}'",
+                            arg.to_string_lossy()
+                        )));
+                    }
+                    _ => {
+                        return Err(usage_err(format!(
+                            "unexpected argument '{}'",
+                            arg.to_string_lossy()
+                        )));
+                    }
+                }
+            }
+            cmd_store_gc(&manifests, &locks, out).map_err(runtime_err)
         }
         _ => Err(usage_err(format!(
             "unknown store subcommand '{}'",

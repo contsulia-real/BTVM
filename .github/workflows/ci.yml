@@ -27,5 +27,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -F unsafe_code -D warnings
       - name: Test no-default-features core VM library
         run: cargo test --no-default-features --lib
+      - name: Build release btvm binary for cross-crate tests
+        run: cargo build --release --bin btvm
       - name: Test workspace in release mode
         run: cargo test --workspace --release

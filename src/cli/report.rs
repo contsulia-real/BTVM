@@ -6,6 +6,8 @@ use crate::vm::{ExecState, ExecutionProfile, Fault, FaultDetail, Vm};
 
 use super::symbols::SymbolMap;
 
+const DEFAULT_BACKTRACE_LIMIT: usize = 64;
+
 pub(super) fn exec_number(state: ExecState) -> &'static str {
     match state {
         ExecState::Faulted => "-1",
@@ -14,13 +16,25 @@ pub(super) fn exec_number(state: ExecState) -> &'static str {
     }
 }
 
+fn format_pc_location(pc: i64, vm: Option<&Vm>, symbols: Option<&SymbolMap>) -> Option<String> {
+    if let Some((lib_label, export)) = vm.and_then(|vm| vm.resolve_dyna_pc(pc)) {
+        return Some(match export {
+            Some((name, 0)) => format!("{name} [{lib_label}]"),
+            Some((name, off)) => format!("{name}+{off} [{lib_label}]"),
+            None => lib_label,
+        });
+    }
+    symbols.and_then(|sym| sym.format_location(pc))
+}
+
 pub(super) fn write_fault(
     out: &mut dyn Write,
     fault: &Fault,
+    vm: Option<&Vm>,
     symbols: Option<&SymbolMap>,
 ) -> io::Result<()> {
     write!(out, "Fault={:?} at PC={}", fault.kind, fault.pc)?;
-    if let Some(loc) = symbols.and_then(|sym| sym.format_location(fault.pc)) {
+    if let Some(loc) = format_pc_location(fault.pc, vm, symbols) {
         write!(out, " ({loc})")?;
     }
     match fault.detail {
@@ -29,6 +43,27 @@ pub(super) fn write_fault(
         Some(FaultDetail::TrapCode(value)) => write!(out, " trap code={value}"),
         None => Ok(()),
     }
+}
+
+fn write_backtrace(
+    out: &mut dyn Write,
+    vm: &Vm,
+    controller_idx: usize,
+    symbols: Option<&SymbolMap>,
+) -> io::Result<()> {
+    let frames = vm.controller_backtrace(controller_idx, DEFAULT_BACKTRACE_LIMIT);
+    if frames.is_empty() {
+        return Ok(());
+    }
+    writeln!(out, "Backtrace:")?;
+    for (depth, frame) in frames.iter().enumerate() {
+        if let Some(loc) = format_pc_location(frame.sym_pc, Some(vm), symbols) {
+            writeln!(out, "  #{depth}: PC={} ({loc})", frame.pc)?;
+        } else {
+            writeln!(out, "  #{depth}: PC={}", frame.pc)?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn write_diagnostics(
@@ -43,11 +78,14 @@ pub(super) fn write_diagnostics(
         writeln!(out, "ExitCode={code}")?;
     }
     if let Some(fault) = vm.fault() {
-        write_fault(out, fault, symbols)?;
+        write_fault(out, fault, Some(vm), symbols)?;
         writeln!(out)?;
+        if vm.controllers().len() == 1 {
+            write_backtrace(out, vm, 0, symbols)?;
+        }
     }
     if vm.controllers().len() > 1 {
-        for controller in vm.controllers() {
+        for (idx, controller) in vm.controllers().iter().enumerate() {
             let state = controller.exec_state();
             write!(
                 out,
@@ -58,9 +96,12 @@ pub(super) fn write_diagnostics(
             )?;
             if let Some(fault) = controller.fault() {
                 write!(out, " ")?;
-                write_fault(out, fault, symbols)?;
+                write_fault(out, fault, Some(vm), symbols)?;
             }
             writeln!(out)?;
+            if controller.fault().is_some() {
+                write_backtrace(out, vm, idx, symbols)?;
+            }
         }
     }
     Ok(())
@@ -106,7 +147,7 @@ pub(super) fn write_profile(
         writeln!(out, "Top PCs:")?;
         for (pc, count) in prof.top_pcs(10) {
             let pct = (count as f64) * 100.0 / (prof.total_instructions as f64);
-            if let Some(loc) = symbols.and_then(|sym| sym.format_location(pc)) {
+            if let Some(loc) = format_pc_location(pc, Some(vm), symbols) {
                 writeln!(out, "  PC {pc} ({loc}): {count} ({pct:.1}%)")?;
             } else {
                 writeln!(out, "  PC {pc}: {count} ({pct:.1}%)")?;
@@ -129,7 +170,7 @@ pub(super) fn write_trace(
         vm.trace_total()
     )?;
     for ev in events {
-        if let Some(loc) = symbols.and_then(|sym| sym.format_location(ev.pc)) {
+        if let Some(loc) = format_pc_location(ev.pc, Some(vm), symbols) {
             writeln!(
                 out,
                 "  [{}] C{} PC={} ({loc}) {}",

@@ -1,4 +1,4 @@
-use crate::core::{Width, encode_balanced_i64};
+use crate::core::{H, Width, encode_balanced_i64};
 use crate::dyna::DynaImage;
 use crate::host::SysError;
 use crate::memory::AccessKind;
@@ -8,8 +8,41 @@ use crate::tef::{TefError, TefProgram};
 use super::dyna_rt::{LoadedDynaLib, unmap_seg_ranges};
 use super::{ExecState, Vm};
 
-fn map_sys_err(ctx: &str, err: SysError) -> TefError {
-    TefError::DynamicLink(format!("{ctx}: {err}"))
+pub(super) struct DynLoadError {
+    pub(super) sys: SysError,
+    pub(super) tef: TefError,
+}
+
+impl DynLoadError {
+    pub(super) fn new(sys: SysError, msg: impl Into<String>) -> Self {
+        Self {
+            sys,
+            tef: TefError::DynamicLink(msg.into()),
+        }
+    }
+
+    fn from_sys(ctx: &str, sys: SysError) -> Self {
+        Self::new(sys, format!("{ctx}: {sys}"))
+    }
+}
+
+fn verify_dyna_image_hash(
+    image: &DynaImage,
+    label: &str,
+) -> Result<crate::pkg_meta::ContentHash, DynLoadError> {
+    let computed = image.compute_content_hash().map_err(|e| {
+        DynLoadError::new(SysError::Einval, format!("hash error for '{label}': {e}"))
+    })?;
+    if !image.meta.content_hash.is_zero() && computed != image.meta.content_hash {
+        return Err(DynLoadError::new(
+            SysError::Einval,
+            format!(
+                "content SHA-256 verification failed for '{}@{}'",
+                image.meta.name, image.meta.version
+            ),
+        ));
+    }
+    Ok(computed)
 }
 
 impl Vm {
@@ -18,28 +51,33 @@ impl Vm {
         handle: i64,
         symbol: &str,
         expected_abi: i64,
-    ) -> Result<i64, TefError> {
-        let lib = self
-            .dyna_libs
-            .get(&handle)
-            .ok_or_else(|| TefError::DynamicLink(format!("invalid dyna handle {handle}")))?;
+    ) -> Result<i64, DynLoadError> {
+        let lib = self.dyna_libs.get(&handle).ok_or_else(|| {
+            DynLoadError::new(SysError::Ebadf, format!("invalid dyna handle {handle}"))
+        })?;
         let exp = lib.exports.get(symbol).ok_or_else(|| {
-            TefError::DynamicLink(format!(
-                "missing exported symbol '{}' in '{}' ({})",
-                symbol,
-                lib.key,
-                SysError::Enoent
-            ))
+            DynLoadError::new(
+                SysError::Enoent,
+                format!(
+                    "missing exported symbol '{}' in '{}' ({})",
+                    symbol,
+                    lib.key,
+                    SysError::Enoent
+                ),
+            )
         })?;
         if expected_abi != 0 && exp.abi_fingerprint != expected_abi {
-            return Err(TefError::DynamicLink(format!(
-                "ABI mismatch for '{}' in '{}': expected {}, found {} ({})",
-                symbol,
-                lib.key,
-                expected_abi,
-                exp.abi_fingerprint,
-                SysError::Einval
-            )));
+            return Err(DynLoadError::new(
+                SysError::Einval,
+                format!(
+                    "ABI mismatch for '{}' in '{}': expected {}, found {} ({})",
+                    symbol,
+                    lib.key,
+                    expected_abi,
+                    exp.abi_fingerprint,
+                    SysError::Einval
+                ),
+            ));
         }
         let (seg_start, _) = lib.seg_ranges[exp.seg_idx as usize];
         let abs_addr = seg_start + exp.offset;
@@ -52,66 +90,131 @@ impl Vm {
                 .check_range(i128::from(abs_addr), 1, AccessKind::Read)
                 .is_err()
         {
-            return Err(TefError::DynamicLink(format!(
-                "exported symbol '{}' in '{}' points to non-accessible address {abs_addr}",
-                symbol, lib.key
-            )));
+            return Err(DynLoadError::new(
+                SysError::Einval,
+                format!(
+                    "exported symbol '{}' in '{}' points to non-accessible address {abs_addr}",
+                    symbol, lib.key
+                ),
+            ));
         }
         Ok(abs_addr)
     }
 
-    fn patch_import_slot_addr(&mut self, slot_addr: i64, target_addr: i64) -> Result<(), TefError> {
+    fn patch_import_slot_addr(
+        &mut self,
+        slot_addr: i64,
+        target_addr: i64,
+    ) -> Result<(), DynLoadError> {
         let memory = Self::exclusive(&mut self.memory);
         memory
             .check_range(i128::from(slot_addr), 27, AccessKind::Write)
             .map_err(|e| {
-                TefError::DynamicLink(format!("unwritable IAT/GOT slot {slot_addr}: {e}"))
+                DynLoadError::new(
+                    SysError::Efault,
+                    format!("unwritable IAT/GOT slot {slot_addr}: {e}"),
+                )
             })?;
         let memory = Self::exclusive(&mut self.memory);
         memory
             .write_int_unchecked(slot_addr, Width::W27, target_addr)
             .map_err(|_| {
-                TefError::DynamicLink(format!("target address {target_addr} out of 27T range"))
+                DynLoadError::new(
+                    SysError::Einval,
+                    format!("target address {target_addr} out of 27T range"),
+                )
             })
     }
 
-    pub(super) fn load_dyna_from_bytes_and_key(
+    fn rollback_dep_handles(&mut self, hook_runner_idx: usize, dep_handles: &[i64]) {
+        for &h in dep_handles.iter().rev() {
+            if let Some(lib) = self.dyna_libs.get_mut(&h) {
+                if lib.refcount > 1 {
+                    lib.refcount -= 1;
+                } else {
+                    self.unload_dyna_handle(h, Some(hook_runner_idx));
+                }
+            }
+        }
+    }
+
+    pub(super) fn load_dyna_with_deps(
         &mut self,
+        hook_runner_idx: usize,
         canon_key: String,
         bytes: &[u8],
-    ) -> Result<i64, TefError> {
+    ) -> Result<i64, DynLoadError> {
         let image = DynaImage::from_bytes(bytes).map_err(|e| {
-            TefError::DynamicLink(format!("invalid .dyna image '{canon_key}': {e}"))
+            DynLoadError::new(
+                SysError::Einval,
+                format!("invalid .dyna image '{canon_key}': {e}"),
+            )
         })?;
+        verify_dyna_image_hash(&image, &canon_key)?;
+        self.load_dyna_image_with_deps(hook_runner_idx, canon_key, image)
+    }
+
+    fn load_dyna_image_with_deps(
+        &mut self,
+        hook_runner_idx: usize,
+        canon_key: String,
+        image: DynaImage,
+    ) -> Result<i64, DynLoadError> {
         let total_span = image.validate().map_err(|e| {
-            TefError::DynamicLink(format!("invalid .dyna layout '{canon_key}': {e}"))
+            DynLoadError::new(
+                SysError::Einval,
+                format!("invalid .dyna layout '{canon_key}': {e}"),
+            )
         })?;
 
         if !self.opening_dyna_keys.insert(canon_key.clone()) {
-            return Err(TefError::DynamicLink(format!(
-                "circular dynamic library dependency involving '{}'",
-                image.meta.name
-            )));
+            return Err(DynLoadError::new(
+                SysError::Einval,
+                format!(
+                    "circular dynamic library dependency involving '{}'",
+                    image.meta.name
+                ),
+            ));
         }
 
-        let res = (|| -> Result<i64, TefError> {
+        let res = (|| -> Result<i64, DynLoadError> {
             let mut dep_handles = Vec::with_capacity(image.dyna_needs.len());
             for sub_need in &image.dyna_needs {
-                let h = self.resolve_and_load_need(sub_need)?;
-                dep_handles.push(h);
+                match self.resolve_and_load_need_inner(hook_runner_idx, sub_need) {
+                    Ok(h) => dep_handles.push(h),
+                    Err(err) => {
+                        self.rollback_dep_handles(hook_runner_idx, &dep_handles);
+                        return Err(err);
+                    }
+                }
             }
 
-            let (lib_base, seg_ranges) = self
-                .map_and_relocate_dyna(&image, total_span)
-                .map_err(|e| map_sys_err(&format!("failed to map '{}'", image.meta.name), e))?;
+            let (lib_base, seg_ranges) = match self.map_and_relocate_dyna(&image, total_span) {
+                Ok(mapped) => mapped,
+                Err(err) => {
+                    self.rollback_dep_handles(hook_runner_idx, &dep_handles);
+                    return Err(DynLoadError::from_sys(
+                        &format!("failed to map '{}'", image.meta.name),
+                        err,
+                    ));
+                }
+            };
 
             for imp in &image.dyna_imports {
                 let dep_h = dep_handles[imp.need_idx as usize];
                 let target_addr =
-                    self.resolve_symbol_checked(dep_h, &imp.symbol, imp.abi_fingerprint)?;
+                    match self.resolve_symbol_checked(dep_h, &imp.symbol, imp.abi_fingerprint) {
+                        Ok(addr) => addr,
+                        Err(err) => {
+                            unmap_seg_ranges(self, &seg_ranges);
+                            self.rollback_dep_handles(hook_runner_idx, &dep_handles);
+                            return Err(err);
+                        }
+                    };
                 let slot_addr = seg_ranges[imp.slot_seg_idx as usize].0 + imp.slot_offset;
                 if let Err(err) = self.patch_import_slot_addr(slot_addr, target_addr) {
                     unmap_seg_ranges(self, &seg_ranges);
+                    self.rollback_dep_handles(hook_runner_idx, &dep_handles);
                     return Err(err);
                 }
             }
@@ -119,9 +222,10 @@ impl Vm {
             if let Some(init) = image.init {
                 let init_seg = &image.segments[init.seg_idx as usize];
                 let init_abs = lib_base + init_seg.rel_addr + init.offset;
-                if let Err(err) = self.run_dyna_hook_serial(0, init_abs) {
+                if let Err(err) = self.run_dyna_hook_serial(hook_runner_idx, init_abs) {
                     unmap_seg_ranges(self, &seg_ranges);
-                    return Err(map_sys_err(
+                    self.rollback_dep_handles(hook_runner_idx, &dep_handles);
+                    return Err(DynLoadError::from_sys(
                         &format!("init hook failed for '{}'", image.meta.name),
                         err,
                     ));
@@ -139,10 +243,12 @@ impl Vm {
                 .collect();
 
             let handle = self.next_dyna_handle;
-            if handle > crate::core::H - 1 {
+            if handle > H - 1 {
                 unmap_seg_ranges(self, &seg_ranges);
-                return Err(TefError::DynamicLink(
-                    "dynamic handle space exhausted".into(),
+                self.rollback_dep_handles(hook_runner_idx, &dep_handles);
+                return Err(DynLoadError::new(
+                    SysError::Enomem,
+                    "dynamic handle space exhausted",
                 ));
             }
             self.next_dyna_handle += 1;
@@ -169,44 +275,44 @@ impl Vm {
         res
     }
 
-    pub(super) fn resolve_and_load_need(&mut self, need: &DynaNeed) -> Result<i64, TefError> {
-        let req = VersionReq::parse(&need.version_req).map_err(TefError::DynamicLink)?;
+    pub(super) fn resolve_and_load_need_inner(
+        &mut self,
+        hook_runner_idx: usize,
+        need: &DynaNeed,
+    ) -> Result<i64, DynLoadError> {
+        let req = VersionReq::parse(&need.version_req)
+            .map_err(|msg| DynLoadError::new(SysError::Einval, msg))?;
         let (_host_key, bytes) = self.host.resolve_dyna_need(need).map_err(|e| {
-            map_sys_err(
+            DynLoadError::from_sys(
                 &format!("cannot resolve '{}@{}'", need.name, need.version_req),
                 e,
             )
         })?;
-        let image = DynaImage::from_bytes(&bytes)
-            .map_err(|e| TefError::DynamicLink(format!("invalid .dyna '{}': {e}", need.name)))?;
+        let image = DynaImage::from_bytes(&bytes).map_err(|e| {
+            DynLoadError::new(
+                SysError::Einval,
+                format!("invalid .dyna '{}': {e}", need.name),
+            )
+        })?;
         if image.meta.name != need.name {
-            return Err(TefError::DynamicLink(format!(
-                "dynamic library name mismatch: expected '{}', found '{}'",
-                need.name, image.meta.name
-            )));
+            return Err(DynLoadError::new(
+                SysError::Einval,
+                format!(
+                    "dynamic library name mismatch: expected '{}', found '{}'",
+                    need.name, image.meta.name
+                ),
+            ));
         }
         if !req.matches(&image.meta.version) {
-            return Err(TefError::DynamicLink(format!(
-                "version mismatch for '{}': required {}, found {}",
-                need.name, need.version_req, image.meta.version
-            )));
+            return Err(DynLoadError::new(
+                SysError::Einval,
+                format!(
+                    "version mismatch for '{}': required {}, found {}",
+                    need.name, need.version_req, image.meta.version
+                ),
+            ));
         }
-        let actual_hash = if image.meta.content_hash.is_zero() {
-            image.compute_content_hash().map_err(|e| {
-                TefError::DynamicLink(format!("hash error for '{}': {e}", need.name))
-            })?
-        } else {
-            let computed = image.compute_content_hash().map_err(|e| {
-                TefError::DynamicLink(format!("hash error for '{}': {e}", need.name))
-            })?;
-            if computed != image.meta.content_hash {
-                return Err(TefError::DynamicLink(format!(
-                    "content SHA-256 verification failed for '{}@{}'",
-                    image.meta.name, image.meta.version
-                )));
-            }
-            image.meta.content_hash
-        };
+        let actual_hash = verify_dyna_image_hash(&image, &need.name)?;
 
         let canon_key = format!(
             "vm-dyna:{}@{}#{}",
@@ -222,7 +328,7 @@ impl Vm {
             return Ok(handle);
         }
 
-        self.load_dyna_from_bytes_and_key(canon_key, &bytes)
+        self.load_dyna_image_with_deps(hook_runner_idx, canon_key, image)
     }
 
     pub fn link_program_dyna(&mut self, program: &TefProgram) -> Result<(), TefError> {
@@ -231,7 +337,10 @@ impl Vm {
         }
         let mut need_handles = Vec::with_capacity(program.dyna_needs.len());
         for need in &program.dyna_needs {
-            need_handles.push(self.resolve_and_load_need(need)?);
+            need_handles.push(
+                self.resolve_and_load_need_inner(0, need)
+                    .map_err(|e| e.tef)?,
+            );
         }
         for DynaImport {
             need_idx,
@@ -242,10 +351,13 @@ impl Vm {
         } in &program.dyna_imports
         {
             let handle = need_handles[*need_idx as usize];
-            let target_addr = self.resolve_symbol_checked(handle, symbol, *abi_fingerprint)?;
+            let target_addr = self
+                .resolve_symbol_checked(handle, symbol, *abi_fingerprint)
+                .map_err(|e| e.tef)?;
             let seg = &program.segments[*slot_seg_idx as usize];
             let slot_addr = seg.address + *slot_offset;
-            self.patch_import_slot_addr(slot_addr, target_addr)?;
+            self.patch_import_slot_addr(slot_addr, target_addr)
+                .map_err(|e| e.tef)?;
         }
         Ok(())
     }

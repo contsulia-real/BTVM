@@ -107,8 +107,8 @@ members = ["crates/math_core", "crates/my_app"]
 - **工程隔离视图与 `trit.lock`**：每次 `trit build`/`run`/`test` 在 `<target>/tril/dyna/<store_key>/<name>.dyna` 生成仅包含本项目闭包所需的独立硬链接/拷贝视图（与全局 Store 解耦、天然支持多版本共存），并同步写出确定性的 **`trit.lock` v1** 锁定各产物版本、SHA-256 与依赖图；
 - `[dependencies]` 支持 `pkg = "^1.2.0"`、`pkg_alias = { version = "^2.0.0", package = "pkg" }`（Store SemVer 解析）以及带可选 `version` 约束的 `{ path = "..." }`、`{ tlib = "..." }`、`{ dyna = "..." }`；
 - `trit new <dir> [--template <tpl>|--lib|--bin|--dyna]` / `trit init` / `trit template list|new`：脚手架与内置模板工程创建；
-- `trit check` / `trit build` / `trit run [...] [--store <dir>]... [--dyna-dir <dir>]... [-- <args>...]` / `trit test [<filter>]`；
-- `trit store path|list|add <file.dyna>`：检查与向 Store 注册带签名哈希的 `.dyna` 共享库；
+- `trit check` / `trit build` / `trit update [--manifest-path <path>]` / `trit run [...] [--store <dir>]... [--dyna-dir <dir>]... [-- <args>...]` / `trit test [<filter>]`；
+- `trit store path|list|add <file.dyna>|verify|gc [--manifest-path <p>]... [--lock <p>]...`：检查与向 Store 注册带签名哈希的 `.dyna` 共享库，校验全部条目完整性与 `store_key`，并按工程 `trit.lock` 安全垃圾回收未引用的旧版本产物；
 - `trit ldd <file.tef|file.dyna> [--store <dir>]... [--dyna-dir <dir>]...`：递归解析并校验二进制或共享库的全部动态 `.dyna` 依赖闭包。
 
 ---
@@ -174,7 +174,7 @@ members = ["crates/math_core", "crates/my_app"]
 
 | 编号 | 名称 | 请求参数 `[arg0, arg1, arg2, arg3]` | 语义与返回 `[r0, r1]` |
 |---:|---|---|---|
-| `27` | `SYS_DYNA_OPEN` | `[dir_id, path_ptr, path_len, flags]` | 仅允许从授权库目录（`--dyna-dir` 或显式允许库加载的 `--ro-dir`）按沙箱安全路径校验并打开 `.dyna`；重复打开同一规范文件增加引用计数并返回已有 `lib_handle`；首次加载按段需求向 VM 稀疏地址空间 `MAP_ANY` 分配连续不重叠且不含 `-H` 的地址窗口，执行重定位并严格设置各段最终 `R/W/X` 权限（不残留 `W+X`），返回 `r0 = lib_handle > 0`。错误码沿用 `SysError`（`Enoent`/`Eacces`/`Einval`/`Enomem`/`Efault`）。 |
+| `27` | `SYS_DYNA_OPEN` | `[dir_id, path_ptr, path_len, flags]` | 仅允许从授权库目录（`--dyna-dir` 或显式允许库加载的 `--ro-dir`）按沙箱安全路径校验并打开 `.dyna`；复用虚拟机统一装载管线执行 SHA-256 校验、传递 `dyna_needs` 递归解析加载、`dyna_imports` IAT/GOT 槽位回填、防循环引用检测与 `init`/`fini` 生命周期注册（重复打开同一规范库增加引用计数并返回已有 `lib_handle`）；首次加载按段需求向 VM 稀疏地址空间 `MAP_ANY` 分配连续不重叠且不含 `-H` 的地址窗口，执行重定位并严格设置各段最终 `R/W/X` 权限（不残留 `W+X`），返回 `r0 = lib_handle > 0`。错误码沿用 `SysError`（`Enoent`/`Eacces`/`Einval`/`Enomem`/`Efault`）。 |
 | `28` | `SYS_DYNA_SYM` | `[lib_handle, sym_ptr, sym_len, expected_abi_fp]` | 在 `lib_handle` 对应导出表中查找 `sym_name`；若 `expected_abi_fp != 0` 且与导出项的 `abi_fingerprint_27t` 不一致，立即拒绝并返回 `Einval`（防止错误函数签名破坏 ATI v1 栈帧）；校验通过返回 `r0 = fn_addr`（位于有效 `X` 段内），调用方直接使用原生 `JAL [fn_addr_ptr]` 执行，**零跨边界序列化开销，可直接传递共享内存指针与多控制器并发重入**。 |
 | `29` | `SYS_DYNA_CLOSE` | `[lib_handle, mode, 0, 0]` | 递减 `lib_handle` 的引用计数（支持 `refcount` 安全保护）：仅当引用计数归 `0` 且**当前没有任何控制器正处于该库地址区间内**（或仅在安全点 `mode = DEFER` 标记延迟回收并禁止新 `SYS_DYNA_SYM` 查询）时，才执行段清零与 `MEM_UNMAP` 释放，防止并发控制器执行到一半遇到悬垂代码页。 |
 

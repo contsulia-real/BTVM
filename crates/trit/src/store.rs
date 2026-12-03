@@ -155,6 +155,170 @@ pub fn list_store(store_root: &Path) -> Result<Vec<StoredDyna>, String> {
     Ok(entries)
 }
 
+/// Strictly validates every entry inside `store_root`, failing if corrupted or malformed entries exist.
+pub fn verify_store(store_root: &Path) -> Result<Vec<StoredDyna>, String> {
+    if !store_root.is_dir() {
+        return Ok(Vec::new());
+    }
+    let dir_entries = fs::read_dir(store_root)
+        .map_err(|e| format!("failed to scan store '{}': {e}", store_root.display()))?;
+    let mut verified = Vec::new();
+    let mut errors = Vec::new();
+    for entry_res in dir_entries {
+        let dir_entry = match entry_res {
+            Ok(e) => e,
+            Err(e) => {
+                errors.push(format!("failed reading directory entry: {e}"));
+                continue;
+            }
+        };
+        let dir_path = dir_entry.path();
+        let Some(store_key) = dir_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+        else {
+            errors.push(format!("non-UTF8 store entry '{}'", dir_path.display()));
+            continue;
+        };
+        if !dir_path.is_dir() {
+            errors.push(format!(
+                "unexpected file in store root: '{}'",
+                dir_path.display()
+            ));
+            continue;
+        }
+        let files = match fs::read_dir(&dir_path) {
+            Ok(f) => f,
+            Err(e) => {
+                errors.push(format!(
+                    "cannot open store entry '{}': {e}",
+                    dir_path.display()
+                ));
+                continue;
+            }
+        };
+        let mut dyna_count = 0usize;
+        for file_res in files {
+            let Ok(file_entry) = file_res else {
+                errors.push(format!("cannot read file in '{}'", dir_path.display()));
+                continue;
+            };
+            let file_path = file_entry.path();
+            if !file_path.is_file()
+                || file_path.extension().and_then(|e| e.to_str()) != Some("dyna")
+            {
+                errors.push(format!("unexpected entry '{}'", file_path.display()));
+                continue;
+            }
+            dyna_count += 1;
+            let bytes = match fs::read(&file_path) {
+                Ok(b) => b,
+                Err(e) => {
+                    errors.push(format!("cannot read '{}': {e}", file_path.display()));
+                    continue;
+                }
+            };
+            let image = match verify_dyna_bytes(&bytes) {
+                Ok(img) => img,
+                Err(e) => {
+                    errors.push(format!("{}: {e}", file_path.display()));
+                    continue;
+                }
+            };
+            let expected_key = image.meta.store_key();
+            if expected_key != store_key {
+                errors.push(format!(
+                    "store key mismatch for '{}': dir is '{}', expected '{}'",
+                    file_path.display(),
+                    store_key,
+                    expected_key
+                ));
+                continue;
+            }
+            let expected_name = format!("{}.dyna", image.meta.name);
+            let actual_name = file_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if actual_name != expected_name {
+                errors.push(format!(
+                    "filename mismatch in '{}': expected '{}', found '{}'",
+                    dir_path.display(),
+                    expected_name,
+                    actual_name
+                ));
+                continue;
+            }
+            verified.push(StoredDyna {
+                store_key: store_key.clone(),
+                meta: image.meta.clone(),
+                path: file_path,
+                image: Arc::new(image),
+            });
+        }
+        if dyna_count == 0 {
+            errors.push(format!("empty store directory '{}'", dir_path.display()));
+        }
+    }
+    if !errors.is_empty() {
+        return Err(format!(
+            "store verification failed ({} issue(s)):\n  - {}",
+            errors.len(),
+            errors.join("\n  - ")
+        ));
+    }
+    verified.sort_by(|a, b| {
+        a.meta
+            .name
+            .cmp(&b.meta.name)
+            .then_with(|| a.meta.version.cmp(&b.meta.version))
+            .then_with(|| a.store_key.cmp(&b.store_key))
+    });
+    Ok(verified)
+}
+
+/// Removes unreferenced store directories not present in `keep_keys`.
+/// Returns `(removed_keys, kept_count)`.
+pub fn gc_store(
+    store_root: &Path,
+    keep_keys: &HashSet<String>,
+) -> Result<(Vec<String>, usize), String> {
+    if !store_root.is_dir() {
+        return Ok((Vec::new(), 0));
+    }
+    let dir_entries = fs::read_dir(store_root)
+        .map_err(|e| format!("failed to scan store '{}': {e}", store_root.display()))?;
+    let mut removed = Vec::new();
+    let mut kept = 0usize;
+    for entry_res in dir_entries {
+        let dir_entry = entry_res.map_err(|e| {
+            format!(
+                "failed reading store entry in '{}': {e}",
+                store_root.display()
+            )
+        })?;
+        let dir_path = dir_entry.path();
+        if !dir_path.is_dir() {
+            continue;
+        }
+        let Some(key) = dir_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        if keep_keys.contains(&key) {
+            kept += 1;
+        } else {
+            fs::remove_dir_all(&dir_path).map_err(|e| {
+                format!("failed to remove store entry '{}': {e}", dir_path.display())
+            })?;
+            removed.push(key);
+        }
+    }
+    removed.sort();
+    Ok((removed, kept))
+}
+
 pub fn resolve_dyna(
     store_root: &Path,
     name: &str,

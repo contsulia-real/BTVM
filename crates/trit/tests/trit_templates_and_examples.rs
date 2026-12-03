@@ -464,4 +464,124 @@ fn trit_store_lockfile_ldd_and_multiversion_closure() {
     assert!(ldd_text.contains("v1.2.0"), "{ldd_text}");
     assert!(ldd_text.contains("v2.0.0"), "{ldd_text}");
     assert!(!ldd_text.contains("NOT FOUND"), "{ldd_text}");
+
+    // `trit store verify` succeeds on intact store entries.
+    let verify_ok = run_trit_in_store(&app_dir, &btvm_exe, &store_dir, &["store", "verify"]);
+    assert!(
+        verify_ok.status.success(),
+        "store verify failed: {}",
+        String::from_utf8_lossy(&verify_ok.stderr)
+    );
+    let verify_text = String::from_utf8(verify_ok.stdout).unwrap();
+    assert!(
+        verify_text.contains("Verified 2 store entry(s)"),
+        "{verify_text}"
+    );
+
+    // Publish calc v1.2.1 (`x * 10 + 9`). Before `trit update`, build/run stays pinned at v1.2.0!
+    let v121_dir = tmp.0.join("calc_v121");
+    fs::create_dir_all(v121_dir.join("src")).unwrap();
+    fs::write(
+        v121_dir.join("trit.toml"),
+        "[package]\nname = \"calc\"\nversion = \"1.2.1\"\nkind = [\"dyna\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        v121_dir.join("src").join("lib.tril"),
+        "pub func eval(x: i27) -> i27 {\n    return x * 10 + 9\n}\n",
+    )
+    .unwrap();
+    let build_v121 = run_trit_in_store(&v121_dir, &btvm_exe, &store_dir, &["build", "--dyna"]);
+    assert!(build_v121.status.success());
+    let add_v121 = run_trit_in_store(
+        &v121_dir,
+        &btvm_exe,
+        &store_dir,
+        &["store", "add", "target/tril/calc.dyna"],
+    );
+    assert!(add_v121.status.success());
+
+    let pinned_run = run_trit_in_store(&app_dir, &btvm_exe, &store_dir, &["run"]);
+    assert!(pinned_run.status.success());
+    assert_eq!(
+        String::from_utf8(pinned_run.stdout).unwrap(),
+        "r1=41 r2=402\n"
+    );
+
+    // `trit update` upgrades lockfile + projected view to 1.2.1 while keeping 2.0.0.
+    let update_out = run_trit_in_store(&app_dir, &btvm_exe, &store_dir, &["update"]);
+    assert!(
+        update_out.status.success(),
+        "trit update failed: {}",
+        String::from_utf8_lossy(&update_out.stderr)
+    );
+    let updated_lock = fs::read_to_string(app_dir.join("trit.lock")).unwrap();
+    assert!(
+        updated_lock.contains("version = \"1.2.1\""),
+        "{updated_lock}"
+    );
+    assert!(
+        updated_lock.contains("version = \"2.0.0\""),
+        "{updated_lock}"
+    );
+    assert!(
+        !updated_lock.contains("version = \"1.2.0\""),
+        "{updated_lock}"
+    );
+
+    let updated_run = run_trit_in_store(&app_dir, &btvm_exe, &store_dir, &["run"]);
+    assert!(updated_run.status.success());
+    assert_eq!(
+        String::from_utf8(updated_run.stdout).unwrap(),
+        "r1=49 r2=402\n"
+    );
+
+    // `trit store gc --lock <trit.lock>` prunes obsolete 1.2.0 and preserves active 1.2.1 + 2.0.0.
+    let gc_out = run_trit_in_store(
+        &app_dir,
+        &btvm_exe,
+        &store_dir,
+        &[
+            "store",
+            "gc",
+            "--lock",
+            app_dir.join("trit.lock").to_str().unwrap(),
+        ],
+    );
+    assert!(
+        gc_out.status.success(),
+        "trit store gc failed: {}",
+        String::from_utf8_lossy(&gc_out.stderr)
+    );
+    let gc_text = String::from_utf8(gc_out.stdout).unwrap();
+    assert!(gc_text.contains("-calc-1.2.0"), "{gc_text}");
+    assert!(
+        gc_text.contains("removed 1 entry(s), kept 2 entry(s)"),
+        "{gc_text}"
+    );
+
+    let list_after_gc = run_trit_in_store(&app_dir, &btvm_exe, &store_dir, &["store", "list"]);
+    let list_text = String::from_utf8(list_after_gc.stdout).unwrap();
+    assert!(!list_text.contains("v1.2.0"), "{list_text}");
+    assert!(list_text.contains("v1.2.1"), "{list_text}");
+    assert!(list_text.contains("v2.0.0"), "{list_text}");
+
+    // Tampering with a stored `.dyna` fails `trit store verify`.
+    let bad_store = tmp.0.join("bad_store");
+    let copy_dir = fs::read_dir(&store_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|e| e.file_name().to_string_lossy().ends_with("-calc-1.2.1"))
+        .unwrap();
+    let bad_entry_dir = bad_store.join(copy_dir.file_name());
+    fs::create_dir_all(&bad_entry_dir).unwrap();
+    let mut tampered = fs::read(copy_dir.path().join("calc.dyna")).unwrap();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0xff;
+    fs::write(bad_entry_dir.join("calc.dyna"), tampered).unwrap();
+    let verify_bad = run_trit_in_store(&app_dir, &btvm_exe, &bad_store, &["store", "verify"]);
+    assert!(
+        !verify_bad.status.success(),
+        "tampered store must fail verification"
+    );
 }

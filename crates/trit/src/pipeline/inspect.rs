@@ -1,16 +1,20 @@
 //! Store management and `trit ldd` dynamic dependency inspection helpers.
 
 use std::collections::HashSet;
+use std::env;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use tril::DynaImage;
-use tril::pkg_meta::DynaNeed;
+use tril::pkg_meta::{ContentHash, DynaNeed, PackageMeta, SemVer};
 use tril::tef::TefProgram;
 
+use crate::lockfile::read_lockfile;
+use crate::manifest::{discover_manifest, load_project_context};
 use crate::store::{
-    default_store_dir, ingest_dyna, list_store, resolve_need_across_paths, verify_dyna_bytes,
+    default_store_dir, gc_store, ingest_dyna, list_store, resolve_need_across_paths,
+    verify_dyna_bytes, verify_store,
 };
 
 pub fn cmd_store_path(out: &mut dyn Write) -> Result<i32, String> {
@@ -50,6 +54,79 @@ pub fn cmd_store_add(file: &Path, out: &mut dyn Write) -> Result<i32, String> {
         stored.meta.version,
         stored.store_key,
         stored.path.display()
+    );
+    Ok(0)
+}
+
+pub fn cmd_store_verify(out: &mut dyn Write) -> Result<i32, String> {
+    let root = default_store_dir()?;
+    let entries = verify_store(&root)?;
+    let _ = writeln!(
+        out,
+        "Verified {} store entry(s) in {}",
+        entries.len(),
+        root.display()
+    );
+    Ok(0)
+}
+
+pub fn cmd_store_gc(
+    manifest_paths: &[PathBuf],
+    lock_paths: &[PathBuf],
+    out: &mut dyn Write,
+) -> Result<i32, String> {
+    let mut resolved_locks = Vec::new();
+    for m in manifest_paths {
+        let ctx = load_project_context(m)?;
+        resolved_locks.push(ctx.root_dir.join("trit.lock"));
+    }
+    resolved_locks.extend(lock_paths.iter().cloned());
+    if resolved_locks.is_empty() {
+        let cwd = env::current_dir().map_err(|e| format!("cannot read current dir: {e}"))?;
+        if let Ok(manifest) = discover_manifest(None, &cwd)
+            && let Ok(ctx) = load_project_context(&manifest)
+        {
+            resolved_locks.push(ctx.root_dir.join("trit.lock"));
+        }
+    }
+    if resolved_locks.is_empty() {
+        return Err(
+            "no lockfile found (run inside a project with `trit.lock` or pass `--lock <trit.lock>` / `--manifest-path <trit.toml>`)"
+                .into(),
+        );
+    }
+
+    let mut keep_keys = HashSet::new();
+    for lock_path in resolved_locks {
+        let Some(lock) = read_lockfile(&lock_path)? else {
+            return Err(format!(
+                "lockfile '{}' not found (run `trit build` or `trit update` first)",
+                lock_path.display()
+            ));
+        };
+        for pkg in &lock.packages {
+            if let Some(key) = &pkg.store_key {
+                keep_keys.insert(key.clone());
+            } else if pkg.kind == "dyna"
+                && let Ok(ver) = SemVer::parse(&pkg.version)
+                && let Ok(hash) = ContentHash::from_hex(&pkg.sha256)
+                && !hash.is_zero()
+            {
+                keep_keys.insert(PackageMeta::new(&pkg.name, ver, hash).store_key());
+            }
+        }
+    }
+
+    let root = default_store_dir()?;
+    let (removed, kept) = gc_store(&root, &keep_keys)?;
+    for key in &removed {
+        let _ = writeln!(out, "Removed {key}");
+    }
+    let _ = writeln!(
+        out,
+        "GC complete: removed {} entry(s), kept {} entry(s)",
+        removed.len(),
+        kept
     );
     Ok(0)
 }

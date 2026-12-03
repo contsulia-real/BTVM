@@ -8,7 +8,7 @@ use tril::pkg_meta::{ContentHash, DynaNeed, PackageMeta, sha256};
 use tril::tef::TefProgram;
 use tril::{CompileKind, DynaImage, TlibArchive};
 
-use crate::lockfile::{LockedNeed, LockedPackage, Lockfile, write_lockfile};
+use crate::lockfile::{LockedNeed, LockedPackage, Lockfile, locked_dyna_from_meta, write_lockfile};
 use crate::manifest::{
     GraphBuildReport, LoadedPackage, ProjectContext, TargetKind, build_package_graph_for_entry,
     build_package_graph_with_report, collect_declared_dyna_dirs, find_lib_entry,
@@ -21,15 +21,31 @@ use super::{
     BuiltArtifact, EmitMode, TargetSelector, bin_entry, find_example_entry, render_compile_error,
 };
 
-#[derive(Default)]
 pub(super) struct BuildClosure {
+    pub use_lockfile: bool,
     pub seeds: Vec<StoredDyna>,
     pub extra_needs: Vec<DynaNeed>,
     pub locked: Vec<LockedPackage>,
     pub search_dirs: Vec<PathBuf>,
 }
 
+impl Default for BuildClosure {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
+
 impl BuildClosure {
+    pub(super) fn new(use_lockfile: bool) -> Self {
+        Self {
+            use_lockfile,
+            seeds: Vec::new(),
+            extra_needs: Vec::new(),
+            locked: Vec::new(),
+            search_dirs: Vec::new(),
+        }
+    }
+
     pub(super) fn absorb_report(&mut self, report: GraphBuildReport) {
         self.seeds.extend(report.stored_dynas);
         self.extra_needs.extend(report.root_dyna_needs);
@@ -37,12 +53,10 @@ impl BuildClosure {
     }
 
     pub(super) fn finalize(&self, ctx: &ProjectContext, out_base: &Path) -> Result<(), String> {
+        let mut locked = self.locked.clone();
         if let Ok(store_root) = default_store_dir() {
             let mut dirs = self.search_dirs.clone();
             let view_dir = out_base.join("dyna");
-            if view_dir.is_dir() {
-                dirs.push(view_dir.clone());
-            }
             if out_base.is_dir() {
                 dirs.push(out_base.to_path_buf());
             }
@@ -52,11 +66,32 @@ impl BuildClosure {
                 .filter(|s| s.path.starts_with(&store_root))
                 .cloned()
                 .collect();
+            for stored in &view_entries {
+                let already = locked.iter().any(|p| {
+                    p.store_key.as_deref() == Some(stored.store_key.as_str())
+                        || (p.name == stored.meta.name
+                            && p.sha256 == stored.meta.content_hash.to_hex())
+                });
+                if !already {
+                    let needs = stored
+                        .image
+                        .dyna_needs
+                        .iter()
+                        .map(|n| LockedNeed {
+                            name: n.name.clone(),
+                            version_req: n.version_req.clone(),
+                            sha256: (!n.preferred_hash.is_zero())
+                                .then(|| n.preferred_hash.to_hex()),
+                        })
+                        .collect();
+                    locked.push(locked_dyna_from_meta(&stored.meta, "store", needs));
+                }
+            }
             sync_project_view(&view_dir, &view_entries)?;
         }
         let lock = Lockfile {
             version: 1,
-            packages: self.locked.clone(),
+            packages: locked,
         };
         write_lockfile(&ctx.root_dir.join("trit.lock"), lock)
     }
@@ -68,11 +103,32 @@ pub fn build_context(
     emit: EmitMode,
     out: &mut dyn Write,
 ) -> Result<Option<BuiltArtifact>, String> {
+    build_context_with_options(ctx, sel, emit, true, out)
+}
+
+/// Resolves dependencies ignoring pinned `trit.lock` hashes, rebuilds, updates views, and rewrites `trit.lock`.
+pub fn update_context(ctx: &ProjectContext, out: &mut dyn Write) -> Result<(), String> {
+    build_context_with_options(ctx, &TargetSelector::Default, EmitMode::Tef, false, out)?;
+    let _ = writeln!(
+        out,
+        "   Updated lockfile {}",
+        ctx.root_dir.join("trit.lock").display()
+    );
+    Ok(())
+}
+
+pub fn build_context_with_options(
+    ctx: &ProjectContext,
+    sel: &TargetSelector,
+    emit: EmitMode,
+    use_lockfile: bool,
+    out: &mut dyn Write,
+) -> Result<Option<BuiltArtifact>, String> {
     let out_base = ctx.target_dir.join("tril");
     fs::create_dir_all(&out_base)
         .map_err(|e| format!("failed to create '{}': {e}", out_base.display()))?;
 
-    let mut acc = BuildClosure::default();
+    let mut acc = BuildClosure::new(use_lockfile);
     let mut last_artifact = None;
     for pkg in &ctx.packages {
         for d in collect_declared_dyna_dirs(pkg, false) {
@@ -220,7 +276,7 @@ pub(super) fn build_lib_or_dyna_entry(
         false,
         false,
         Some(out_dir),
-        Some(&ctx.root_dir),
+        acc.use_lockfile.then_some(ctx.root_dir.as_path()),
     )?;
     acc.absorb_report(report);
     let meta = PackageMeta::new(&pkg.pkg_name, pkg.semver, ContentHash::ZERO);
@@ -309,7 +365,7 @@ fn build_entry(
         true,
         false,
         Some(&emit_view_base),
-        Some(&ctx.root_dir),
+        acc.use_lockfile.then_some(ctx.root_dir.as_path()),
     )?;
     acc.absorb_report(report);
     match emit {

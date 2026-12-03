@@ -16,8 +16,8 @@ use crate::manifest::{
     LoadedPackage, ProjectContext, TargetKind, build_package_graph_for_entry,
     build_package_graph_with_report, collect_declared_dyna_dirs, find_lib_entry,
 };
-pub use build::build_context;
 use build::{BuildClosure, build_lib_or_dyna_entry};
+pub use build::{build_context, update_context};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EmitMode {

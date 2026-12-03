@@ -275,7 +275,7 @@ fn help_version_symbols_trace_and_max_steps_work() {
         "{err}"
     );
 
-    // Symbolicated fault reporting
+    // Symbolicated fault reporting + full ATI v1 multi-frame stack backtrace
     let fault_tef = directory.0.join("fault.tef");
     let fault_map = directory.0.join("fault.map");
     let (f_bytes, f_map) = tasm::assemble_to_bytes_with_map(
@@ -295,6 +295,56 @@ fn help_version_symbols_trace_and_max_steps_work() {
         out.contains("Fault=SoftwareTrap at PC=0 (__fn_fail @ err.tril:42) trap code=-5"),
         "{out}"
     );
+    assert!(
+        out.contains("Backtrace:\n  #0: PC=0 (__fn_fail @ err.tril:42)"),
+        "{out}"
+    );
+
+    // Multi-level ATI v1 stack backtrace via tril (`main -> outer -> inner -> boom`)
+    let bt_tef = directory.0.join("bt.tef");
+    let bt_map = directory.0.join("bt.map");
+    let (bt_bytes, bt_sym) = tril::compile_to_tef_bytes_with_map(
+        r#"
+func boom() -> i27 {
+    unsafe { asm { TRAP -9 } }
+    return 0
+}
+
+func inner() -> i27 {
+    return boom() + 1
+}
+
+func outer() -> i27 {
+    return inner() + 2
+}
+
+func main() -> i27 {
+    return outer()
+}
+"#,
+    )
+    .unwrap();
+    fs::write(&bt_tef, bt_bytes).unwrap();
+    fs::write(&bt_map, bt_sym).unwrap();
+    let (bt_status, bt_out, bt_err) = invoke([
+        "run".as_ref(),
+        bt_tef.as_os_str(),
+        "--symbols".as_ref(),
+        bt_map.as_os_str(),
+    ]);
+    assert_eq!(bt_status, 1);
+    assert!(bt_out.is_empty(), "guest stdout must stay empty: {bt_out}");
+    assert!(
+        bt_err.contains("Fault=SoftwareTrap at PC="),
+        "expected fault on stderr: {bt_err}"
+    );
+    assert!(bt_err.contains("Backtrace:"), "{bt_err}");
+    assert!(bt_err.contains("#0: PC="), "{bt_err}");
+    assert!(bt_err.contains("__fn_boom @ <entry>:"), "{bt_err}");
+    assert!(bt_err.contains("__fn_inner+"), "{bt_err}");
+    assert!(bt_err.contains("__fn_outer+"), "{bt_err}");
+    assert!(bt_err.contains("__fn_main+"), "{bt_err}");
+    assert!(bt_err.contains("__start+"), "{bt_err}");
 }
 
 #[test]
