@@ -191,6 +191,8 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     return_type: sig.return_type,
                     locals: nested.locals,
                     body,
+                    extern_link: None,
+                    mod_id: Some(ModuleId(self.scope.mod_id)),
                     span: decl.span,
                     source_file: self
                         .checker

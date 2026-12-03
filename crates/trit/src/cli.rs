@@ -1,24 +1,31 @@
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::manifest::{discover_manifest, load_project_context};
+use crate::pipeline::inspect::{cmd_ldd, cmd_store_add, cmd_store_list, cmd_store_path};
 use crate::pipeline::{
-    EmitMode, RunOptions, TargetSelector, build_context, check_context, run_context,
-    scaffold_project, test_context,
+    EmitMode, RunOptions, TargetSelector, build_context, check_context, run_context, test_context,
 };
+use crate::templates::{create_from_template, list_templates};
 
 const VERSION: &str = concat!("trit ", env!("CARGO_PKG_VERSION"), "\n");
 
 const HELP: &str = "\
 Usage:
-  trit new <dir> [--lib | --bin] [--name <pkg>]
-  trit init [--lib | --bin] [--name <pkg>]
-  trit check [--manifest-path <path>] [--lib | --bin | --example <name>]
-  trit build [--manifest-path <path>] [--lib | --bin | --example <name>] [--emit=tef|mir|tasm]
-  trit run [--manifest-path <path>] [--example <name>] [--schedule <round-robin|parallel>] [--profile] [--trace] [--trace-limit <N>] [--max-steps <N>] [--dir <path>]... [--ro-dir <path>]... [-- <args>...]
-  trit test [<filter>] [--manifest-path <path>] [--schedule <round-robin|parallel>] [--max-steps <N>] [--dir <path>]... [--ro-dir <path>]...
+  trit new <dir> [--template <name> | -t <name>] [--lib | --bin | --dyna] [--name <pkg>]
+  trit init [--template <name> | -t <name>] [--lib | --bin | --dyna] [--name <pkg>]
+  trit template list
+  trit template new <template> <dir> [--name <pkg>]
+  trit store path
+  trit store list
+  trit store add <file.dyna>
+  trit ldd <file.tef|file.dyna> [--store <dir>]... [--dyna-dir <dir>]...
+  trit check [--manifest-path <path>] [--lib | --bin | --dyna | --example <name>]
+  trit build [--manifest-path <path>] [--lib | --bin | --dyna | --example <name>] [--emit=tef|mir|tasm]
+  trit run [--manifest-path <path>] [--example <name>] [--schedule <round-robin|parallel>] [--profile] [--trace] [--trace-limit <N>] [--max-steps <N>] [--dir <path>]... [--ro-dir <path>]... [--store <dir>]... [--dyna-dir <path>]... [-- <args>...]
+  trit test [<filter>] [--manifest-path <path>] [--schedule <round-robin|parallel>] [--max-steps <N>] [--dir <path>]... [--ro-dir <path>]... [--store <dir>]... [--dyna-dir <path>]...
   trit --help | -h
   trit --version | -V
 ";
@@ -45,7 +52,7 @@ fn parse_positive_usize(arg: &OsStr, flag: &str) -> Result<usize, String> {
 
 fn set_target(slot: &mut TargetSelector, next: TargetSelector) -> Result<(), String> {
     if *slot != TargetSelector::Default {
-        return Err("conflicting target selectors (--lib / --bin / --example)".into());
+        return Err("conflicting target selectors (--lib / --bin / --dyna / --example)".into());
     }
     *slot = next;
     Ok(())
@@ -113,6 +120,9 @@ where
         Some("--version" | "-V") => Ok(i32::from(out.write_all(VERSION.as_bytes()).is_err())),
         Some("new") => handle_scaffold(rest, true, out),
         Some("init") => handle_scaffold(rest, false, out),
+        Some("template") => handle_template(rest, out),
+        Some("store") => handle_store(rest, out),
+        Some("ldd") => handle_ldd(rest, out),
         Some("check") => handle_check_or_build(rest, false, out, err),
         Some("build") => handle_check_or_build(rest, true, out, err),
         Some("run") => handle_run(rest, out, err, live_stdio),
@@ -141,62 +151,160 @@ fn handle_scaffold(
         return Ok(i32::from(out.write_all(VERSION.as_bytes()).is_err()));
     }
     let mut dir: Option<PathBuf> = None;
-    let mut is_lib: Option<bool> = None;
+    let mut kind_tmpl: Option<&'static str> = None;
+    let mut explicit_tmpl: Option<String> = None;
     let mut pkg_name: Option<String> = None;
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
-        match arg.to_str() {
-            Some("--lib") => {
-                if is_lib == Some(false) {
-                    return Err(usage_err("cannot pass both --lib and --bin"));
-                }
-                is_lib = Some(true);
+        let s = arg.to_str();
+        if s == Some("--lib") {
+            if kind_tmpl.is_some() {
+                return Err(usage_err("conflicting --lib / --bin / --dyna flags"));
             }
-            Some("--bin") => {
-                if is_lib == Some(true) {
-                    return Err(usage_err("cannot pass both --lib and --bin"));
-                }
-                is_lib = Some(false);
+            kind_tmpl = Some("lib");
+        } else if s == Some("--bin") {
+            if kind_tmpl.is_some() {
+                return Err(usage_err("conflicting --lib / --bin / --dyna flags"));
             }
-            Some("--name") => {
-                let val = it
-                    .next()
-                    .filter(|p| !looks_like_option(p))
-                    .ok_or_else(|| usage_err("--name requires a package name"))?;
-                let utf8 = val
-                    .into_string()
-                    .map_err(|_| usage_err("--name must be valid UTF-8"))?;
-                pkg_name = Some(utf8);
+            kind_tmpl = Some("bin");
+        } else if s == Some("--dyna") {
+            if kind_tmpl.is_some() {
+                return Err(usage_err("conflicting --lib / --bin / --dyna flags"));
             }
-            _ if looks_like_option(&arg) => {
-                return Err(usage_err(format!(
-                    "unknown option '{}'",
-                    arg.to_string_lossy()
-                )));
+            kind_tmpl = Some("dyna");
+        } else if s == Some("--template") || s == Some("-t") {
+            let val = it
+                .next()
+                .filter(|p| !looks_like_option(p))
+                .ok_or_else(|| usage_err("--template requires a template name"))?;
+            let utf8 = val
+                .into_string()
+                .map_err(|_| usage_err("--template must be valid UTF-8"))?;
+            explicit_tmpl = Some(utf8);
+        } else if let Some(val) = s.and_then(|v| v.strip_prefix("--template=")) {
+            if val.is_empty() {
+                return Err(usage_err("--template= requires a template name"));
             }
-            _ if create_dir && dir.is_none() => dir = Some(PathBuf::from(arg)),
-            _ => {
-                return Err(usage_err(format!(
-                    "unexpected argument '{}'",
-                    arg.to_string_lossy()
-                )));
-            }
+            explicit_tmpl = Some(val.to_string());
+        } else if s == Some("--name") {
+            let val = it
+                .next()
+                .filter(|p| !looks_like_option(p))
+                .ok_or_else(|| usage_err("--name requires a package name"))?;
+            let utf8 = val
+                .into_string()
+                .map_err(|_| usage_err("--name must be valid UTF-8"))?;
+            pkg_name = Some(utf8);
+        } else if looks_like_option(&arg) {
+            return Err(usage_err(format!(
+                "unknown option '{}'",
+                arg.to_string_lossy()
+            )));
+        } else if create_dir && dir.is_none() {
+            dir = Some(PathBuf::from(arg));
+        } else {
+            return Err(usage_err(format!(
+                "unexpected argument '{}'",
+                arg.to_string_lossy()
+            )));
         }
     }
+    if explicit_tmpl.is_some() && kind_tmpl.is_some() {
+        return Err(usage_err(
+            "cannot combine `--template` with `--lib`, `--bin`, or `--dyna`",
+        ));
+    }
+    let tmpl = explicit_tmpl.as_deref().or(kind_tmpl).unwrap_or("bin");
     let target_dir = if create_dir {
         dir.ok_or_else(|| usage_err("`trit new` requires <dir>"))?
     } else {
         env::current_dir().map_err(|e| runtime_err(format!("cannot read current dir: {e}")))?
     };
-    let is_lib = is_lib.unwrap_or(false);
-    scaffold_project(&target_dir, pkg_name.as_deref(), is_lib, create_dir).map_err(runtime_err)?;
+    create_from_template(tmpl, &target_dir, pkg_name.as_deref(), create_dir)
+        .map_err(runtime_err)?;
     let _ = writeln!(
         out,
-        "   Created {} package at '{}'",
-        if is_lib { "library" } else { "binary" },
+        "   Created '{}' project at '{}'",
+        tmpl,
         target_dir.display()
     );
     Ok(0)
+}
+
+fn handle_template(args: Vec<OsString>, out: &mut dyn Write) -> Result<i32, CliErr> {
+    if has_top_flag(&args, "--help", "-h") {
+        return Ok(i32::from(out.write_all(HELP.as_bytes()).is_err()));
+    }
+    let mut it = args.into_iter();
+    let Some(sub) = it.next() else {
+        return Err(usage_err("`trit template` requires `list` or `new`"));
+    };
+    match sub.to_str() {
+        Some("list") => {
+            if let Some(extra) = it.next() {
+                return Err(usage_err(format!(
+                    "unexpected argument '{}'",
+                    extra.to_string_lossy()
+                )));
+            }
+            let _ = writeln!(out, "Available Tril templates:");
+            for info in list_templates() {
+                let _ = writeln!(out, "  {:<12} {}", info.name, info.description);
+            }
+            Ok(0)
+        }
+        Some("new") => {
+            let tmpl = it
+                .next()
+                .filter(|p| !looks_like_option(p))
+                .and_then(|s| s.into_string().ok())
+                .ok_or_else(|| usage_err("`trit template new` requires <template> <dir>"))?;
+            let mut dir: Option<PathBuf> = None;
+            let mut pkg_name: Option<String> = None;
+            while let Some(arg) = it.next() {
+                match arg.to_str() {
+                    Some("--name") => {
+                        let val = it
+                            .next()
+                            .filter(|p| !looks_like_option(p))
+                            .ok_or_else(|| usage_err("--name requires a package name"))?;
+                        pkg_name = Some(
+                            val.into_string()
+                                .map_err(|_| usage_err("--name must be valid UTF-8"))?,
+                        );
+                    }
+                    _ if looks_like_option(&arg) => {
+                        return Err(usage_err(format!(
+                            "unknown option '{}'",
+                            arg.to_string_lossy()
+                        )));
+                    }
+                    _ if dir.is_none() => dir = Some(PathBuf::from(arg)),
+                    _ => {
+                        return Err(usage_err(format!(
+                            "unexpected argument '{}'",
+                            arg.to_string_lossy()
+                        )));
+                    }
+                }
+            }
+            let target_dir =
+                dir.ok_or_else(|| usage_err("`trit template new` requires <template> <dir>"))?;
+            create_from_template(&tmpl, &target_dir, pkg_name.as_deref(), true)
+                .map_err(runtime_err)?;
+            let _ = writeln!(
+                out,
+                "   Created '{}' project at '{}'",
+                tmpl,
+                target_dir.display()
+            );
+            Ok(0)
+        }
+        _ => Err(usage_err(format!(
+            "unknown template subcommand '{}' (expected `list` or `new`)",
+            sub.to_string_lossy()
+        ))),
+    }
 }
 
 fn handle_check_or_build(
@@ -226,6 +334,7 @@ fn handle_check_or_build(
             }
             Some("--lib") => set_target(&mut sel, TargetSelector::Lib).map_err(usage_err)?,
             Some("--bin") => set_target(&mut sel, TargetSelector::Bin).map_err(usage_err)?,
+            Some("--dyna") => set_target(&mut sel, TargetSelector::Dyna).map_err(usage_err)?,
             Some("--example") => {
                 let name = it
                     .next()
@@ -345,6 +454,20 @@ fn handle_run(
                     .ok_or_else(|| usage_err("--ro-dir requires a directory path"))?;
                 opts.dirs.push((PathBuf::from(p), true));
             }
+            Some("--dyna-dir") => {
+                let p = it
+                    .next()
+                    .filter(|p| !looks_like_option(p))
+                    .ok_or_else(|| usage_err("--dyna-dir requires a directory path"))?;
+                opts.dyna_dirs.push(PathBuf::from(p));
+            }
+            Some("--store") => {
+                let p = it
+                    .next()
+                    .filter(|p| !looks_like_option(p))
+                    .ok_or_else(|| usage_err("--store requires a directory path"))?;
+                opts.stores.push(PathBuf::from(p));
+            }
             Some("--release") => {}
             _ if looks_like_option(&arg) => {
                 return Err(usage_err(format!(
@@ -419,6 +542,20 @@ fn handle_test(
                     .ok_or_else(|| usage_err("--ro-dir requires a directory path"))?;
                 opts.dirs.push((PathBuf::from(p), true));
             }
+            Some("--dyna-dir") => {
+                let p = it
+                    .next()
+                    .filter(|p| !looks_like_option(p))
+                    .ok_or_else(|| usage_err("--dyna-dir requires a directory path"))?;
+                opts.dyna_dirs.push(PathBuf::from(p));
+            }
+            Some("--store") => {
+                let p = it
+                    .next()
+                    .filter(|p| !looks_like_option(p))
+                    .ok_or_else(|| usage_err("--store requires a directory path"))?;
+                opts.stores.push(PathBuf::from(p));
+            }
             _ if looks_like_option(&arg) => {
                 return Err(usage_err(format!(
                     "unknown option '{}'",
@@ -439,4 +576,95 @@ fn handle_test(
     let manifest = discover_manifest(manifest_path.as_deref(), &cwd).map_err(runtime_err)?;
     let ctx = load_project_context(&manifest).map_err(runtime_err)?;
     test_context(&ctx, filter.as_deref(), &opts, out, err).map_err(runtime_err)
+}
+
+fn handle_store(args: Vec<OsString>, out: &mut dyn Write) -> Result<i32, CliErr> {
+    if has_top_flag(&args, "--help", "-h") {
+        return Ok(i32::from(out.write_all(HELP.as_bytes()).is_err()));
+    }
+    let mut it = args.into_iter();
+    let Some(sub) = it.next() else {
+        return Err(usage_err("store requires a subcommand (path | list | add)"));
+    };
+    match sub.to_str() {
+        Some("path") => {
+            if let Some(extra) = it.next() {
+                return Err(usage_err(format!(
+                    "unexpected argument '{}'",
+                    extra.to_string_lossy()
+                )));
+            }
+            cmd_store_path(out).map_err(runtime_err)
+        }
+        Some("list") => {
+            if let Some(extra) = it.next() {
+                return Err(usage_err(format!(
+                    "unexpected argument '{}'",
+                    extra.to_string_lossy()
+                )));
+            }
+            cmd_store_list(out).map_err(runtime_err)
+        }
+        Some("add") => {
+            let Some(file) = it.next().filter(|p| !looks_like_option(p)) else {
+                return Err(usage_err("store add requires <file.dyna>"));
+            };
+            if let Some(extra) = it.next() {
+                return Err(usage_err(format!(
+                    "unexpected argument '{}'",
+                    extra.to_string_lossy()
+                )));
+            }
+            cmd_store_add(Path::new(&file), out).map_err(runtime_err)
+        }
+        _ => Err(usage_err(format!(
+            "unknown store subcommand '{}'",
+            sub.to_string_lossy()
+        ))),
+    }
+}
+
+fn handle_ldd(args: Vec<OsString>, out: &mut dyn Write) -> Result<i32, CliErr> {
+    if has_top_flag(&args, "--help", "-h") {
+        return Ok(i32::from(out.write_all(HELP.as_bytes()).is_err()));
+    }
+    let mut input: Option<PathBuf> = None;
+    let mut stores = Vec::new();
+    let mut dyna_dirs = Vec::new();
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        match arg.to_str() {
+            Some("--store") => {
+                let p = it
+                    .next()
+                    .filter(|p| !looks_like_option(p))
+                    .ok_or_else(|| usage_err("--store requires a directory path"))?;
+                stores.push(PathBuf::from(p));
+            }
+            Some("--dyna-dir") => {
+                let p = it
+                    .next()
+                    .filter(|p| !looks_like_option(p))
+                    .ok_or_else(|| usage_err("--dyna-dir requires a directory path"))?;
+                dyna_dirs.push(PathBuf::from(p));
+            }
+            _ if looks_like_option(&arg) => {
+                return Err(usage_err(format!(
+                    "unknown option '{}'",
+                    arg.to_string_lossy()
+                )));
+            }
+            _ if input.is_none() => input = Some(PathBuf::from(arg)),
+            _ => {
+                return Err(usage_err(format!(
+                    "unexpected argument '{}'",
+                    arg.to_string_lossy()
+                )));
+            }
+        }
+    }
+    let Some(file) = input else {
+        return Err(usage_err("ldd requires <file.tef|file.dyna>"));
+    };
+    cmd_ldd(&file, &stores, &dyna_dirs, out).map_err(runtime_err)
 }

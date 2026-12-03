@@ -93,9 +93,23 @@ impl Parser {
             (None, segs.pop().unwrap(), trailing)
         };
         let (self_param, params, return_type) = self.parse_signature_tail()?;
-        self.skip_newlines();
-        let body = self.parse_block()?;
-        let span = start_span.merge(body.span);
+        let (body, extern_link, span) =
+            if let Some((link, ext_span)) = self.try_parse_extern_link()? {
+                let end_span = start_span.merge(ext_span);
+                (
+                    Block {
+                        stmts: Vec::new(),
+                        span: ext_span,
+                    },
+                    Some(link),
+                    end_span,
+                )
+            } else {
+                self.skip_newlines();
+                let body = self.parse_block()?;
+                let span = start_span.merge(body.span);
+                (body, None, span)
+            };
         Ok(FuncDecl {
             is_pub,
             generics,
@@ -105,8 +119,67 @@ impl Parser {
             params,
             return_type,
             body,
+            extern_link,
             span,
         })
+    }
+
+    fn try_parse_extern_link(&mut self) -> Result<Option<(ExternLink, Span)>, CompileError> {
+        if !self.allow_tlib_extern
+            || !matches!(&self.peek().kind, TokenKind::Ident(s) if s == "extern")
+        {
+            return Ok(None);
+        }
+        self.advance();
+        let is_dyna = matches!(&self.peek().kind, TokenKind::Ident(s) if s == "dyna");
+        if is_dyna {
+            self.advance();
+        }
+        let sym_tok = self.advance();
+        let symbol = match sym_tok.kind {
+            TokenKind::StringLit(s) => s,
+            _ => {
+                return Err(CompileError::new(
+                    sym_tok.span,
+                    "expected extern symbol string literal",
+                ));
+            }
+        };
+        let neg = if self.peek().kind == TokenKind::Minus {
+            self.advance();
+            true
+        } else {
+            false
+        };
+        let fp_tok = self.advance();
+        let (raw, fp_span) = match fp_tok.kind {
+            TokenKind::IntLit(raw) => (raw, fp_tok.span),
+            _ => {
+                return Err(CompileError::new(
+                    fp_tok.span,
+                    "expected signed integer ABI fingerprint after extern symbol",
+                ));
+            }
+        };
+        let digits = raw.replace('_', "");
+        let parsed: i64 = if neg {
+            format!("-{digits}").parse()
+        } else {
+            digits.parse()
+        }
+        .map_err(|_| CompileError::new(fp_span, "invalid integer ABI fingerprint"))?;
+        Ok(Some((
+            ExternLink {
+                dyna_dep: is_dyna.then(|| crate::ast::DynaDepRef {
+                    name: String::new(),
+                    version_req: String::new(),
+                    preferred_hash: btvm::pkg_meta::ContentHash::ZERO,
+                }),
+                symbol,
+                abi_fingerprint: parsed,
+            },
+            fp_span,
+        )))
     }
 
     pub(in crate::parser) fn parse_signature_tail(
@@ -371,6 +444,16 @@ impl Parser {
         } else {
             None
         };
+        let extern_link = if init.is_none() {
+            if let Some((link, ext_span)) = self.try_parse_extern_link()? {
+                end_span = ext_span;
+                Some(link)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let start = pub_span.or(kw_span).unwrap_or(name_span);
         Ok(BindingStmt {
             is_pub,
@@ -378,6 +461,7 @@ impl Parser {
             name,
             ty,
             init,
+            extern_link,
             span: start.merge(end_span),
         })
     }

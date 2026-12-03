@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 
 use crate::assembler::{assemble_to_bytes, assemble_to_bytes_with_map};
 use crate::disassembler::disassemble_bytes;
-use btvm::tef::{TEF_VERSION, TefProgram};
+use crate::tlib::TlibArchive;
+use btvm::dyna::{DYNA_VERSION, DynaImage};
+use btvm::pkg_meta::{DynaImport, DynaNeed, PackageMeta};
+use btvm::tef::TefProgram;
 
 const VERSION: &str = concat!("tasm ", env!("CARGO_PKG_VERSION"), "\n");
 
@@ -17,7 +20,7 @@ Usage:
   tasm <input.tasm> -o <output.tef> [--emit-map <output.map>]
   tasm -d <input.tef> -o <output.tasm>
   tasm --disassemble <input.tef> -o <output.tasm>
-  tasm --inspect <input.tef>
+  tasm --inspect <input.tef|input.tlib|input.dyna>
   tasm --help | -h
   tasm --version | -V
 ";
@@ -175,9 +178,96 @@ fn execute(options: Options, out: &mut dyn Write) -> Result<(), Box<dyn Error>> 
         Mode::Inspect => {
             let bytes =
                 fs::read(&options.input).map_err(|e| file_error("read", &options.input, e))?;
+            if DynaImage::is_dyna_bytes(&bytes) {
+                let image = DynaImage::from_bytes(&bytes)?;
+                writeln!(out, "DYNA v{DYNA_VERSION}")?;
+                writeln!(out, "File size: {} bytes", bytes.len())?;
+                write_pkg_meta(out, &image.meta)?;
+                writeln!(out, "Segments: {}", image.segments.len())?;
+                for (idx, seg) in image.segments.iter().enumerate() {
+                    writeln!(
+                        out,
+                        "  [{idx}] rel_addr={} size={} init={} perms={}{}{}",
+                        seg.rel_addr,
+                        seg.memory_size,
+                        seg.data.len(),
+                        if seg.perms.read { 'r' } else { '-' },
+                        if seg.perms.write { 'w' } else { '-' },
+                        if seg.perms.exec { 'x' } else { '-' },
+                    )?;
+                }
+                writeln!(out, "Exports: {}", image.exports.len())?;
+                for exp in &image.exports {
+                    writeln!(
+                        out,
+                        "  {} seg={} off={} abi={}",
+                        exp.name, exp.seg_idx, exp.offset, exp.abi_fingerprint
+                    )?;
+                }
+                write_dyna_tables(out, &image.dyna_needs, &image.dyna_imports)?;
+                writeln!(out, "Relocs: {}", image.relocs.len())?;
+                writeln!(out, "Stubs: {}", image.stubs.len())?;
+                writeln!(
+                    out,
+                    "Hooks: init={} fini={}",
+                    image.init.is_some(),
+                    image.fini.is_some()
+                )?;
+                return Ok(());
+            }
+            if TlibArchive::is_tlib_bytes(&bytes) {
+                let archive = TlibArchive::from_bytes(&bytes)?;
+                writeln!(out, "TLIB v{}", archive.format_version())?;
+                writeln!(out, "File size: {} bytes", bytes.len())?;
+                write_pkg_meta(out, &archive.meta)?;
+                writeln!(out, "Sections: {}", archive.sections.len())?;
+                for (idx, sec) in archive.sections.iter().enumerate() {
+                    writeln!(
+                        out,
+                        "  [{idx}] name={} kind={} size={} init={}",
+                        sec.name,
+                        sec.kind.tag_str(),
+                        sec.memory_size,
+                        sec.data.len()
+                    )?;
+                }
+                writeln!(out, "Exports: {}", archive.exports.len())?;
+                for exp in &archive.exports {
+                    writeln!(
+                        out,
+                        "  {} sec={} off={} abi={}",
+                        exp.name, exp.section, exp.offset, exp.abi_fingerprint
+                    )?;
+                }
+                writeln!(out, "Imports: {}", archive.imports.len())?;
+                writeln!(out, "Dynamic Needs: {}", archive.dyna_needs.len())?;
+                for (idx, need) in archive.dyna_needs.iter().enumerate() {
+                    writeln!(
+                        out,
+                        "  [{idx}] {} {} [{}]",
+                        need.name,
+                        need.version_req,
+                        need.preferred_hash.short_hex()
+                    )?;
+                }
+                writeln!(out, "Dynamic Imports: {}", archive.dyna_imports.len())?;
+                for imp in &archive.dyna_imports {
+                    writeln!(
+                        out,
+                        "  {} (need={} abi={} sec={} off={})",
+                        imp.symbol, imp.need_idx, imp.abi_fingerprint, imp.section, imp.offset
+                    )?;
+                }
+                writeln!(out, "Relocs: {}", archive.relocs.len())?;
+                writeln!(out, "Stubs: {}", archive.stubs.len())?;
+                return Ok(());
+            }
             let program = TefProgram::from_bytes(&bytes)?;
-            writeln!(out, "TEF v{TEF_VERSION}")?;
+            writeln!(out, "TEF v{}", program.format_version())?;
             writeln!(out, "File size: {} bytes", bytes.len())?;
+            if let Some(meta) = &program.meta {
+                write_pkg_meta(out, meta)?;
+            }
             writeln!(out, "Entry PC: {}", program.entry)?;
             writeln!(out, "Segments: {}", program.segments.len())?;
             for (idx, seg) in program.segments.iter().enumerate() {
@@ -192,7 +282,44 @@ fn execute(options: Options, out: &mut dyn Write) -> Result<(), Box<dyn Error>> 
                     if seg.perms.exec { 'x' } else { '-' },
                 )?;
             }
+            write_dyna_tables(out, &program.dyna_needs, &program.dyna_imports)?;
         }
+    }
+    Ok(())
+}
+
+fn write_pkg_meta(out: &mut (impl Write + ?Sized), meta: &PackageMeta) -> io::Result<()> {
+    writeln!(
+        out,
+        "Package: {} v{} (sha256:{})",
+        meta.name,
+        meta.version,
+        meta.content_hash.short_hex()
+    )
+}
+
+fn write_dyna_tables(
+    out: &mut (impl Write + ?Sized),
+    needs: &[DynaNeed],
+    imports: &[DynaImport],
+) -> io::Result<()> {
+    writeln!(out, "Dynamic Needs: {}", needs.len())?;
+    for (idx, need) in needs.iter().enumerate() {
+        writeln!(
+            out,
+            "  [{idx}] {} {} [{}]",
+            need.name,
+            need.version_req,
+            need.preferred_hash.short_hex()
+        )?;
+    }
+    writeln!(out, "Dynamic Imports: {}", imports.len())?;
+    for imp in imports {
+        writeln!(
+            out,
+            "  {} (need={} abi={} seg={} off={})",
+            imp.symbol, imp.need_idx, imp.abi_fingerprint, imp.slot_seg_idx, imp.slot_offset
+        )?;
     }
     Ok(())
 }

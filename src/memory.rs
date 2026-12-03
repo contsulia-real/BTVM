@@ -265,6 +265,15 @@ impl Memory {
         self.regions.truncate(write);
     }
 
+    pub(crate) fn find_any_gap(&self, len: i64) -> Result<i64, SysError> {
+        if len < 1 || i128::from(len) > i128::from(H) * 2 {
+            return Err(SysError::Enomem);
+        }
+        self.find_gap(DYNAMIC_MAP_BASE, H + 1, len)
+            .or_else(|| self.find_gap(-H + 1, H + 1, len))
+            .ok_or(SysError::Enomem)
+    }
+
     /// Dynamically maps a new zero-initialized sparse region (`SYS_MEM_MAP`).
     pub fn map_region(
         &mut self,

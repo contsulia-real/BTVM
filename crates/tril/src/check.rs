@@ -39,6 +39,7 @@ use expr::{extract_ast_path, extract_const_vec_index, parse_bt_digits, stmt_span
 pub enum CompileKind {
     Bin,
     Lib,
+    Dyna,
 }
 
 use global_borrows::verify_global_borrow_exclusivity;
@@ -417,6 +418,7 @@ pub fn check_program(program: &Program) -> Result<TypedProgram, CompileError> {
         }],
         topo_order: vec![ModuleId(0)],
         entry_id: ModuleId(0),
+        tlib_archives: Vec::new(),
     };
     check_loaded_graph(&graph)
 }

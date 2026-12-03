@@ -4,10 +4,15 @@ use std::collections::HashSet;
 
 use btvm::core::{H, Trit, Width, encode_balanced_i64};
 use btvm::memory::Permissions;
+use btvm::pkg_meta::{DynaImport, DynaNeed, PackageMeta};
 use btvm::tef::{TefError, TefProgram, TefSegment};
 
-mod expr;
-mod operand;
+use crate::directives::{
+    parse_dyna_import_directive, parse_dyna_need_directive, parse_meta_directive,
+};
+
+pub(crate) mod expr;
+pub(crate) mod operand;
 #[cfg(test)]
 mod tests;
 
@@ -150,6 +155,9 @@ struct Layout<'a> {
     names: HashSet<&'a str>,
     segments: Vec<Segment<'a>>,
     entry: Option<(usize, Expr<'a>)>,
+    meta: Option<PackageMeta>,
+    dyna_needs: Vec<DynaNeed>,
+    pending_dyna_imports: Vec<(usize, u32, String, i64, Expr<'a>)>,
     exec_labels: Vec<(i64, String)>,
     source_lines: Vec<(i64, String, u32)>,
     current_file: Option<String>,
@@ -193,6 +201,27 @@ impl<'a> Layout<'a> {
                     return Err(".entry may only be declared once".into());
                 }
                 self.entry = Some((line, Expr::parse(args, &self.symbols)?));
+            }
+            ".meta" => {
+                if self.meta.is_some() {
+                    return Err(".meta may only be declared once".into());
+                }
+                self.meta = Some(parse_meta_directive(args)?);
+            }
+            ".dyna_need" => {
+                self.dyna_needs.push(parse_dyna_need_directive(args)?);
+            }
+            ".dyna_import" => {
+                let (need_idx, symbol, abi_fingerprint, slot_expr_str) =
+                    parse_dyna_import_directive(args)?;
+                let slot_expr = Expr::parse(slot_expr_str, &self.symbols)?;
+                self.pending_dyna_imports.push((
+                    line,
+                    need_idx,
+                    symbol,
+                    abi_fingerprint,
+                    slot_expr,
+                ));
             }
             ".segment" => {
                 let args = arguments(args, 3)?;
@@ -347,18 +376,67 @@ impl<'a> Layout<'a> {
                 .and_then(|v| fit(v, Width::W27)),
             entry_line,
         )?;
+        let segments: Vec<TefSegment> = self
+            .segments
+            .iter()
+            .map(|segment| TefSegment {
+                address: segment.address,
+                memory_size: segment.size,
+                perms: segment.perms,
+                data: Vec::new(),
+            })
+            .collect();
+        let mut dyna_imports = Vec::with_capacity(self.pending_dyna_imports.len());
+        for (imp_line, need_idx, symbol, abi_fingerprint, slot_expr) in self.pending_dyna_imports {
+            if need_idx as usize >= self.dyna_needs.len() {
+                return Err(AsmError {
+                    line: imp_line,
+                    message: format!(
+                        ".dyna_import need_idx {need_idx} out of range ({} needs declared)",
+                        self.dyna_needs.len()
+                    ),
+                });
+            }
+            let slot_addr = on_line(
+                slot_expr
+                    .value(&self.symbols, &equs)
+                    .and_then(|v| fit(v, Width::W27)),
+                imp_line,
+            )?;
+            let Some((slot_seg_idx, seg)) = segments.iter().enumerate().find(|(_, seg)| {
+                seg.address <= slot_addr
+                    && i128::from(slot_addr) + 27
+                        <= i128::from(seg.address) + i128::from(seg.memory_size)
+            }) else {
+                return Err(AsmError {
+                    line: imp_line,
+                    message: format!(
+                        ".dyna_import '{symbol}' slot address {slot_addr} is outside all segments"
+                    ),
+                });
+            };
+            if !seg.perms.write {
+                return Err(AsmError {
+                    line: imp_line,
+                    message: format!(
+                        ".dyna_import '{symbol}' slot at {slot_addr} must reside in an RW segment"
+                    ),
+                });
+            }
+            dyna_imports.push(DynaImport {
+                need_idx,
+                symbol,
+                abi_fingerprint,
+                slot_seg_idx: slot_seg_idx as u32,
+                slot_offset: slot_addr - seg.address,
+            });
+        }
         let mut program = TefProgram {
             entry,
-            segments: self
-                .segments
-                .iter()
-                .map(|segment| TefSegment {
-                    address: segment.address,
-                    memory_size: segment.size,
-                    perms: segment.perms,
-                    data: Vec::new(),
-                })
-                .collect(),
+            segments,
+            meta: self.meta,
+            dyna_needs: self.dyna_needs,
+            dyna_imports,
         };
         // Validate the layout before allocating initialized data, especially .zero.
         program.validate().map_err(|error| {

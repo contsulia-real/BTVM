@@ -4,6 +4,8 @@ use std::fmt;
 use std::path::PathBuf;
 
 use crate::core::H;
+use crate::dyna::DynaImage;
+use crate::pkg_meta::{DynaNeed, VersionReq};
 
 /// Standard P2 syscall error codes written to `D_resp.status`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -220,6 +222,16 @@ pub trait Host {
     fn clock(&mut self, id: ClockId) -> Result<Timestamp, SysError>;
     fn args(&self) -> &[String];
 
+    /// Loads raw `.dyna` bytes from an authorized `--dyna-dir` mount, returning `(canonical_key, bytes)`.
+    fn load_dyna(&mut self, _dir_id: i64, _path: &str) -> Result<(String, Vec<u8>), SysError> {
+        Err(SysError::Eacces)
+    }
+
+    /// Resolves a declarative TEF/DYNA dynamic library dependency by `(name, version_req, preferred_hash)`.
+    fn resolve_dyna_need(&mut self, _need: &DynaNeed) -> Result<(String, Vec<u8>), SysError> {
+        Err(SysError::Enoent)
+    }
+
     /// Returns the number of guest CLI arguments, checking 27T representability.
     fn argc(&self) -> Result<i64, SysError> {
         let count = self.args().len() as i128;
@@ -259,10 +271,58 @@ pub trait Host {
     }
 }
 
+pub(crate) fn pick_best_dyna_candidate<'a, I>(
+    need: &DynaNeed,
+    candidates: I,
+) -> Result<(String, Vec<u8>), SysError>
+where
+    I: IntoIterator<Item = (String, &'a [u8])>,
+{
+    let req = VersionReq::parse(&need.version_req).map_err(|_| SysError::Einval)?;
+    let mut best: Option<(crate::pkg_meta::SemVer, bool, String, Vec<u8>)> = None;
+
+    for (key, raw) in candidates {
+        let Ok(img) = DynaImage::from_bytes(raw) else {
+            continue;
+        };
+        if img.meta.name != need.name || !req.matches(&img.meta.version) {
+            continue;
+        }
+        let actual_hash = if img.meta.content_hash.is_zero() {
+            let Ok(h) = img.compute_content_hash() else {
+                continue;
+            };
+            h
+        } else {
+            let Ok(computed) = img.compute_content_hash() else {
+                continue;
+            };
+            if computed != img.meta.content_hash {
+                continue;
+            }
+            img.meta.content_hash
+        };
+        let exact_hash = !need.preferred_hash.is_zero() && actual_hash == need.preferred_hash;
+        if exact_hash {
+            return Ok((key, raw.to_vec()));
+        }
+        let replace = match &best {
+            None => true,
+            Some((best_ver, best_exact, _, _)) => !best_exact && img.meta.version > *best_ver,
+        };
+        if replace {
+            best = Some((img.meta.version, exact_hash, key, raw.to_vec()));
+        }
+    }
+
+    best.map(|(_, _, key, bytes)| (key, bytes))
+        .ok_or(SysError::Enoent)
+}
+
 mod memory_host;
 #[cfg(feature = "std-host")]
 mod std_host;
 
 pub use memory_host::MemoryHost;
 #[cfg(feature = "std-host")]
-pub use std_host::{MountedDir, StdHost};
+pub use std_host::{MountedDir, MountedDynaDir, StdHost};

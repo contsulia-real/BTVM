@@ -613,24 +613,28 @@ fn package_isolation_and_diamond_dependency_type_interchange() {
                 name: "app".into(),
                 source: Box::new(FsModuleSource { root_dir: app_dir }),
                 deps: root_deps,
+                tlib_archive: None,
             },
             PackageSpec {
                 id: PackageId(1),
                 name: "pkg_a".into(),
                 source: Box::new(FsModuleSource { root_dir: a_dir }),
                 deps: a_deps,
+                tlib_archive: None,
             },
             PackageSpec {
                 id: PackageId(2),
                 name: "pkg_b".into(),
                 source: Box::new(FsModuleSource { root_dir: b_dir }),
                 deps: b_deps,
+                tlib_archive: None,
             },
             PackageSpec {
                 id: PackageId(3),
                 name: "core".into(),
                 source: Box::new(FsModuleSource { root_dir: c_dir }),
                 deps: HashMap::new(),
+                tlib_archive: None,
             },
         ],
     };

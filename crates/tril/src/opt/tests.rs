@@ -190,6 +190,7 @@ fn cross_block_dead_write_and_empty_goto_threading() {
                 term: MirTerm::Return,
             },
         ],
+        extern_link: None,
         source_file: None,
         source_line: 0,
     };
@@ -269,6 +270,7 @@ fn cross_block_liveness_preserves_reads_and_overlapping_slots() {
                 term: MirTerm::Return,
             },
         ],
+        extern_link: None,
         source_file: None,
         source_line: 0,
     };
@@ -425,6 +427,7 @@ fn forwards_single_use_temp_copies_and_preserves_width_and_liveness() {
                 term: MirTerm::Return,
             },
         ],
+        extern_link: None,
         source_file: None,
         source_line: 0,
     };
@@ -525,6 +528,7 @@ fn compacts_unused_locals_while_preserving_overlap_clusters() {
             ],
             term: MirTerm::Return,
         }],
+        extern_link: None,
         source_file: None,
         source_line: 0,
     };
@@ -742,6 +746,7 @@ fn brcmp_constant_folding() {
                 term: MirTerm::Return,
             },
         ],
+        extern_link: None,
         source_file: None,
         source_line: 0,
     };

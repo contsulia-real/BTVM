@@ -1,16 +1,22 @@
-//! Ternary Executable Format (TEF) images and their 5-trit byte representation.
+//! Ternary Executable Format (TEF v1 / v2) images and their 5-trit byte representation.
 
 use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::core::{
-    H, M, Trit, decode_balanced_i64, encode_balanced_i64, pack_5trits, unpack_5trits, validate_trit,
+use crate::core::{H, M, Trit, validate_trit};
+use crate::memory::{Memory, MemoryRegion, Permissions};
+use crate::pkg_meta::{
+    ContentHash, DynaImport, DynaNeed, PackageMeta, sha256, validate_import_tables,
 };
-use crate::memory::{Memory, MemoryError, MemoryRegion, Permissions};
 use crate::vm::Vm;
+
+mod codec;
+#[cfg(test)]
+mod tests;
 
 pub const TEF_MAGIC: [Trit; 9] = [1, 0, -1, 1, -1, 0, 0, 1, -1];
 pub const TEF_VERSION: i64 = 1;
+pub const TEF_VERSION_V2: i64 = 2;
 pub const TEF_HEADER_TRITS: usize = 69;
 pub const TEF_SEGMENT_HEADER_TRITS: usize = 90;
 
@@ -27,6 +33,9 @@ pub struct TefProgram {
     pub entry: i64,
     /// Segments in file declaration order.
     pub segments: Vec<TefSegment>,
+    pub meta: Option<PackageMeta>,
+    pub dyna_needs: Vec<DynaNeed>,
+    pub dyna_imports: Vec<DynaImport>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -85,12 +94,14 @@ pub enum TefError {
     InvalidEntry(i64),
     UnmappedEntry(i64),
     NonExecutableEntry(i64),
+    InvalidFormat(String),
+    DynamicLink(String),
     AllocationFailed,
 }
 
 impl fmt::Display for TefError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
+        match self {
             Self::InvalidPackedByte { offset, byte } => {
                 write!(f, "invalid packed byte {byte} at byte offset {offset}")
             }
@@ -165,6 +176,8 @@ impl fmt::Display for TefError {
             }
             Self::UnmappedEntry(entry) => write!(f, "TEF entry {entry} is unmapped"),
             Self::NonExecutableEntry(entry) => write!(f, "TEF entry {entry} is not executable"),
+            Self::InvalidFormat(msg) => f.write_str(msg),
+            Self::DynamicLink(msg) => write!(f, "dynamic link error: {msg}"),
             Self::AllocationFailed => f.write_str("could not allocate storage for TEF image"),
         }
     }
@@ -172,7 +185,6 @@ impl fmt::Display for TefError {
 
 impl std::error::Error for TefError {}
 
-// Start address -> (exclusive end, declaration index).
 type SegmentIndex = BTreeMap<i64, (i64, usize)>;
 
 fn validate_segment_count(count: i128) -> Result<(), TefError> {
@@ -203,7 +215,6 @@ fn validate_segment_sizes(
     Ok(())
 }
 
-// Returns the exclusive end for a segment whose size has been validated.
 fn segment_end(segment: usize, address: i64, memory_size: i64) -> Result<i64, TefError> {
     if !(-H..=H).contains(&address) {
         return Err(TefError::InvalidSegmentAddress { segment, address });
@@ -236,111 +247,52 @@ fn index_segment(
 }
 
 impl TefProgram {
-    /// Decodes one complete, canonically packed TEF image.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, TefError> {
-        let mut reader = PackedReader {
-            bytes,
-            position: 0,
-            block: [0; 5],
-        };
-        reader.require(TEF_HEADER_TRITS as u128)?;
-        if reader.read::<9>()? != TEF_MAGIC {
-            return Err(TefError::InvalidMagic);
-        }
-        let version = reader.read_int::<3>()?;
-        if version != TEF_VERSION {
-            return Err(TefError::UnsupportedVersion(version));
-        }
-        let entry = reader.read_int::<27>()?;
-        let count = reader.read_int::<30>()?;
-        validate_segment_count(count.into())?;
-
-        let remaining_trits = reader.remaining();
-        if remaining_trits < count as u128 * TEF_SEGMENT_HEADER_TRITS as u128 {
-            return Err(TefError::InsufficientSegmentHeaders {
-                count,
-                remaining_trits,
-            });
-        }
-
-        let mut program = Self {
+    pub fn new(entry: i64, segments: Vec<TefSegment>) -> Self {
+        Self {
             entry,
-            segments: Vec::new(),
-        };
-        let mut index = SegmentIndex::new();
-        for remaining_segments in (0..count).rev() {
-            let segment = program.segments.len();
-            let address = reader.read_int::<27>()?;
-            let memory_size = reader.read_int::<30>()?;
-            let data_size = reader.read_int::<30>()?;
-            validate_segment_sizes(segment, memory_size, data_size.into())?;
-            let perms = Permissions::try_from(reader.read::<3>()?).map_err(|err| match err {
-                MemoryError::InvalidPermissionTrit(trit) => {
-                    TefError::InvalidPermissionTrit { segment, trit }
-                }
-                _ => unreachable!("permission conversion returned {err}"),
-            })?;
-            reader.require(
-                data_size as u128 + remaining_segments as u128 * TEF_SEGMENT_HEADER_TRITS as u128,
-            )?;
-
-            let len = usize::try_from(data_size).map_err(|_| TefError::AllocationFailed)?;
-            let mut data = Vec::new();
-            data.try_reserve_exact(len)
-                .map_err(|_| TefError::AllocationFailed)?;
-            for _ in 0..len {
-                data.push(reader.read_trit()?);
-            }
-            let end = segment_end(segment, address, memory_size)?;
-            index_segment(&mut index, segment, address, end)?;
-            program
-                .segments
-                .try_reserve(1)
-                .map_err(|_| TefError::AllocationFailed)?;
-            program.segments.push(TefSegment {
-                address,
-                memory_size,
-                perms,
-                data,
-            });
+            segments,
+            meta: None,
+            dyna_needs: Vec::new(),
+            dyna_imports: Vec::new(),
         }
-        reader.finish()?;
-        program.validate_entry(&index)?;
-        Ok(program)
+    }
+
+    pub fn format_version(&self) -> i64 {
+        if self.meta.is_none() && self.dyna_needs.is_empty() && self.dyna_imports.is_empty() {
+            TEF_VERSION
+        } else {
+            TEF_VERSION_V2
+        }
+    }
+
+    pub fn compute_content_hash(&self) -> Result<ContentHash, TefError> {
+        let mut clone = self.clone();
+        if let Some(meta) = &mut clone.meta {
+            meta.content_hash = ContentHash::ZERO;
+        } else {
+            clone.meta = Some(PackageMeta::default_unnamed());
+        }
+        let bytes = clone.to_bytes()?;
+        Ok(sha256(&bytes))
+    }
+
+    pub fn finalize_hash(&mut self) -> Result<ContentHash, TefError> {
+        if self.meta.is_none() {
+            self.meta = Some(PackageMeta::default_unnamed());
+        }
+        let hash = self.compute_content_hash()?;
+        if let Some(meta) = &mut self.meta {
+            meta.content_hash = hash;
+        }
+        Ok(hash)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, TefError> {
+        codec::decode_tef(bytes)
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, TefError> {
-        self.validate()?;
-        let logical_trits = self
-            .segments
-            .iter()
-            .fold(TEF_HEADER_TRITS as u128, |total, segment| {
-                total + TEF_SEGMENT_HEADER_TRITS as u128 + segment.data.len() as u128
-            });
-        let len =
-            usize::try_from(logical_trits.div_ceil(5)).map_err(|_| TefError::AllocationFailed)?;
-        let mut writer = PackedWriter::default();
-        writer
-            .bytes
-            .try_reserve_exact(len)
-            .map_err(|_| TefError::AllocationFailed)?;
-
-        writer.write(&TEF_MAGIC);
-        writer.write_int(TEF_VERSION, 3);
-        writer.write_int(self.entry, 27);
-        writer.write_int(self.segments.len() as i64, 30);
-        for segment in &self.segments {
-            writer.write_int(segment.address, 27);
-            writer.write_int(segment.memory_size, 30);
-            writer.write_int(segment.data.len() as i64, 30);
-            writer.write(&[
-                Trit::from(segment.perms.read),
-                Trit::from(segment.perms.write),
-                Trit::from(segment.perms.exec),
-            ]);
-            writer.write(&segment.data);
-        }
-        Ok(writer.finish())
+        codec::encode_tef(self)
     }
 
     pub fn validate(&self) -> Result<(), TefError> {
@@ -366,12 +318,15 @@ impl TefProgram {
     }
 
     pub fn load_vm(&self) -> Result<Vm, TefError> {
-        Ok(Vm::new(self.to_memory()?, self.entry))
+        let mut vm = Vm::new(self.to_memory()?, self.entry);
+        vm.link_program_dyna(self)?;
+        Ok(vm)
     }
 
-    fn validated_index(&self) -> Result<SegmentIndex, TefError> {
+    pub(crate) fn validated_index(&self) -> Result<SegmentIndex, TefError> {
         validate_segment_count(self.segments.len() as i128)?;
         let mut index = SegmentIndex::new();
+        let mut seg_info = Vec::with_capacity(self.segments.len());
         for (segment, declaration) in self.segments.iter().enumerate() {
             validate_segment_sizes(
                 segment,
@@ -387,8 +342,22 @@ impl TefProgram {
                 })?;
             }
             index_segment(&mut index, segment, declaration.address, end)?;
+            seg_info.push((
+                declaration.perms.read && declaration.perms.write && !declaration.perms.exec,
+                declaration.memory_size,
+            ));
         }
         self.validate_entry(&index)?;
+        if let Some(meta) = &self.meta {
+            meta.validate().map_err(TefError::InvalidFormat)?;
+        }
+        validate_import_tables(
+            &self.dyna_needs,
+            &self.dyna_imports,
+            self.segments.len(),
+            &seg_info,
+        )
+        .map_err(TefError::InvalidFormat)?;
         Ok(index)
     }
 
@@ -409,105 +378,3 @@ impl TefProgram {
         Err(TefError::UnmappedEntry(entry))
     }
 }
-
-struct PackedReader<'a> {
-    bytes: &'a [u8],
-    position: u128,
-    block: [Trit; 5],
-}
-
-impl PackedReader<'_> {
-    fn remaining(&self) -> u128 {
-        self.bytes.len() as u128 * 5 - self.position
-    }
-
-    fn require(&self, required_trits: u128) -> Result<(), TefError> {
-        let remaining_trits = self.remaining();
-        if remaining_trits < required_trits {
-            return Err(TefError::UnexpectedEof {
-                required_trits,
-                remaining_trits,
-            });
-        }
-        Ok(())
-    }
-
-    fn read_trit(&mut self) -> Result<Trit, TefError> {
-        let slot = (self.position % 5) as usize;
-        if slot == 0 {
-            self.require(1)?;
-            let offset = (self.position / 5) as usize;
-            let byte = self.bytes[offset];
-            self.block =
-                unpack_5trits(byte).map_err(|_| TefError::InvalidPackedByte { offset, byte })?;
-        }
-        self.position += 1;
-        Ok(self.block[slot])
-    }
-
-    fn read<const WIDTH: usize>(&mut self) -> Result<[Trit; WIDTH], TefError> {
-        let mut trits = [0; WIDTH];
-        for trit in &mut trits {
-            *trit = self.read_trit()?;
-        }
-        Ok(trits)
-    }
-
-    fn read_int<const WIDTH: usize>(&mut self) -> Result<i64, TefError> {
-        Ok(decode_balanced_i64(&self.read::<WIDTH>()?)
-            .expect("valid packed integer field up to 30T"))
-    }
-
-    fn finish(self) -> Result<(), TefError> {
-        let used_bytes = self.position.div_ceil(5) as usize;
-        if self.bytes.len() != used_bytes {
-            return Err(TefError::TrailingBytes {
-                count: self.bytes.len() - used_bytes,
-            });
-        }
-        let start = (self.position % 5) as usize;
-        if start != 0
-            && let Some(offset) = self.block[start..].iter().position(|&trit| trit != 0)
-        {
-            return Err(TefError::NonzeroPadding {
-                trit_offset: self.position + offset as u128,
-            });
-        }
-        Ok(())
-    }
-}
-
-#[derive(Default)]
-struct PackedWriter {
-    bytes: Vec<u8>,
-    block: [Trit; 5],
-    used: usize,
-}
-
-impl PackedWriter {
-    fn write(&mut self, trits: &[Trit]) {
-        for &trit in trits {
-            self.block[self.used] = trit;
-            self.used += 1;
-            if self.used == 5 {
-                self.bytes.push(pack_5trits(self.block));
-                self.block = [0; 5];
-                self.used = 0;
-            }
-        }
-    }
-
-    fn write_int(&mut self, value: i64, width: usize) {
-        self.write(&encode_balanced_i64(value, width).expect("validated TEF integer field"));
-    }
-
-    fn finish(mut self) -> Vec<u8> {
-        if self.used != 0 {
-            self.bytes.push(pack_5trits(self.block));
-        }
-        self.bytes
-    }
-}
-
-#[cfg(test)]
-mod tests;

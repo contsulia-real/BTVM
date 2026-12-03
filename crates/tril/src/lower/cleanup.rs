@@ -59,6 +59,7 @@ pub(super) fn lower_list_drop_glue(
         locals: ctx.locals,
         locals_trits: ctx.locals_trits,
         blocks: ctx.blocks,
+        extern_link: None,
         source_file: None,
         source_line: 0,
     };

@@ -1,0 +1,6 @@
+[package]
+name = "parallel_stats"
+version = "0.1.0"
+kind = "bin"
+
+[dependencies]

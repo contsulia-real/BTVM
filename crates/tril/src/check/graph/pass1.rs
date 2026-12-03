@@ -590,10 +590,14 @@ pub(super) fn pass1_step<'a>(
                     "global variables cannot have non-Copy (Move/Drop) types in P3-A4a",
                 ));
             }
-            let init_expr = bind.init.as_ref().ok_or_else(|| {
-                CompileError::new(bind.span, "global variables must be initialized")
-            })?;
-            let typed_init = checker.check_global_init(&scopes[mid.0], scopes, init_expr, ty)?;
+            let typed_init = if bind.extern_link.is_some() {
+                None
+            } else {
+                let init_expr = bind.init.as_ref().ok_or_else(|| {
+                    CompileError::new(bind.span, "global variables must be initialized")
+                })?;
+                Some(checker.check_global_init(&scopes[mid.0], scopes, init_expr, ty)?)
+            };
             let id = VarId(checker.globals.len());
             let entry = VarEntry {
                 id,
@@ -624,7 +628,9 @@ pub(super) fn pass1_step<'a>(
                 name: mir_name,
                 ty,
                 is_var: bind.mutability == Mutability::Var,
-                init: Some(typed_init),
+                init: typed_init,
+                extern_link: bind.extern_link.clone(),
+                mod_id: Some(mid),
                 span: bind.span,
             });
         }

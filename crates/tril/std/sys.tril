@@ -11,6 +11,12 @@ pub val SYS_STAT: i27 = 14
 pub val SYS_MEM_MAP: i27 = 18
 pub val SYS_MEM_UNMAP: i27 = 19
 pub val SYS_MEM_PROTECT: i27 = 20
+pub val SYS_DYNA_OPEN: i27 = 27
+pub val SYS_DYNA_SYM: i27 = 28
+pub val SYS_DYNA_CLOSE: i27 = 29
+
+pub val DYNA_CLOSE_NOW: i27 = 0
+pub val DYNA_CLOSE_DEFER: i27 = 1
 
 pub val CLOCK_MONOTONIC: i27 = 0
 pub val CLOCK_REALTIME: i27 = 1

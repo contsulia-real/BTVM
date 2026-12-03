@@ -1,0 +1,2 @@
+[workspace]
+members = ["crates/greeter_plugin", "crates/plugin_host"]

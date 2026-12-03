@@ -114,6 +114,20 @@ pub enum SelfParam {
     Move,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct DynaDepRef {
+    pub name: String,
+    pub version_req: String,
+    pub preferred_hash: btvm::pkg_meta::ContentHash,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternLink {
+    pub dyna_dep: Option<DynaDepRef>,
+    pub symbol: String,
+    pub abi_fingerprint: i64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FuncDecl {
     pub is_pub: bool,
@@ -124,6 +138,7 @@ pub struct FuncDecl {
     pub params: Vec<Param>,
     pub return_type: TypeRef,
     pub body: Block,
+    pub extern_link: Option<ExternLink>,
     pub span: Span,
 }
 
@@ -206,6 +221,7 @@ pub struct BindingStmt {
     pub name: String,
     pub ty: Option<TypeRef>,
     pub init: Option<Expr>,
+    pub extern_link: Option<ExternLink>,
     pub span: Span,
 }
 

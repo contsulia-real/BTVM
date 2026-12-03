@@ -11,6 +11,7 @@ use crate::mir::*;
 use crate::types::Type;
 
 mod crt0;
+pub(crate) mod dyna_iat;
 mod ops;
 mod stmt;
 
@@ -24,19 +25,20 @@ const SEG_GAP_TRITS: i64 = 4_096;
 const CODEGEN_SCRATCH_TRITS: i64 = 218;
 
 pub fn emit_tasm(mir: &MirProgram) -> String {
-    let mut emitter = Emitter {
-        mir,
-        code: String::new(),
-        ro_floats: BTreeMap::new(),
-        ro_strings: BTreeMap::new(),
-        ro_labels: Vec::new(),
-        label_counter: 0,
-    };
+    emit_tasm_with_meta(mir, None)
+}
 
-    emitter.emit_crt0();
+pub fn emit_tasm_with_meta(mir: &MirProgram, meta: Option<&btvm::pkg_meta::PackageMeta>) -> String {
+    let dyna_plan = dyna_iat::DynaImportPlan::from_mir(mir);
+    let mut emitter = Emitter::new(mir);
+
+    emitter.emit_crt0_with_plan(&[], &dyna_plan);
     for func in &mir.funcs {
-        emitter.emit_func(func);
+        if func.extern_link.is_none() {
+            emitter.emit_func(func);
+        }
     }
+    dyna_plan.emit_plt_thunks(&mut emitter.code);
 
     let ro_trits_len: i64 = emitter
         .ro_labels
@@ -52,9 +54,10 @@ pub fn emit_tasm(mir: &MirProgram) -> String {
     let globals_size_trits: i64 = mir
         .globals
         .iter()
+        .filter(|g| g.extern_link.is_none())
         .map(|g| i64::from(mir.types.width_trits(g.ty)))
         .sum();
-    let data_size_trits = 7 * 27 + globals_size_trits;
+    let data_size_trits = 7 * 27 + (dyna_plan.total_data_words() as i64) * 27 + globals_size_trits;
 
     // Place `.ro` and `.data` dynamically in negative memory below `.segment code` (which starts at 0)
     // with `SEG_GAP_TRITS` separation so arbitrarily large static globals never overlap code/ro.
@@ -71,6 +74,10 @@ pub fn emit_tasm(mir: &MirProgram) -> String {
     );
 
     let mut out = String::new();
+    if let Some(meta) = meta {
+        dyna_iat::format_meta_line(&mut out, meta);
+    }
+    dyna_plan.emit_directives(&mut out);
     writeln!(out, ".entry 0").unwrap();
     writeln!(out, ".segment code, 0, rx").unwrap();
     out.push_str(&emitter.code);
@@ -92,7 +99,7 @@ pub fn emit_tasm(mir: &MirProgram) -> String {
         for vt in &mir.vtables {
             writeln!(out, "{}:", vt.label).unwrap();
             for &fid in &vt.methods {
-                writeln!(out, "    .word __fn_{}", mir.funcs[fid.0].symbol).unwrap();
+                writeln!(out, "    .word {}", emitter.func_label(fid)).unwrap();
             }
         }
     }
@@ -105,25 +112,64 @@ pub fn emit_tasm(mir: &MirProgram) -> String {
     writeln!(out, ".word 0").unwrap();
     writeln!(out, "__stack_base: .word 0").unwrap();
     writeln!(out, "__root_fp: .word 0").unwrap();
+    dyna_plan.emit_data_slots(&mut out);
     for (i, g) in mir.globals.iter().enumerate() {
-        let w = mir.types.width_trits(g.ty);
-        writeln!(out, "__g_{i}_{}: .reserve {w}", g.name).unwrap();
+        if g.extern_link.is_none() {
+            let w = mir.types.width_trits(g.ty);
+            writeln!(out, "__g_{i}_{}: .reserve {w}", g.name).unwrap();
+        }
     }
 
     out
 }
 
-struct Emitter<'a> {
-    mir: &'a MirProgram,
-    code: String,
-    ro_floats: BTreeMap<Vec<Trit>, String>,
-    ro_strings: BTreeMap<Vec<u8>, String>,
-    ro_labels: Vec<(String, Vec<Trit>)>,
-    label_counter: usize,
+pub(crate) struct Emitter<'a> {
+    pub(crate) mir: &'a MirProgram,
+    pub(crate) code: String,
+    pub(crate) ro_floats: BTreeMap<Vec<Trit>, String>,
+    pub(crate) ro_strings: BTreeMap<Vec<u8>, String>,
+    pub(crate) ro_labels: Vec<(String, Vec<Trit>)>,
+    pub(crate) label_counter: usize,
 }
 
 impl<'a> Emitter<'a> {
-    fn next_label(&mut self, prefix: &str) -> String {
+    pub(crate) fn new(mir: &'a MirProgram) -> Self {
+        Self {
+            mir,
+            code: String::new(),
+            ro_floats: BTreeMap::new(),
+            ro_strings: BTreeMap::new(),
+            ro_labels: Vec::new(),
+            label_counter: 0,
+        }
+    }
+
+    pub(crate) fn take_code(&mut self) -> String {
+        std::mem::take(&mut self.code)
+    }
+
+    pub(crate) fn func_label(&self, fid: crate::hir::FuncId) -> String {
+        let f = &self.mir.funcs[fid.0];
+        if let Some(ext) = &f.extern_link {
+            if ext.dyna_dep.is_some() {
+                format!("__plt_f_{}", fid.0)
+            } else {
+                ext.symbol.clone()
+            }
+        } else {
+            format!("__fn_{}", f.symbol)
+        }
+    }
+
+    pub(crate) fn global_label(&self, idx: usize) -> String {
+        let g = &self.mir.globals[idx];
+        if let Some(ext) = &g.extern_link {
+            ext.symbol.clone()
+        } else {
+            format!("__g_{idx}_{}", g.name)
+        }
+    }
+    pub(crate) fn next_label(&mut self, prefix: &str) -> String {
         let id = self.label_counter;
         self.label_counter += 1;
         format!("__L_{prefix}_{id}")
@@ -141,7 +187,7 @@ impl<'a> Emitter<'a> {
         label
     }
 
-    fn intern_string(&mut self, bytes: &[u8]) -> String {
+    pub(crate) fn intern_string(&mut self, bytes: &[u8]) -> String {
         if let Some(label) = self.ro_strings.get(bytes) {
             return label.clone();
         }

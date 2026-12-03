@@ -1,0 +1,10 @@
+use math_core.{Vector2, clamp_i27, scaled_dot}
+
+func main() -> i27 {
+    val a = Vector2 { x: 1, y: 2 }
+    val b = Vector2 { x: 7, y: 8 }
+    val s = scaled_dot(a, b)
+    if s != 230 { return 1 }
+    if clamp_i27(s, 0, 200) != 200 { return 2 }
+    return 0
+}

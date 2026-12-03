@@ -1,0 +1,7 @@
+[package]
+name = "plugin_host"
+version = "0.1.0"
+kind = "bin"
+
+[dependencies]
+greeter_plugin = { path = "../greeter_plugin" }

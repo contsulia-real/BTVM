@@ -423,7 +423,7 @@ impl<'a> Emitter<'a> {
                 }
                 // 4. Switch FP to child frame, JAL, then restore caller FP from `[[FP+27]]`.
                 writeln!(self.code, "    SETFP {}", fp_offset(-child_fp_neg)).unwrap();
-                writeln!(self.code, "    JAL [FP+0], __fn_{}", callee.symbol).unwrap();
+                writeln!(self.code, "    JAL [FP+0], {}", self.func_label(callee.id)).unwrap();
                 writeln!(self.code, "    SETFP [[FP+27]]").unwrap();
                 // 5. Copy native scalar return value from `[child_FP + 54]` to destination if needed.
                 if !callee.has_sret

@@ -1,0 +1,21 @@
+pub var PLUGIN_BASE: i27 = 100
+
+pub struct Greeter {
+    bonus: i27
+
+    pub func new(bonus: i27) -> Greeter {
+        return Greeter { bonus: bonus }
+    }
+
+    pub func score(self, bias: i27) -> i27 {
+        return self.bonus + bias + PLUGIN_BASE
+    }
+}
+
+pub func api_version() -> i27 {
+    return 2
+}
+
+pub func greet_score(a: i27, b: i27) -> i27 {
+    return a * b + PLUGIN_BASE
+}

@@ -169,6 +169,7 @@ pub struct MirProgram {
 pub struct MirGlobal {
     pub name: String,
     pub ty: Type,
+    pub extern_link: Option<crate::ast::ExternLink>,
 }
 
 #[derive(Clone, Debug)]
@@ -198,6 +199,7 @@ pub struct MirFunc {
     pub locals: Vec<MirLocal>,
     pub locals_trits: i64,
     pub blocks: Vec<BasicBlock>,
+    pub extern_link: Option<crate::ast::ExternLink>,
     pub source_file: Option<String>,
     pub source_line: u32,
 }

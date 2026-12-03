@@ -1,0 +1,11 @@
+use std.io.println
+use greeter_plugin.{PLUGIN_BASE, Greeter, api_version, greet_score}
+
+func main() -> i27 {
+    val ver = api_version()
+    val score = greet_score(6, 7)
+    val g = Greeter.new(20)
+    val total = g.score(3) + PLUGIN_BASE - 100
+    println("ver=${ver} score=${score} total=${total}")
+    return 0
+}

@@ -1,10 +1,16 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use tril::module::FsModuleSource;
-use tril::{PackageGraph, PackageId, PackageSpec};
+use tril::pkg_meta::{SemVer, VersionReq};
+
+mod graph;
+
+pub use graph::{
+    GraphBuildReport, build_package_graph_for_entry, build_package_graph_for_entry_with_emit,
+    build_package_graph_with_report,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TargetKind {
@@ -42,6 +48,8 @@ pub struct DepTable {
     pub dyna: Option<PathBuf>,
     pub version: Option<String>,
     pub package: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Default)]
@@ -65,11 +73,13 @@ pub struct LoadedPackage {
     pub dir: PathBuf,
     pub manifest: ManifestFile,
     pub pkg_name: String,
+    pub semver: SemVer,
     pub kinds: Vec<TargetKind>,
 }
 
 #[derive(Clone, Debug)]
 pub struct ProjectContext {
+    pub root_dir: PathBuf,
     pub target_dir: PathBuf,
     pub packages: Vec<LoadedPackage>,
 }
@@ -201,12 +211,19 @@ fn load_single_package(manifest_path: &Path) -> Result<LoadedPackage, String> {
         .as_ref()
         .ok_or_else(|| format!("'{}' is missing `[package]`", manifest_path.display()))?;
     validate_package_name(&pkg.name)?;
+    let semver = SemVer::parse(&pkg.version).map_err(|e| {
+        format!(
+            "invalid `[package].version` in '{}': {e}",
+            manifest_path.display()
+        )
+    })?;
     let kinds = parse_target_kinds(pkg, &dir)?;
     let pkg_name = pkg.name.clone();
     Ok(LoadedPackage {
         dir,
         manifest,
         pkg_name,
+        semver,
         kinds,
     })
 }
@@ -262,16 +279,17 @@ pub fn load_project_context(manifest_path: &Path) -> Result<ProjectContext, Stri
             packages.push(load_single_package(&member_manifest)?);
         }
         return Ok(ProjectContext {
+            root_dir: dir.clone(),
             target_dir: dir.join("target"),
             packages,
         });
     }
 
     let pkg = load_single_package(manifest_path)?;
-    let target_dir = find_enclosing_workspace(&pkg.dir)
-        .unwrap_or_else(|| pkg.dir.clone())
-        .join("target");
+    let root_dir = find_enclosing_workspace(&pkg.dir).unwrap_or_else(|| pkg.dir.clone());
+    let target_dir = root_dir.join("target");
     Ok(ProjectContext {
+        root_dir,
         target_dir,
         packages: vec![pkg],
     })
@@ -297,303 +315,178 @@ fn validate_dep_alias(alias: &str, owner: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn resolve_dep_dir(
+pub(super) enum DepTarget {
+    Path {
+        dir: PathBuf,
+        version_req: Option<VersionReq>,
+        pkg_override: Option<String>,
+    },
+    Tlib {
+        file: PathBuf,
+        version_req: Option<VersionReq>,
+    },
+    Dyna {
+        file: PathBuf,
+        version_req: Option<VersionReq>,
+    },
+    Store {
+        pkg_name: String,
+        req: VersionReq,
+    },
+}
+
+fn resolve_dep_target(
     dep_name: &str,
     dep: &DepValue,
     owner_pkg: &LoadedPackage,
-) -> Result<PathBuf, String> {
+) -> Result<DepTarget, String> {
     let table = match dep {
         DepValue::Table(t) => t,
         DepValue::Version(ver) => {
+            let req = VersionReq::parse(ver).map_err(|e| {
+                format!(
+                    "invalid version requirement for dependency '{dep_name}' in '{}': {e}",
+                    owner_pkg.pkg_name
+                )
+            })?;
+            return Ok(DepTarget::Store {
+                pkg_name: dep_name.to_string(),
+                req,
+            });
+        }
+    };
+    let version_req = table
+        .version
+        .as_deref()
+        .map(|raw| {
+            VersionReq::parse(raw).map_err(|e| {
+                format!(
+                    "invalid version requirement for dependency '{dep_name}' in '{}': {e}",
+                    owner_pkg.pkg_name
+                )
+            })
+        })
+        .transpose()?;
+    let spec_count = usize::from(table.path.is_some())
+        + usize::from(table.tlib.is_some())
+        + usize::from(table.dyna.is_some());
+    if spec_count > 1 {
+        return Err(format!(
+            "dependency '{dep_name}' in '{}' cannot specify more than one of `path`, `tlib`, or `dyna`",
+            owner_pkg.pkg_name
+        ));
+    }
+    if let Some(rel_dyna) = &table.dyna {
+        let candidate = owner_pkg.dir.join(rel_dyna);
+        let canon = fs::canonicalize(&candidate).map_err(|e| {
+            format!(
+                "dyna dependency '{dep_name}' ('{}') in '{}': {e}",
+                candidate.display(),
+                owner_pkg.pkg_name
+            )
+        })?;
+        return Ok(DepTarget::Dyna {
+            file: canon,
+            version_req,
+        });
+    }
+    if let Some(rel_tlib) = &table.tlib {
+        let candidate = owner_pkg.dir.join(rel_tlib);
+        let canon = fs::canonicalize(&candidate).map_err(|e| {
+            format!(
+                "tlib dependency '{dep_name}' ('{}') in '{}': {e}",
+                candidate.display(),
+                owner_pkg.pkg_name
+            )
+        })?;
+        return Ok(DepTarget::Tlib {
+            file: canon,
+            version_req,
+        });
+    }
+    if let Some(rel_path) = &table.path {
+        let candidate = owner_pkg.dir.join(rel_path);
+        let canon = canonical_dir(&candidate)
+            .map_err(|e| format!("dependency '{dep_name}' in '{}': {e}", owner_pkg.pkg_name))?;
+        return Ok(DepTarget::Path {
+            dir: canon,
+            version_req,
+            pkg_override: table.package.clone(),
+        });
+    }
+    if let Some(req) = version_req {
+        if let Some(k) = &table.kind
+            && k != "dyna"
+        {
             return Err(format!(
-                "dependency '{dep_name} = \"{ver}\"' in '{}' requires registry support (Phase 2); specify `path = \"...\"` in Phase 1",
+                "dependency '{dep_name}' in '{}' specifies unsupported store kind '{k}' (expected 'dyna')",
                 owner_pkg.pkg_name
             ));
         }
-    };
-    if let Some(tlib) = &table.tlib {
-        return Err(format!(
-            "precompiled static dependency '{dep_name}' (`tlib = \"{}\"` ) is specified in docs/BTVM-Library-Specification.md §3 for Phase 2",
-            tlib.display()
-        ));
+        let pkg_name = table
+            .package
+            .clone()
+            .unwrap_or_else(|| dep_name.to_string());
+        validate_package_name(&pkg_name)?;
+        return Ok(DepTarget::Store { pkg_name, req });
     }
-    if let Some(dyna) = &table.dyna {
-        return Err(format!(
-            "runtime shared library dependency '{dep_name}' (`dyna = \"{}\"` ) is specified in docs/BTVM-Library-Specification.md §4 for Phase 2",
-            dyna.display()
-        ));
-    }
-    let Some(rel_path) = &table.path else {
-        return Err(format!(
-            "dependency '{dep_name}' in '{}' is missing `path = \"...\"`",
-            owner_pkg.pkg_name
-        ));
-    };
-    let candidate = owner_pkg.dir.join(rel_path);
-    canonical_dir(&candidate)
-        .map_err(|e| format!("dependency '{dep_name}' in '{}': {e}", owner_pkg.pkg_name))
+    Err(format!(
+        "dependency '{dep_name}' in '{}' is missing `version = \"...\"`, `path = \"...\"`, `tlib = \"...\"`, or `dyna = \"...\"`",
+        owner_pkg.pkg_name
+    ))
 }
 
-struct GraphBuilder {
-    packages: Vec<PackageSpec>,
-    canon_to_id: HashMap<PathBuf, PackageId>,
-    visiting: HashSet<PathBuf>,
-}
-
-impl GraphBuilder {
-    fn resolve_dep_package(&mut self, pkg_dir: &Path) -> Result<PackageId, String> {
-        let canon = canonical_dir(pkg_dir)?;
-        if self.visiting.contains(&canon) {
-            return Err(format!(
-                "circular package dependency involving '{}'",
-                canon.display()
-            ));
-        }
-        if let Some(&id) = self.canon_to_id.get(&canon) {
-            return Ok(id);
-        }
-        self.visiting.insert(canon.clone());
-        let manifest_path = canon.join("trit.toml");
-        if !manifest_path.is_file() {
-            return Err(format!(
-                "dependency at '{}' is missing `trit.toml`",
-                canon.display()
-            ));
-        }
-        let loaded = load_single_package(&manifest_path)?;
-        let Some((lib_root, _)) = find_lib_entry(&canon) else {
-            return Err(format!(
-                "dependency package '{}' at '{}' is missing `src/lib.tril` (or `lib.tril`)",
-                loaded.pkg_name,
-                canon.display()
-            ));
-        };
-
-        let id = PackageId(self.packages.len());
-        self.canon_to_id.insert(canon.clone(), id);
-        self.packages.push(PackageSpec {
-            id,
-            name: loaded.pkg_name.clone(),
-            source: Box::new(FsModuleSource { root_dir: lib_root }),
-            deps: HashMap::new(),
-        });
-
-        let mut dep_map = HashMap::new();
-        for (alias, dep_val) in &loaded.manifest.dependencies {
-            validate_dep_alias(alias, &loaded.pkg_name)?;
-            let dep_dir = resolve_dep_dir(alias, dep_val, &loaded)?;
-            let dep_id = self.resolve_dep_package(&dep_dir)?;
-            dep_map.insert(alias.clone(), dep_id);
-        }
-        self.packages[id.0].deps = dep_map;
-        self.visiting.remove(&canon);
-        Ok(id)
-    }
-}
-
-pub fn build_package_graph_for_entry(
+fn collect_dyna_dirs_recursive(
     pkg: &LoadedPackage,
-    entry_dir: PathBuf,
-    mount_self_lib: bool,
     include_dev_deps: bool,
-) -> Result<PackageGraph, String> {
-    let mut builder = GraphBuilder {
-        packages: Vec::new(),
-        canon_to_id: HashMap::new(),
-        visiting: HashSet::new(),
-    };
-    let root_id = PackageId(0);
-    builder.packages.push(PackageSpec {
-        id: root_id,
-        name: pkg.pkg_name.clone(),
-        source: Box::new(FsModuleSource {
-            root_dir: entry_dir,
-        }),
-        deps: HashMap::new(),
-    });
-    // Mark current package directory as visiting so direct/indirect self-cycles via path deps are caught,
-    // except explicit `mount_self_lib` (which mounts this package's own `lib.tril` under `pkg.pkg_name`).
-    builder.visiting.insert(pkg.dir.clone());
-
-    let mut root_deps = HashMap::new();
-    for (alias, dep_val) in &pkg.manifest.dependencies {
-        validate_dep_alias(alias, &pkg.pkg_name)?;
-        let dep_dir = resolve_dep_dir(alias, dep_val, pkg)?;
-        let dep_id = builder.resolve_dep_package(&dep_dir)?;
-        root_deps.insert(alias.clone(), dep_id);
+    visited_pkgs: &mut HashSet<PathBuf>,
+    seen_dirs: &mut HashSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) {
+    if !visited_pkgs.insert(pkg.dir.clone()) {
+        return;
     }
-    if include_dev_deps {
-        for (alias, dep_val) in &pkg.manifest.dev_dependencies {
-            validate_dep_alias(alias, &pkg.pkg_name)?;
-            if root_deps.contains_key(alias) {
-                return Err(format!(
-                    "dev-dependency alias '{alias}' collides with `[dependencies]` in '{}'",
-                    pkg.pkg_name
-                ));
+    let tables = pkg.manifest.dependencies.values().chain(
+        include_dev_deps
+            .then_some(pkg.manifest.dev_dependencies.values())
+            .into_iter()
+            .flatten(),
+    );
+    for dep in tables {
+        if let DepValue::Table(t) = dep {
+            if let Some(rel_dyna) = &t.dyna
+                && let Ok(canon) = fs::canonicalize(pkg.dir.join(rel_dyna))
+                && let Some(parent) = canon.parent()
+            {
+                let dir = parent.to_path_buf();
+                if seen_dirs.insert(dir.clone()) {
+                    out.push(dir);
+                }
             }
-            let dep_dir = resolve_dep_dir(alias, dep_val, pkg)?;
-            let dep_id = builder.resolve_dep_package(&dep_dir)?;
-            root_deps.insert(alias.clone(), dep_id);
+            if let Some(rel_path) = &t.path
+                && let Ok(canon_dir) = canonical_dir(&pkg.dir.join(rel_path))
+                && let Ok(dep_pkg) = load_single_package(&canon_dir.join("trit.toml"))
+            {
+                collect_dyna_dirs_recursive(&dep_pkg, false, visited_pkgs, seen_dirs, out);
+            }
         }
     }
+}
 
-    if mount_self_lib && let Some((self_lib_root, _)) = find_lib_entry(&pkg.dir) {
-        if root_deps.contains_key(&pkg.pkg_name) {
-            return Err(format!(
-                "dependency alias '{}' collides with package's own name",
-                pkg.pkg_name
-            ));
-        }
-        let self_lib_id = PackageId(builder.packages.len());
-        // Self library can see the package's normal `[dependencies]`, not `[dev-dependencies]`.
-        let self_lib_deps = root_deps
-            .iter()
-            .filter(|(k, _)| pkg.manifest.dependencies.contains_key(*k))
-            .map(|(k, v)| (k.clone(), *v))
-            .collect();
-        builder.packages.push(PackageSpec {
-            id: self_lib_id,
-            name: pkg.pkg_name.clone(),
-            source: Box::new(FsModuleSource {
-                root_dir: self_lib_root,
-            }),
-            deps: self_lib_deps,
-        });
-        root_deps.insert(pkg.pkg_name.clone(), self_lib_id);
-    }
-
-    builder.packages[0].deps = root_deps;
-    Ok(PackageGraph {
-        root: root_id,
-        packages: builder.packages,
-    })
+/// Collects parent directories of declared `{ dyna = "..." }` dependencies (recursively) for `--dyna-dir` mounting.
+pub fn collect_declared_dyna_dirs(pkg: &LoadedPackage, include_dev_deps: bool) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen_dirs = HashSet::new();
+    let mut visited_pkgs = HashSet::new();
+    collect_dyna_dirs_recursive(
+        pkg,
+        include_dev_deps,
+        &mut visited_pkgs,
+        &mut seen_dirs,
+        &mut out,
+    );
+    out
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            let stamp = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let dir =
-                std::env::temp_dir().join(format!("trit-man-{tag}-{}-{stamp}", std::process::id()));
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn manifest_resolves_workspace_target_diamond_deps_and_rejects_cycles() {
-        let tmp = TempDir::new("ws");
-        let ws = &tmp.0;
-        let core_dir = ws.join("core");
-        let a_dir = ws.join("lib_a");
-        let b_dir = ws.join("lib_b");
-        let app_dir = ws.join("app");
-        for d in [&core_dir, &a_dir, &b_dir, &app_dir] {
-            fs::create_dir_all(d.join("src")).unwrap();
-        }
-        fs::write(
-            ws.join("trit.toml"),
-            "[workspace]\nmembers = [\"core\", \"lib_a\", \"lib_b\", \"app\"]\n",
-        )
-        .unwrap();
-        fs::write(
-            core_dir.join("trit.toml"),
-            "[package]\nname = \"core\"\nversion = \"0.1.0\"\nkind = \"lib\"\n",
-        )
-        .unwrap();
-        fs::write(
-            core_dir.join("src").join("lib.tril"),
-            "pub val K: i27 = 7\n",
-        )
-        .unwrap();
-
-        for (dir, name) in [(&a_dir, "lib_a"), (&b_dir, "lib_b")] {
-            fs::write(
-                dir.join("trit.toml"),
-                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\ncore = {{ path = \"../core\" }}\n"),
-            )
-            .unwrap();
-            fs::write(
-                dir.join("src").join("lib.tril"),
-                "use core.K\npub func f() -> i27 { return K }\n",
-            )
-            .unwrap();
-        }
-        fs::write(
-            app_dir.join("trit.toml"),
-            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nkind = [\"bin\"]\n[dependencies]\nlib_a = { path = \"../lib_a\" }\nlib_b = { path = \"../lib_b\" }\n",
-        )
-        .unwrap();
-        fs::write(
-            app_dir.join("src").join("main.tril"),
-            "func main() -> i27 { return 0 }\n",
-        )
-        .unwrap();
-
-        let ctx = load_project_context(&app_dir.join("trit.toml")).unwrap();
-        assert_eq!(
-            fs::canonicalize(&ctx.target_dir).unwrap_or_else(|_| ctx.target_dir.clone()),
-            fs::canonicalize(ws).unwrap().join("target")
-        );
-        let graph =
-            build_package_graph_for_entry(&ctx.packages[0], app_dir.join("src"), false, false)
-                .unwrap();
-        // app (0), lib_a (1), core (2), lib_b (3) -> shared core appears once!
-        assert_eq!(graph.packages.len(), 4);
-        assert_eq!(
-            graph.packages[1].deps["core"],
-            graph.packages[3].deps["core"]
-        );
-
-        // Phase 2 `tlib` / `dyna` dependency emits clear spec reference error.
-        fs::write(
-            app_dir.join("trit.toml"),
-            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\npre = { tlib = \"./pre.tlib\" }\n",
-        )
-        .unwrap();
-        let ctx_tlib = load_project_context(&app_dir.join("trit.toml")).unwrap();
-        let err =
-            build_package_graph_for_entry(&ctx_tlib.packages[0], app_dir.join("src"), false, false)
-                .err()
-                .unwrap();
-        assert!(err.contains("BTVM-Library-Specification.md"), "{err}");
-
-        // Cycle detection across packages.
-        fs::write(
-            a_dir.join("trit.toml"),
-            "[package]\nname = \"lib_a\"\nversion = \"0.1.0\"\n[dependencies]\nlib_b = { path = \"../lib_b\" }\n",
-        )
-        .unwrap();
-        fs::write(
-            b_dir.join("trit.toml"),
-            "[package]\nname = \"lib_b\"\nversion = \"0.1.0\"\n[dependencies]\nlib_a = { path = \"../lib_a\" }\n",
-        )
-        .unwrap();
-        fs::write(
-            app_dir.join("trit.toml"),
-            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nlib_a = { path = \"../lib_a\" }\n",
-        )
-        .unwrap();
-        let ctx_cyc = load_project_context(&app_dir.join("trit.toml")).unwrap();
-        let cyc_err =
-            build_package_graph_for_entry(&ctx_cyc.packages[0], app_dir.join("src"), false, false)
-                .err()
-                .unwrap();
-        assert!(cyc_err.contains("circular package dependency"), "{cyc_err}");
-    }
-}
+mod tests;

@@ -10,9 +10,27 @@ use btvm::isa::{
 };
 use btvm::tef::{TefError, TefProgram};
 
+use crate::directives::{
+    format_dyna_import_directive, format_dyna_need_directive, format_meta_directive,
+};
+
 /// Renders a valid TEF program, retaining segment order and every initialized trit.
 pub fn disassemble(program: &TefProgram) -> String {
     let mut output = String::new();
+    if let Some(meta) = &program.meta {
+        format_meta_directive(&mut output, meta);
+    }
+    for need in &program.dyna_needs {
+        format_dyna_need_directive(&mut output, need);
+    }
+    for imp in &program.dyna_imports {
+        let seg_addr = program
+            .segments
+            .get(imp.slot_seg_idx as usize)
+            .map(|s| s.address)
+            .unwrap_or(0);
+        format_dyna_import_directive(&mut output, imp, seg_addr + imp.slot_offset);
+    }
     writeln!(output, ".entry {}", program.entry).unwrap();
     for (index, segment) in program.segments.iter().enumerate() {
         let perms: String = [
@@ -284,6 +302,9 @@ mod tests {
                     data: vec![0, 1, -1],
                 },
             ],
+            meta: None,
+            dyna_needs: Vec::new(),
+            dyna_imports: Vec::new(),
         };
         let source = disassemble(&program);
         assert_eq!(
@@ -321,6 +342,9 @@ mod tests {
                 },
                 data: Vec::new(),
             }],
+            meta: None,
+            dyna_needs: Vec::new(),
+            dyna_imports: Vec::new(),
         };
         for _ in 0..5 {
             let bytes = program.to_bytes().unwrap();
@@ -365,11 +389,44 @@ mod tests {
                     },
                     data,
                 }],
+                meta: None,
+                dyna_needs: Vec::new(),
+                dyna_imports: Vec::new(),
             };
             let bytes = program.to_bytes().unwrap();
             let source = disassemble_bytes(&bytes).unwrap();
             assert!(source.contains(", x\n.trits \""));
             assert_eq!(assemble_to_bytes(&source).unwrap(), bytes);
         }
+    }
+
+    #[test]
+    fn tef_v2_metadata_and_dyna_imports_round_trip() {
+        let src = r#"
+.meta "my_app", "1.2.3"
+.dyna_need "math", ">=1.0.0, <2.0.0"
+.dyna_import 0, "add", 12345, __iat_add
+.entry __start
+.segment code, 0, rx
+__start:
+    JMP [__iat_add]
+.segment data, -4096, rw
+__iat_add:
+    .word 0
+"#;
+        let mut program = assemble(src).unwrap();
+        program.finalize_hash().unwrap();
+        let bytes = program.to_bytes().unwrap();
+        let decoded = TefProgram::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded, program);
+        assert_eq!(decoded.format_version(), 2);
+
+        let disasm = disassemble(&decoded);
+        assert!(disasm.contains(".meta \"my_app\", \"1.2.3\","));
+        assert!(disasm.contains(".dyna_need \"math\", \">=1.0.0, <2.0.0\","));
+        assert!(disasm.contains(".dyna_import 0, \"add\", 12345, -4096"));
+        let reassembled = assemble(&disasm).unwrap();
+        assert_eq!(reassembled, decoded);
+        assert_eq!(reassembled.to_bytes().unwrap(), bytes);
     }
 }

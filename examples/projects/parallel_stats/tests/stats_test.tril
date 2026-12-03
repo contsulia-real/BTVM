@@ -1,0 +1,34 @@
+use std.parallel.{AtomicI27, JoinOutcome, Scope, Task}
+
+struct Worker {
+    delta: i27
+    total: var ptr<AtomicI27>
+}
+
+extend Worker: Task {
+    func run(var self) -> i27 {
+        unsafe { (*self.total).fetch_add(self.delta) }
+        return self.delta
+    }
+}
+
+func main() -> Result<i27, Error> {
+    var total = AtomicI27.new(0)
+    val ptr = unsafe { var_ptr_of(total) }
+    var a = Worker { delta: 10, total: ptr }
+    var b = Worker { delta: 20, total: ptr }
+    var c = Worker { delta: 30, total: ptr }
+    var scope = Scope.new()
+    scope.spawn(a as var Task)?
+    scope.spawn(b as var Task)?
+    scope.spawn(c as var Task)?
+    val outcomes = scope.join_all()?
+    for outcome in outcomes {
+        match outcome {
+            JoinOutcome.Completed(_) -> {}
+            JoinOutcome.Faulted -> { return Ok(2) }
+        }
+    }
+    if total.load() != 60 { return Ok(1) }
+    return Ok(0)
+}

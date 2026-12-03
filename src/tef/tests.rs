@@ -1,6 +1,9 @@
 use super::*;
-use crate::core::{BANK_SIZE, Width, ZERO_PACKED_BYTE};
+use crate::core::{
+    BANK_SIZE, Width, ZERO_PACKED_BYTE, encode_balanced_i64, pack_5trits, unpack_5trits,
+};
 use crate::isa::{Instruction, Opcode, encode_instruction};
+use crate::memory::MemoryError;
 use crate::vm::{ExecState, Fault, FaultKind};
 
 const RX: Permissions = Permissions {
@@ -29,15 +32,15 @@ fn system(opcode: Opcode) -> Vec<Trit> {
 }
 
 fn halt_program() -> TefProgram {
-    TefProgram {
-        entry: 0,
-        segments: vec![TefSegment {
+    TefProgram::new(
+        0,
+        vec![TefSegment {
             address: 0,
             memory_size: 6,
             perms: RX,
             data: system(Opcode::HALT),
         }],
-    }
+    )
 }
 
 fn rewrite_field(bytes: &mut [u8], start: usize, width: usize, value: i64) {
@@ -81,9 +84,9 @@ fn round_trip_preserves_declaration_order_and_loads_sparse_memory() {
     assert_eq!((bank_end + H).rem_euclid(BANK_SIZE), BANK_SIZE - 1);
     let protected = BANK_SIZE * 2;
     let reserved = -BANK_SIZE * 2;
-    let program = TefProgram {
-        entry: -2,
-        segments: vec![
+    let program = TefProgram::new(
+        -2,
+        vec![
             TefSegment {
                 address: bank_end,
                 memory_size: 3,
@@ -109,7 +112,7 @@ fn round_trip_preserves_declaration_order_and_loads_sparse_memory() {
                 data: vec![],
             },
         ],
-    };
+    );
     let bytes = program.to_bytes().unwrap();
     let parsed = TefProgram::from_bytes(&bytes).unwrap();
     assert_eq!(parsed, program);
@@ -222,7 +225,7 @@ fn rejects_short_headers_magic_versions_and_counts() {
         );
     }
     reject_field(&bytes, 0, 1, 0, TefError::InvalidMagic);
-    for version in [0, -1, 2] {
+    for version in [0, -1, 3] {
         reject_field(&bytes, 9, 3, version, TefError::UnsupportedVersion(version));
     }
     for count in [0, -1, M + 1] {
@@ -434,9 +437,9 @@ fn rejects_out_of_range_unmapped_and_non_executable_entries() {
 
 #[test]
 fn accepts_uninitialized_executable_entries_at_both_address_limits() {
-    let mut program = TefProgram {
-        entry: -H,
-        segments: vec![TefSegment {
+    let mut program = TefProgram::new(
+        -H,
+        vec![TefSegment {
             address: -H,
             memory_size: M,
             perms: Permissions {
@@ -445,7 +448,7 @@ fn accepts_uninitialized_executable_entries_at_both_address_limits() {
             },
             data: vec![],
         }],
-    };
+    );
     for entry in [-H, H] {
         program.entry = entry;
         let bytes = program.to_bytes().unwrap();
@@ -481,4 +484,52 @@ fn illegal_instruction_is_rejected_at_execution_time() {
             detail: None
         })
     );
+}
+
+#[test]
+fn tef_v2_round_trips_meta_needs_imports_and_content_hash() {
+    use crate::pkg_meta::{ContentHash, DynaImport, DynaNeed, PackageMeta, SemVer};
+
+    let mut prog = TefProgram {
+        entry: 0,
+        segments: vec![
+            TefSegment {
+                address: 0,
+                memory_size: 6,
+                perms: RX,
+                data: system(Opcode::HALT),
+            },
+            TefSegment {
+                address: -4096,
+                memory_size: 81,
+                perms: RW,
+                data: vec![0; 54],
+            },
+        ],
+        meta: Some(PackageMeta::new(
+            "demo_app",
+            SemVer::new(1, 4, 2),
+            ContentHash::ZERO,
+        )),
+        dyna_needs: vec![DynaNeed {
+            name: "math_dll".into(),
+            version_req: "^1.0.0".into(),
+            preferred_hash: ContentHash::ZERO,
+        }],
+        dyna_imports: vec![DynaImport {
+            need_idx: 0,
+            symbol: "add2".into(),
+            abi_fingerprint: 777,
+            slot_seg_idx: 1,
+            slot_offset: 27,
+        }],
+    };
+    let hash = prog.finalize_hash().unwrap();
+    assert!(!hash.is_zero());
+    assert_eq!(prog.format_version(), crate::tef::TEF_VERSION_V2);
+
+    let bytes = prog.to_bytes().unwrap();
+    let parsed = TefProgram::from_bytes(&bytes).unwrap();
+    assert_eq!(parsed, prog);
+    assert_eq!(parsed.compute_content_hash().unwrap(), hash);
 }

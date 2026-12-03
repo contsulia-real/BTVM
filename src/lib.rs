@@ -2,9 +2,11 @@ pub mod btf;
 #[cfg(feature = "std-host")]
 pub mod cli;
 pub mod core;
+pub mod dyna;
 pub mod host;
 pub mod isa;
 pub mod memory;
+pub mod pkg_meta;
 pub mod tcim;
 pub mod tef;
 pub mod vm;

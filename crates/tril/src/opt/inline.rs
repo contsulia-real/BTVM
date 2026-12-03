@@ -57,6 +57,7 @@ fn is_inlineable_callee(
     if callee.id == caller_id
         || callee.id == main_id
         || callee.symbol == "__init_globals"
+        || callee.extern_link.is_some()
         || callee.has_sret
         || callee.blocks.is_empty()
         || callee.blocks.len() > 12
@@ -515,6 +516,9 @@ pub(super) fn inline_small_funcs(mir: &mut MirProgram, types: &TypeRegistry) {
         let snapshot = mir.funcs.clone();
         let mut inlined_any = false;
         for caller_idx in 0..mir.funcs.len() {
+            if mir.funcs[caller_idx].extern_link.is_some() {
+                continue;
+            }
             let caller_id = mir.funcs[caller_idx].id;
             let mut did_caller = false;
             for _ in 0..16 {

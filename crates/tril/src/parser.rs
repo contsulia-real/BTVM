@@ -11,13 +11,27 @@ mod stmt;
 use expr::{assign_op, expr_to_assign_target, pattern_span, stmt_span};
 
 pub fn parse(tokens: Vec<Token>) -> Result<Program, CompileError> {
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        allow_tlib_extern: false,
+    };
+    parser.parse_program()
+}
+
+pub fn parse_tlib_stub(tokens: Vec<Token>) -> Result<Program, CompileError> {
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        allow_tlib_extern: true,
+    };
     parser.parse_program()
 }
 
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    allow_tlib_extern: bool,
 }
 
 impl Parser {

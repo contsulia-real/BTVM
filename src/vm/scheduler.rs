@@ -249,6 +249,7 @@ impl Vm {
             }
             ScheduleMode::BankParallel => self.execute_parallel_round(index),
         }
+        self.reap_deferred_dyna_libs();
         true
     }
 }

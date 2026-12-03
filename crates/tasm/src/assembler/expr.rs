@@ -17,13 +17,13 @@ impl fmt::Display for AsmError {
 
 impl std::error::Error for AsmError {}
 
-pub(super) type Checked<T> = Result<T, String>;
+pub(crate) type Checked<T> = Result<T, String>;
 
-pub(super) fn on_line<T>(result: Checked<T>, line: usize) -> Result<T, AsmError> {
+pub(crate) fn on_line<T>(result: Checked<T>, line: usize) -> Result<T, AsmError> {
     result.map_err(|message| AsmError { line, message })
 }
 
-pub(super) fn reserved(name: &str) -> bool {
+pub(crate) fn reserved(name: &str) -> bool {
     matches!(
         name,
         "FP" | "fp9"
@@ -40,7 +40,7 @@ pub(super) fn reserved(name: &str) -> bool {
     )
 }
 
-pub(super) fn identifier(input: &str) -> &str {
+pub(crate) fn identifier(input: &str) -> &str {
     if !input.starts_with(|c: char| c == '_' || c.is_alphabetic()) {
         return "";
     }
@@ -50,7 +50,7 @@ pub(super) fn identifier(input: &str) -> &str {
         .unwrap()
 }
 
-pub(super) fn check_name(name: &str) -> Checked<()> {
+pub(crate) fn check_name(name: &str) -> Checked<()> {
     if name.is_empty() || identifier(name) != name {
         return Err(format!("invalid name '{name}'"));
     }
@@ -60,7 +60,7 @@ pub(super) fn check_name(name: &str) -> Checked<()> {
     Ok(())
 }
 
-pub(super) fn parse_trit(byte: u8) -> Option<Trit> {
+pub(crate) fn parse_trit(byte: u8) -> Option<Trit> {
     match byte {
         b'-' => Some(-1),
         b'0' => Some(0),
@@ -70,16 +70,16 @@ pub(super) fn parse_trit(byte: u8) -> Option<Trit> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Symbol {
+pub(crate) enum Symbol {
     Label(i64),
     Constant(i128),
     DeferredEqu(usize),
 }
 
-pub(super) type Symbols<'a> = HashMap<&'a str, Symbol>;
+pub(crate) type Symbols<'a> = HashMap<&'a str, Symbol>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Operator {
+pub(crate) enum Operator {
     Open,
     Positive,
     Negative,
@@ -87,19 +87,19 @@ pub(super) enum Operator {
     Subtract,
 }
 
-pub(super) enum Term<'a> {
+pub(crate) enum Term<'a> {
     Number(i128),
     Label(&'a str),
     Equ(usize),
     Op(Operator),
 }
 
-pub(super) enum Expr<'a> {
+pub(crate) enum Expr<'a> {
     Constant(i128),
     Deferred(Vec<Term<'a>>),
 }
 
-pub(super) enum Adjustment {
+pub(crate) enum Adjustment {
     None,
     RegisterOffset,
     RelativeTo(i64),
@@ -139,11 +139,11 @@ fn number(input: &str, negative: bool) -> Checked<(i128, &str)> {
 }
 
 impl<'a> Expr<'a> {
-    pub(super) fn parse(input: &'a str, symbols: &Symbols<'a>) -> Checked<Self> {
+    pub(crate) fn parse(input: &'a str, symbols: &Symbols<'a>) -> Checked<Self> {
         Self::parse_adjusted(input, symbols, Adjustment::None)
     }
 
-    pub(super) fn parse_adjusted(
+    pub(crate) fn parse_adjusted(
         mut input: &'a str,
         symbols: &Symbols<'a>,
         adjustment: Adjustment,
@@ -252,7 +252,7 @@ impl<'a> Expr<'a> {
         }
     }
 
-    pub(super) fn value(&self, symbols: &Symbols<'a>, equs: &[Option<i128>]) -> Checked<i128> {
+    pub(crate) fn value(&self, symbols: &Symbols<'a>, equs: &[Option<i128>]) -> Checked<i128> {
         match self {
             Self::Constant(value) => Ok(*value),
             Self::Deferred(terms) => eval(terms, symbols, equs),
@@ -299,7 +299,7 @@ fn eval(terms: &[Term<'_>], symbols: &Symbols<'_>, equs: &[Option<i128>]) -> Che
     Ok(stack[0])
 }
 
-pub(super) fn fit(value: i128, width: Width) -> Checked<i64> {
+pub(crate) fn fit(value: i128, width: Width) -> Checked<i64> {
     let bound = i128::from(width.half_bound());
     if !(-bound..=bound).contains(&value) {
         return Err(format!(
@@ -310,13 +310,13 @@ pub(super) fn fit(value: i128, width: Width) -> Checked<i64> {
     Ok(value as i64)
 }
 
-pub(super) struct Field<'a> {
-    expr: Expr<'a>,
-    pub(super) width: Width,
+pub(crate) struct Field<'a> {
+    pub(crate) expr: Expr<'a>,
+    pub(crate) width: Width,
 }
 
 impl<'a> Field<'a> {
-    pub(super) fn new(expr: Expr<'a>, width: Option<Width>) -> Self {
+    pub(crate) fn new(expr: Expr<'a>, width: Option<Width>) -> Self {
         let short_bound = i128::from(Width::W9.half_bound());
         let width = width.unwrap_or_else(|| match expr {
             Expr::Constant(value) if (-short_bound..=short_bound).contains(&value) => Width::W9,

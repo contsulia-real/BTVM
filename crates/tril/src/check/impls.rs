@@ -87,6 +87,8 @@ impl<'ast> Checker<'ast> {
                 owned_locals: vec![],
                 stmts: vec![TypedStmt::Return { value: Some(value) }],
             },
+            extern_link: None,
+            mod_id: None,
             span,
             source_file: None,
         }));

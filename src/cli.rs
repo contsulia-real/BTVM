@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::host::{MountedDir, StdHost};
+use crate::host::{MountedDir, MountedDynaDir, StdHost};
 use crate::tef::TefProgram;
 use crate::vm::{ScheduleMode, Vm};
 
@@ -24,7 +24,7 @@ const DEFAULT_TRACE_LIMIT: usize = 200;
 
 const HELP: &str = "\
 Usage:
-  btvm run <input.tef> [--schedule <round-robin|parallel>] [--profile] [--symbols <file.map>] [--trace] [--trace-limit <N>] [--max-steps <N>] [--dir <path>]... [--ro-dir <path>]... [--memory <address>:<length>]... [-- <prog_args>...]
+  btvm run <input.tef> [--schedule <round-robin|parallel>] [--profile] [--symbols <file.map>] [--trace] [--trace-limit <N>] [--max-steps <N>] [--dir <path>]... [--ro-dir <path>]... [--dyna-dir <path>]... [--store <path>]... [--no-local-dyna] [--memory <address>:<length>]... [-- <prog_args>...]
   btvm --help | -h
   btvm --version | -V
 ";
@@ -36,7 +36,7 @@ enum Command {
 enum CliAction {
     Help,
     Version,
-    Run(Command, Options),
+    Run(Command, Box<Options>),
 }
 
 struct Options {
@@ -48,6 +48,9 @@ struct Options {
     trace_limit: Option<usize>,
     max_steps: Option<u64>,
     dirs: Vec<(PathBuf, bool)>,
+    dyna_dirs: Vec<PathBuf>,
+    dyna_stores: Vec<PathBuf>,
+    no_local_dyna: bool,
     prog_args: Vec<String>,
 }
 
@@ -99,6 +102,9 @@ impl Command {
         let mut trace_limit = None;
         let mut max_steps = None;
         let mut dirs = Vec::new();
+        let mut dyna_dirs = Vec::new();
+        let mut dyna_stores = Vec::new();
+        let mut no_local_dyna = false;
         let mut prog_args = Vec::new();
         while let Some(arg) = args.next() {
             if arg == "--" {
@@ -129,6 +135,21 @@ impl Command {
                         .ok_or("--ro-dir requires a directory path")?;
                     dirs.push((PathBuf::from(path), true));
                 }
+                Some("--dyna-dir") => {
+                    let path = args
+                        .next()
+                        .filter(|path| !looks_like_option(path))
+                        .ok_or("--dyna-dir requires a directory path")?;
+                    dyna_dirs.push(PathBuf::from(path));
+                }
+                Some("--store") => {
+                    let path = args
+                        .next()
+                        .filter(|path| !looks_like_option(path))
+                        .ok_or("--store requires a directory path")?;
+                    dyna_stores.push(PathBuf::from(path));
+                }
+                Some("--no-local-dyna") => no_local_dyna = true,
                 Some("--schedule") => {
                     if schedule.is_some() {
                         return Err("--schedule can only be specified once".into());
@@ -187,6 +208,9 @@ impl Command {
             trace_limit,
             max_steps,
             dirs,
+            dyna_dirs,
+            dyna_stores,
+            no_local_dyna,
             prog_args,
         })
     }
@@ -208,6 +232,9 @@ impl Command {
             trace_limit,
             max_steps,
             dirs,
+            dyna_dirs,
+            dyna_stores,
+            no_local_dyna,
             prog_args,
         } = options;
         match self {
@@ -227,6 +254,35 @@ impl Command {
                         .map_err(|e| file_error("open directory", &path, e))?;
                     mounted.push(dir);
                 }
+                let mut mounted_dyna = Vec::with_capacity(dyna_dirs.len() + 1);
+                for path in dyna_dirs {
+                    let dir = MountedDynaDir::open(&path)
+                        .map_err(|e| file_error("open dyna directory", &path, e))?;
+                    mounted_dyna.push(dir);
+                }
+                let mut mounted_stores = Vec::with_capacity(dyna_stores.len() + 1);
+                for path in dyna_stores {
+                    let dir = MountedDynaDir::open(&path)
+                        .map_err(|e| file_error("open store directory", &path, e))?;
+                    mounted_stores.push(dir);
+                }
+                if !no_local_dyna {
+                    let parent = input
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."));
+                    if parent.is_dir()
+                        && let Ok(local_dir) = MountedDynaDir::open(parent)
+                    {
+                        mounted_dyna.push(local_dir);
+                    }
+                    let local_store = parent.join("dyna");
+                    if local_store.is_dir()
+                        && let Ok(store_dir) = MountedDynaDir::open(&local_store)
+                    {
+                        mounted_stores.push(store_dir);
+                    }
+                }
                 let guest_out = SharedBuffer::default();
                 let guest_err = SharedBuffer::default();
                 let host = if live_stdio {
@@ -239,7 +295,9 @@ impl Command {
                         mounted,
                         prog_args,
                     )
-                };
+                }
+                .with_dyna_dirs(mounted_dyna)
+                .with_dyna_stores(mounted_stores);
                 let mut vm = Vm::load_with_host(&program, Box::new(host))?;
                 vm.set_schedule_mode(schedule);
                 if profile {
@@ -364,7 +422,7 @@ where
     }
     command
         .options(rest.into_iter())
-        .map(|options| CliAction::Run(command, options))
+        .map(|options| CliAction::Run(command, Box::new(options)))
 }
 
 fn run_internal<I, S>(
@@ -382,7 +440,7 @@ where
         Ok(CliAction::Help) => i32::from(out.write_all(HELP.as_bytes()).is_err()),
         Ok(CliAction::Version) => i32::from(out.write_all(VERSION.as_bytes()).is_err()),
         Ok(CliAction::Run(command, options)) => {
-            match command.execute(options, stdin, out, err, live_stdio) {
+            match command.execute(*options, stdin, out, err, live_stdio) {
                 Ok(status) => status,
                 Err(error) => {
                     let _ = writeln!(err, "btvm: {error}");

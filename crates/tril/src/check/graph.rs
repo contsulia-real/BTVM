@@ -175,7 +175,7 @@ pub fn check_loaded_graph_with_kind(
             }
             main_sig.id
         }
-        CompileKind::Lib => FuncId(0),
+        CompileKind::Lib | CompileKind::Dyna => FuncId(0),
     };
 
     // Pass 2: Check all concrete methods & top functions module-by-module in topological order,
@@ -262,6 +262,6 @@ pub fn check_loaded_graph_with_kind(
         globals: checker.globals,
         funcs,
         main_id,
-        is_lib: kind == CompileKind::Lib,
+        is_lib: kind != CompileKind::Bin,
     })
 }

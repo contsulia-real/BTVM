@@ -560,6 +560,9 @@ TDOT.27 [sum], [values], [weights], 729
 | `.utf8 "string"` | P2：将 UTF-8 宿主字符串（支持 `\n`、`\r`、`\t`、`\\`、`\"`、`\0` 转义）逐字节编码为连续 9T Tryte（`0..=255`）写入段数据 |
 | `.zero count` | 实际初始化零数据 |
 | `.reserve count` | 段尾零初始化映射，不占初始化文件数据；可连续累加 |
+| `.meta "name","ver"[,"sha256"]` | TEF v2 / TLIB v2 包身份与 SemVer + SHA-256 内容哈希元数据 |
+| `.dyna_need "name","req"[,"sha256"]` | TEF v2 / TLIB v2 声明运行期依赖的 `.dyna` 共享库与 SemVer 约束 |
+| `.dyna_import idx,"sym",abi,slot` | TEF v2 / TLIB v2 声明由宿主装载器回填的 IAT/GOT 槽位重定位条目 |
 
 `.equ` 可依赖标签；所有影响布局的段地址与数据长度必须在第一遍确定，不允许以尚未确定的标签决定布局。固定宽度数据声明超范围时报错，不进行隐式截断。`.reserve` 后不得再生成该段初始化数据。段长度必须大于零，段名/符号不能重复。权限文本中的字符不得重复，顺序不影响 R/W/X 固定字段编码。源码段顺序即 TEF 段顺序。
 
@@ -575,11 +578,11 @@ TDOT.27 [sum], [values], [weights], 729
 tasm program.tasm -o program.tef [--emit-map program.map]
 tasm -d program.tef -o program.tasm
 tasm --disassemble program.tef -o program.tasm
-tasm --inspect program.tef
-btvm run program.tef [--schedule <round-robin|parallel>] [--profile] [--symbols <file.map>] [--trace] [--trace-limit <N>] [--max-steps <N>] [--dir <path>]... [--ro-dir <path>]... [--memory <addr>:<len>]... [-- <prog_args>...]
+tasm --inspect <program.tef|lib.tlib|shared.dyna>
+btvm run program.tef [--schedule <round-robin|parallel>] [--profile] [--symbols <file.map>] [--trace] [--trace-limit <N>] [--max-steps <N>] [--store <path>]... [--no-local-dyna] [--dyna-dir <path>]... [--dir <path>]... [--ro-dir <path>]... [--memory <addr>:<length>]... [-- <prog_args>...]
 ```
 
-四个工具链二进制（`btvm`、`tasm`、`talc`、`trit`）均支持 `-h`/`--help` 与 `-V`/`--version`。`tasm --emit-map`（与 `talc build --emit-map` / `trit build`）在不改变 TEF v1 线缆格式与无损往返属性的前提下生成附属符号与源码行号映射表（`# BTVM symbol map v1`）；`tasm --inspect` 输出 TEF 头与段权限布局摘要；`trit` 通过 `trit.toml` 组织开发时库与工程管线（二期 `.tlib` 静态库与 `.dyna` 运行时共享库规范详见 [docs/BTVM-Library-Specification.md](BTVM-Library-Specification.md)）。`--memory address:length` 读取宿主可见的最终机器状态（不引入程序内存访问指令）；`--dir <path>`（读写）与 `--ro-dir <path>`（只读）按出现顺序挂载能力沙箱目录（`dir_id = 0, 1, ...`）；`-- <prog_args>...` 透传命令行参数给 `SYS_ARGC`/`SYS_ARGV`；`--symbols` 为 `--profile`、`--trace`/`--trace-limit` 及 Fault 报告附加函数与源码定位；`--max-steps` 用于限制失控循环执行步数（超限返回非零退出码）。当程序使用标准 I/O（或启用 `SYSCALL`）时，Guest 的 `stdout`/`stderr` 直通宿主标准流；VM 自身的状态摘要、`--memory`、`--profile` 与 `--trace` 诊断输出均只进入 `stderr`（或静默），确保 Guest 标准输出可直接参与宿主管道组合。
+四个工具链二进制（`btvm`、`tasm`、`talc`、`trit`）均支持 `-h`/`--help` 与 `-V`/`--version`。TEF 同时支持纯静态 **TEF v1**（`Version = +1`，零外部动态依赖时默认输出、严格保持 Canonical 字节布局）与原生动态链接 **TEF v2**（`Version = +2`，携带 `.meta`、`dyna_needs` 与 `dyna_imports` IAT/GOT 表）。`Vm::load` / `Vm::load_with_host` 在首条指令执行前由虚拟机装载器原生解析、校验 SemVer 与 SHA-256、重定位所有 `.dyna`、拓扑顺序执行 `init` 并回填全部 IAT/GOT 槽位；程序正常退出（`Halted`）时按**逆拓扑装载序**串行执行各 `.dyna` 的 `fini` 析构钩子。`btvm run` 默认只读挂载可信同级目录与 `<parent>/dyna` 视图作为轻量 Store（可用 `--no-local-dyna` 禁用），并支持可重复的 `--store <path>` 与 `--dyna-dir <path>`（均与 `--dir` 严格隔离，禁止 `..` 路径逃逸）。`tasm --emit-map`（与 `talc build --emit-map` / `trit build`）在不改变线缆格式与 `assemble(disassemble(P)) == P` 无损往返属性的前提下生成附属符号与源码行号映射表（`# BTVM symbol map v1`）；`tasm --inspect` 输出 TEF/TLIB/DYNA 版本、包元数据、动态依赖与段权限摘要；`trit` 通过 `trit.toml`、pnpm+Nix 混合内容寻址 Store 与 `trit.lock` 组织库与工程管线（二期 `.tlib` 静态库与 `.dyna` 运行时共享库规范详见 [docs/BTVM-Library-Specification.md](BTVM-Library-Specification.md)）。`--memory address:length` 读取宿主可见的最终机器状态（不引入程序内存访问指令）；`--dir <path>`（读写）与 `--ro-dir <path>`（只读）按出现顺序挂载能力沙箱目录（`dir_id = 0, 1, ...`）；`-- <prog_args>...` 透传命令行参数给 `SYS_ARGC`/`SYS_ARGV`；`--symbols` 为 `--profile`、`--trace`/`--trace-limit` 及 Fault 报告附加函数与源码定位；`--max-steps` 用于限制失控循环执行步数（超限返回非零退出码）。当程序使用标准 I/O（或启用 `SYSCALL`）时，Guest 的 `stdout`/`stderr` 直通宿主标准流；VM 自身的状态摘要、`--memory`、`--profile` 与 `--trace` 诊断输出均只进入 `stderr`（或静默），确保 Guest 标准输出可直接参与宿主管道组合。
 
 ### 9.6 完整执行示例
 
@@ -921,4 +924,4 @@ Rust 引擎新增 `src/host.rs` 定义 `pub trait Host`，将宿主 I/O、时钟
 
 ### 13.5 当前状态
 
-P0、P1、P2（61 条原生语义指令、统一 12 态 `FP` 寻址、ATI v1、13 个原生系统调用、动态内存与 Bank 回收、`Host`/`MemoryHost`/`StdHost` + `cap-std = "4.0.3"` 沙箱 I/O、持久线程池、单指令跨 Bank 并行、5T 压缩块直算与 64 路按需稀疏 Bank，并新增特化编解码、O(1) `code_epoch` 失效 `DecodeCache` / 栈内联零分配解码与 Bank 追踪、整数快速 Bank 哈希、`count == 1` 标量快路径、独立 `tasm` 工具箱 `crates/tasm`（含 `--emit-map` 与 `--inspect`）以及 `btvm run` `--profile`/`--symbols`/`--trace`/`--max-steps` 执行观测）以及 P3（Tril v0.1 原生高级语言、`talc` 编译器（原 `tric` 更名，含 `--kind bin|lib`/`--lib`/`--emit-map`/`--help`/`--version`）、`crates/trit` 工程包管理器（`trit.toml`、`new`/`init`/`check`/`build`/`run`/`test`）、[BTVM-Library-Specification.md](BTVM-Library-Specification.md)（锁定二期 `.tlib`/`.dyna` 规范）、跨基本块 `TCIM-MIR` 保守优化器 `opt`（含精确区间活跃性、`BranchCmp`/`BRCMP` 与 `BranchSign`/`BRS` 融合/特化、循环常量外提 LICM、循环旋转、循环内小叶函数内联、fallthrough `JMP` 省略、死函数/虚表裁剪、单次临时写转发与栈帧压缩）、含 `Queue`/`MinHeap`/`StringSet`/`IntSet`/`std.str` 扩展与 `std.algo` 在内的完整标准库、多文件次级标签与多错误聚合诊断、TASM 源码行号注释、5 个 `.tril` 端到端示范程序）与跨平台 CI 工程化检查均已在 Rust 中完整实现并通过全量验收测试（工作区共 **381 项测试**：`btvm` 178 项 + `tasm` 18 项 + `tril` 183 项 + `trit` 2 项，全部零警告通过，核心库、`tasm` 与 `tril` 零外部依赖、全工作区 Rust 源码零 `unsafe`），当前版本号保持 `0.1.0`（TEF Version `+1`）不变。
+P0、P1、P2（61 条原生语义指令、统一 12 态 `FP` 寻址、ATI v1、13 个基本系统调用与 3 个 `SYS_DYNA_*` 显式动态库调用、动态内存与 Bank 回收、`Host`/`MemoryHost`/`StdHost` + `cap-std = "4.0.3"` 沙箱 I/O、TEF v1/v2 原生动态装载器与 `init`/`fini` 逆拓扑生命周期、SemVer + SHA-256 多版本共存、持久线程池、单指令跨 Bank 并行、5T 压缩块直算与 64 路按需稀疏 Bank，独立 `tasm` 工具箱 `crates/tasm` 含 `--emit-map` 与 `--inspect`）以及 P3（Tril v0.1 原生高级语言、`talc` 编译器、`crates/trit` 工程与 Store 包管理器（`trit.toml`/`trit.lock`/pnpm+Nix Store/`new`/`init`/`check`/`build`/`run`/`test`/`store`/`ldd`）、[BTVM-Library-Specification.md](BTVM-Library-Specification.md)、跨基本块 `TCIM-MIR` 保守优化器 `opt`、完整标准库、多文件次级标签与多错误聚合诊断、端到端示范程序）均已在 Rust 中完整实现并通过全量验收测试；核心执行库、`tasm` 与 `tril` 保持零外部依赖、全工作区 Rust 源码零 `unsafe`，所有 crate 版本保持 `0.1.0`（TEF `v1` 兼容默认、`v2` 支持 `.meta` 与动态链接）。

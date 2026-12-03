@@ -1,0 +1,11 @@
+use greeter_plugin.{PLUGIN_BASE, Greeter, api_version, greet_score}
+
+func main() -> i27 {
+    if api_version() != 2 { return 1 }
+    if greet_score(3, 4) != 112 { return 2 }
+    val g = Greeter.new(10)
+    if g.score(5) != 115 { return 3 }
+    PLUGIN_BASE = 200
+    if greet_score(3, 4) != 212 { return 4 }
+    return 0
+}

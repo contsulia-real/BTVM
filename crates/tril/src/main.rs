@@ -7,8 +7,13 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::Arc;
 
-use tril::{CompileKind, PackageGraph, build_simple_package_graph};
+use btvm::pkg_meta::{ContentHash, PackageMeta, SemVer, VersionReq};
+use tril::{
+    CompileKind, DynaDepSpec, DynaImage, PackageGraph, TlibDepSpec,
+    build_simple_package_graph_with_deps,
+};
 
 const VERSION: &str = concat!("talc ", env!("CARGO_PKG_VERSION"), "\n");
 
@@ -20,7 +25,7 @@ enum EmitKind {
 }
 
 fn usage() -> &'static str {
-    "usage:\n  talc build <input.tril> -o <output.tef> [--kind bin|lib] [--lib <name>=<dir>]... [--emit=tef|mir|tasm] [--emit-map <output.map>]\n  talc check <input.tril> [--kind bin|lib] [--lib <name>=<dir>]... [--emit=mir]\n  talc --help | -h\n  talc --version | -V"
+    "usage:\n  talc build <input.tril> -o <output.tef|output.tlib|output.dyna> [--kind bin|lib|dyna] [--pkg-name <name>] [--pkg-version <semver>] [--lib <name>=<dir>]... [--tlib <name>=<file.tlib>]... [--dyna <name>=<file.dyna>[:<ver_req>]]... [--emit=tef|mir|tasm] [--emit-map <output.map>]\n  talc check <input.tril> [--kind bin|lib|dyna] [--lib <name>=<dir>]... [--tlib <name>=<file.tlib>]... [--dyna <name>=<file.dyna>[:<ver_req>]]... [--emit=mir]\n  talc --help | -h\n  talc --version | -V"
 }
 
 fn looks_like_option(arg: &OsString) -> bool {
@@ -64,17 +69,115 @@ fn parse_kind(raw: &str) -> Result<CompileKind, String> {
     match raw {
         "bin" => Ok(CompileKind::Bin),
         "lib" => Ok(CompileKind::Lib),
-        other => Err(format!("unknown --kind '{other}', expected 'bin' or 'lib'")),
+        "dyna" => Ok(CompileKind::Dyna),
+        other => Err(format!(
+            "unknown --kind '{other}', expected 'bin', 'lib', or 'dyna'"
+        )),
     }
 }
 
-fn package_graph_for_file(entry: &Path, libs: &[(String, PathBuf)]) -> PackageGraph {
+fn parse_tlib_spec(raw: &OsString, seen: &mut HashSet<String>) -> Result<TlibDepSpec, String> {
+    let text = raw
+        .to_str()
+        .ok_or_else(|| "--tlib specification must be valid UTF-8".to_string())?;
+    let Some((name, file)) = text.split_once('=') else {
+        return Err(format!(
+            "invalid --tlib argument '{text}', expected <name>=<file.tlib>"
+        ));
+    };
+    if !is_valid_pkg_alias(name) {
+        return Err(format!("invalid library alias '{name}' in --tlib"));
+    }
+    if name == "std" {
+        return Err("cannot bind library alias 'std' (reserved standard library)".into());
+    }
+    if file.is_empty() {
+        return Err(format!("missing file path for --tlib '{name}'"));
+    }
+    if !seen.insert(name.to_string()) {
+        return Err(format!("duplicate library alias '{name}'"));
+    }
+    let bytes = fs::read(file).map_err(|e| format!("failed to read '{file}': {e}"))?;
+    let archive = tasm::tlib::TlibArchive::from_bytes(&bytes)
+        .map_err(|e| format!("invalid .tlib archive '{file}': {e}"))?;
+    Ok(TlibDepSpec {
+        name: name.to_string(),
+        archive: Arc::new(archive),
+    })
+}
+
+fn parse_dyna_spec(raw: &OsString, seen: &mut HashSet<String>) -> Result<DynaDepSpec, String> {
+    let text = raw
+        .to_str()
+        .ok_or_else(|| "--dyna specification must be valid UTF-8".to_string())?;
+    let Some((name, rhs)) = text.split_once('=') else {
+        return Err(format!(
+            "invalid --dyna argument '{text}', expected <name>=<file.dyna>[:<ver_req>]"
+        ));
+    };
+    if !is_valid_pkg_alias(name) {
+        return Err(format!("invalid library alias '{name}' in --dyna"));
+    }
+    if name == "std" {
+        return Err("cannot bind library alias 'std' (reserved standard library)".into());
+    }
+    let (file, version_req) = if let Some(pos) = rhs.rfind(".dyna:") {
+        let f = &rhs[..pos + 5];
+        let req = rhs[pos + 6..].trim();
+        if req.is_empty() {
+            return Err(format!(
+                "empty version requirement after ':' in --dyna '{name}'"
+            ));
+        }
+        VersionReq::parse(req).map_err(|e| format!("invalid --dyna version req '{req}': {e}"))?;
+        (f, Some(req.to_string()))
+    } else {
+        (rhs, None)
+    };
+    if file.is_empty() {
+        return Err(format!("missing file path for --dyna '{name}'"));
+    }
+    if !seen.insert(name.to_string()) {
+        return Err(format!("duplicate library alias '{name}'"));
+    }
+    let bytes = fs::read(file).map_err(|e| format!("failed to read '{file}': {e}"))?;
+    let image =
+        DynaImage::from_bytes(&bytes).map_err(|e| format!("invalid .dyna image '{file}': {e}"))?;
+    if let Some(req_str) = &version_req {
+        let req =
+            VersionReq::parse(req_str).map_err(|e| format!("invalid --dyna version req: {e}"))?;
+        if !req.matches(&image.meta.version) {
+            return Err(format!(
+                "--dyna '{name}' version requirement '{req_str}' does not match '{}' v{}",
+                image.meta.name, image.meta.version
+            ));
+        }
+    }
+    let runtime_name = Path::new(file)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| format!("invalid .dyna filename '{file}'"))?
+        .to_string();
+    Ok(DynaDepSpec {
+        name: name.to_string(),
+        runtime_name,
+        version_req,
+        image: Arc::new(image),
+    })
+}
+
+fn package_graph_for_file(
+    entry: &Path,
+    libs: &[(String, PathBuf)],
+    tlibs: &[TlibDepSpec],
+    dynas: &[DynaDepSpec],
+) -> PackageGraph {
     let root_dir = entry
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    build_simple_package_graph(root_dir, libs)
+    build_simple_package_graph_with_deps(root_dir, libs, tlibs, dynas)
 }
 
 pub fn run_args<I>(args: I, out: &mut dyn Write, err: &mut dyn Write) -> i32
@@ -94,13 +197,43 @@ where
             let mut input: Option<OsString> = None;
             let mut emit = EmitKind::Tef;
             let mut kind = CompileKind::Bin;
+            let mut pkg_name_opt: Option<String> = None;
+            let mut pkg_version_opt: Option<SemVer> = None;
             let mut libs = Vec::new();
+            let mut tlibs = Vec::new();
+            let mut dynas = Vec::new();
             let mut seen_libs = HashSet::new();
             while let Some(arg) = it.next() {
                 if arg == "--help" || arg == "-h" {
                     return i32::from(writeln!(out, "{}", usage()).is_err());
                 } else if arg == "--version" || arg == "-V" {
                     return i32::from(out.write_all(VERSION.as_bytes()).is_err());
+                } else if arg == "--pkg-name" {
+                    let Some(val) = it.next().and_then(|s| s.into_string().ok()) else {
+                        let _ = writeln!(err, "talc build: --pkg-name requires <name>");
+                        return 2;
+                    };
+                    let tmp_meta = PackageMeta::new(&val, SemVer::ZERO_ONE_ZERO, ContentHash::ZERO);
+                    if let Err(msg) = tmp_meta.validate() {
+                        let _ = writeln!(err, "talc build: {msg}");
+                        return 2;
+                    }
+                    pkg_name_opt = Some(val);
+                } else if arg == "--pkg-version" {
+                    let Some(val) = it.next().and_then(|s| s.into_string().ok()) else {
+                        let _ = writeln!(
+                            err,
+                            "talc build: --pkg-version requires <MAJOR.MINOR.PATCH>"
+                        );
+                        return 2;
+                    };
+                    match SemVer::parse(&val) {
+                        Ok(v) => pkg_version_opt = Some(v),
+                        Err(msg) => {
+                            let _ = writeln!(err, "talc build: {msg}");
+                            return 2;
+                        }
+                    }
                 } else if arg == "--emit=mir" {
                     emit = EmitKind::Mir;
                 } else if arg == "--kind" {
@@ -135,6 +268,30 @@ where
                             return 2;
                         }
                     }
+                } else if arg == "--tlib" {
+                    let Some(spec) = it.next() else {
+                        let _ = writeln!(err, "talc check: --tlib requires <name>=<file.tlib>");
+                        return 2;
+                    };
+                    match parse_tlib_spec(&spec, &mut seen_libs) {
+                        Ok(parsed) => tlibs.push(parsed),
+                        Err(msg) => {
+                            let _ = writeln!(err, "talc check: {msg}\n{}", usage());
+                            return 2;
+                        }
+                    }
+                } else if arg == "--dyna" {
+                    let Some(spec) = it.next() else {
+                        let _ = writeln!(err, "talc check: --dyna requires <name>=<file.dyna>");
+                        return 2;
+                    };
+                    match parse_dyna_spec(&spec, &mut seen_libs) {
+                        Ok(parsed) => dynas.push(parsed),
+                        Err(msg) => {
+                            let _ = writeln!(err, "talc check: {msg}\n{}", usage());
+                            return 2;
+                        }
+                    }
                 } else if looks_like_option(&arg) {
                     let _ = writeln!(
                         err,
@@ -150,7 +307,8 @@ where
                     return 2;
                 }
             }
-            if kind == CompileKind::Lib && emit == EmitKind::Mir {
+            let _ = (&pkg_name_opt, &pkg_version_opt);
+            if kind != CompileKind::Bin && emit == EmitKind::Mir {
                 let _ = writeln!(
                     err,
                     "talc check: --emit=mir requires --kind bin\n{}",
@@ -163,7 +321,7 @@ where
                 return 2;
             };
             let in_file = Path::new(&path);
-            let pkg_graph = package_graph_for_file(in_file, &libs);
+            let pkg_graph = package_graph_for_file(in_file, &libs, &tlibs, &dynas);
             match emit {
                 EmitKind::Mir => match tril::compile_file_to_mir_with_packages(in_file, &pkg_graph)
                 {
@@ -191,7 +349,11 @@ where
             let mut emit_map: Option<OsString> = None;
             let mut emit = EmitKind::Tef;
             let mut kind = CompileKind::Bin;
+            let mut pkg_name_opt: Option<String> = None;
+            let mut pkg_version_opt: Option<SemVer> = None;
             let mut libs = Vec::new();
+            let mut tlibs = Vec::new();
+            let mut dynas = Vec::new();
             let mut seen_libs = HashSet::new();
             while let Some(arg) = it.next() {
                 if arg == "--help" || arg == "-h" {
@@ -250,6 +412,56 @@ where
                             return 2;
                         }
                     }
+                } else if arg == "--tlib" {
+                    let Some(spec) = it.next() else {
+                        let _ = writeln!(err, "talc build: --tlib requires <name>=<file.tlib>");
+                        return 2;
+                    };
+                    match parse_tlib_spec(&spec, &mut seen_libs) {
+                        Ok(parsed) => tlibs.push(parsed),
+                        Err(msg) => {
+                            let _ = writeln!(err, "talc build: {msg}\n{}", usage());
+                            return 2;
+                        }
+                    }
+                } else if arg == "--dyna" {
+                    let Some(spec) = it.next() else {
+                        let _ = writeln!(err, "talc build: --dyna requires <name>=<file.dyna>");
+                        return 2;
+                    };
+                    match parse_dyna_spec(&spec, &mut seen_libs) {
+                        Ok(parsed) => dynas.push(parsed),
+                        Err(msg) => {
+                            let _ = writeln!(err, "talc build: {msg}\n{}", usage());
+                            return 2;
+                        }
+                    }
+                } else if arg == "--pkg-name" {
+                    let Some(val) = it.next().and_then(|s| s.into_string().ok()) else {
+                        let _ = writeln!(err, "talc build: --pkg-name requires <name>");
+                        return 2;
+                    };
+                    let tmp_meta = PackageMeta::new(&val, SemVer::ZERO_ONE_ZERO, ContentHash::ZERO);
+                    if let Err(msg) = tmp_meta.validate() {
+                        let _ = writeln!(err, "talc build: {msg}");
+                        return 2;
+                    }
+                    pkg_name_opt = Some(val);
+                } else if arg == "--pkg-version" {
+                    let Some(val) = it.next().and_then(|s| s.into_string().ok()) else {
+                        let _ = writeln!(
+                            err,
+                            "talc build: --pkg-version requires <MAJOR.MINOR.PATCH>"
+                        );
+                        return 2;
+                    };
+                    match SemVer::parse(&val) {
+                        Ok(v) => pkg_version_opt = Some(v),
+                        Err(msg) => {
+                            let _ = writeln!(err, "talc build: {msg}");
+                            return 2;
+                        }
+                    }
                 } else if arg == "--emit=mir" {
                     emit = EmitKind::Mir;
                 } else if arg == "--emit=tasm" {
@@ -271,13 +483,6 @@ where
                     return 2;
                 }
             }
-            if kind == CompileKind::Lib {
-                let _ = writeln!(
-                    err,
-                    "talc build: precompiled .tlib output via --kind lib is reserved for Phase 2 (see docs/BTVM-Library-Specification.md §3); use `talc check --kind lib` for source libraries"
-                );
-                return 2;
-            }
             if emit != EmitKind::Tef && emit_map.is_some() {
                 let _ = writeln!(
                     err,
@@ -291,7 +496,62 @@ where
                 return 2;
             };
             let in_file = Path::new(&in_path);
-            let pkg_graph = package_graph_for_file(in_file, &libs);
+            let pkg_graph = package_graph_for_file(in_file, &libs, &tlibs, &dynas);
+            if kind == CompileKind::Lib || kind == CompileKind::Dyna {
+                if emit != EmitKind::Tef {
+                    let _ = writeln!(
+                        err,
+                        "talc build: --kind lib/dyna produces binary archives and cannot be combined with --emit=mir or --emit=tasm"
+                    );
+                    return 2;
+                }
+                let Some(out_path) = output else {
+                    let msg = if kind == CompileKind::Lib {
+                        "talc build: missing -o <output.tlib>"
+                    } else {
+                        "talc build: missing -o <output.dyna>"
+                    };
+                    let _ = writeln!(err, "{msg}");
+                    return 2;
+                };
+                let default_name = Path::new(&out_path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .or_else(|| in_file.file_stem().and_then(|s| s.to_str()))
+                    .unwrap_or("lib");
+                let pkg_name = pkg_name_opt.as_deref().unwrap_or(default_name);
+                let meta = PackageMeta::new(
+                    pkg_name,
+                    pkg_version_opt.unwrap_or(SemVer::ZERO_ONE_ZERO),
+                    ContentHash::ZERO,
+                );
+                let res = if kind == CompileKind::Lib {
+                    tril::compile_file_to_tlib_bytes_with_meta_and_packages(
+                        in_file, meta, &pkg_graph,
+                    )
+                } else {
+                    tril::compile_file_to_dyna_bytes_with_meta_and_packages(
+                        in_file, meta, &pkg_graph,
+                    )
+                };
+                return match res {
+                    Ok(bytes) => match fs::write(&out_path, bytes) {
+                        Ok(()) => 0,
+                        Err(e) => {
+                            let _ = writeln!(
+                                err,
+                                "talc: failed to write '{}': {e}",
+                                out_path.to_string_lossy()
+                            );
+                            1
+                        }
+                    },
+                    Err(e) => {
+                        report_compile_error(in_file, &e, err);
+                        1
+                    }
+                };
+            }
             match emit {
                 EmitKind::Mir => match tril::compile_file_to_mir_with_packages(in_file, &pkg_graph)
                 {
@@ -315,9 +575,23 @@ where
                         let _ = writeln!(err, "talc build: missing -o <output.tef>");
                         return 2;
                     };
+                    let bin_meta = if pkg_name_opt.is_some() || pkg_version_opt.is_some() {
+                        let default_name = Path::new(&out_path)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .or_else(|| in_file.file_stem().and_then(|s| s.to_str()))
+                            .unwrap_or("app");
+                        Some(PackageMeta::new(
+                            pkg_name_opt.as_deref().unwrap_or(default_name),
+                            pkg_version_opt.unwrap_or(SemVer::ZERO_ONE_ZERO),
+                            ContentHash::ZERO,
+                        ))
+                    } else {
+                        None
+                    };
                     if let Some(map_path) = emit_map {
-                        match tril::compile_file_to_tef_bytes_with_map_and_packages(
-                            in_file, &pkg_graph,
+                        match tril::compile_file_to_tef_bytes_with_map_meta_and_packages(
+                            in_file, bin_meta, &pkg_graph,
                         ) {
                             Ok((bytes, map)) => {
                                 if let Err(e) = fs::write(&out_path, bytes) {
@@ -344,7 +618,9 @@ where
                             }
                         }
                     } else {
-                        match tril::compile_file_to_tef_bytes_with_packages(in_file, &pkg_graph) {
+                        match tril::compile_file_to_tef_bytes_with_meta_and_packages(
+                            in_file, bin_meta, &pkg_graph,
+                        ) {
                             Ok(bytes) => match fs::write(&out_path, bytes) {
                                 Ok(()) => 0,
                                 Err(e) => {
@@ -433,156 +709,4 @@ fn main() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    #[test]
-    fn talc_check_emits_source_annotated_diagnostics() {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("talc-diag-{}-{stamp}.tril", process::id()));
-        fs::write(&path, "func main() -> i27 {\n    val x: i27 = \"bad\"\n}\n").unwrap();
-
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let code = run_args(
-            [OsString::from("check"), path.as_os_str().to_os_string()],
-            &mut out,
-            &mut err,
-        );
-        let _ = fs::remove_file(&path);
-
-        assert_eq!(code, 1);
-        assert!(out.is_empty());
-        let text = String::from_utf8(err).unwrap();
-        assert!(text.contains("error:"), "{text}");
-        assert!(text.contains("--> "), "{text}");
-        assert!(text.contains("val x: i27 = \"bad\""), "{text}");
-        assert!(text.contains('^'), "{text}");
-    }
-
-    #[test]
-    fn talc_help_version_emit_map_kind_and_lib_work() {
-        for flag in ["--help", "-h"] {
-            let mut out = Vec::new();
-            let mut err = Vec::new();
-            let code = run_args([OsString::from(flag)], &mut out, &mut err);
-            assert_eq!(code, 0);
-            assert!(err.is_empty());
-            let text = String::from_utf8(out).unwrap();
-            assert!(
-                text.contains("--emit-map") && text.contains("--kind") && text.contains("--lib"),
-                "{text}"
-            );
-        }
-        for flag in ["--version", "-V"] {
-            let mut out = Vec::new();
-            let mut err = Vec::new();
-            let code = run_args([OsString::from(flag)], &mut out, &mut err);
-            assert_eq!(code, 0);
-            assert!(err.is_empty());
-            assert_eq!(
-                String::from_utf8(out).unwrap(),
-                format!("talc {}\n", env!("CARGO_PKG_VERSION"))
-            );
-        }
-
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("talc-map-{}-{stamp}", process::id()));
-        let lib_dir = dir.join("mylib");
-        fs::create_dir_all(&lib_dir).unwrap();
-        let lib_file = lib_dir.join("lib.tril");
-        fs::write(
-            &lib_file,
-            "pub func double_plus(x: i27) -> i27 {\n    return (x * 2) + 1\n}\n",
-        )
-        .unwrap();
-
-        // Check library without `main` succeeds with `--kind lib` and fails under default `--kind bin`.
-        let mut lout = Vec::new();
-        let mut lerr = Vec::new();
-        assert_eq!(
-            run_args(
-                [
-                    OsString::from("check"),
-                    lib_file.as_os_str().to_os_string(),
-                    OsString::from("--kind"),
-                    OsString::from("lib"),
-                ],
-                &mut lout,
-                &mut lerr,
-            ),
-            0,
-            "{}",
-            String::from_utf8_lossy(&lerr)
-        );
-        assert_eq!(
-            run_args(
-                [OsString::from("check"), lib_file.as_os_str().to_os_string(),],
-                &mut Vec::new(),
-                &mut lerr,
-            ),
-            1
-        );
-
-        let src = dir.join("app.tril");
-        let tef = dir.join("app.tef");
-        let map = dir.join("app.map");
-        fs::write(
-            &src,
-            "use std.io.println;\nuse mylib;\nfunc main() -> i27 {\n    val v = mylib.double_plus(4);\n    println(\"v=${v}\");\n    return 0;\n}\n",
-        )
-        .unwrap();
-
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let mut lib_spec = OsString::from("mylib=");
-        lib_spec.push(lib_dir.as_os_str());
-        let code = run_args(
-            [
-                OsString::from("build"),
-                src.as_os_str().to_os_string(),
-                OsString::from("--lib"),
-                lib_spec,
-                OsString::from("-o"),
-                tef.as_os_str().to_os_string(),
-                OsString::from("--emit-map"),
-                map.as_os_str().to_os_string(),
-            ],
-            &mut out,
-            &mut err,
-        );
-        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
-        assert!(tef.exists());
-        let map_text = fs::read_to_string(&map).unwrap();
-        assert!(map_text.contains("__fn_main"), "{map_text}");
-        assert!(map_text.contains("app.tril:"), "{map_text}");
-
-        let mut out2 = Vec::new();
-        let mut err2 = Vec::new();
-        let bad = run_args(
-            [
-                OsString::from("build"),
-                src.as_os_str().to_os_string(),
-                OsString::from("--emit=mir"),
-                OsString::from("--emit-map"),
-                map.as_os_str().to_os_string(),
-            ],
-            &mut out2,
-            &mut err2,
-        );
-        let _ = fs::remove_dir_all(&dir);
-        assert_eq!(bad, 2);
-        assert!(
-            String::from_utf8(err2)
-                .unwrap()
-                .contains("--emit-map requires --emit=tef")
-        );
-    }
-}
+mod talc_tests;

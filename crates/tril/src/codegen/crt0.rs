@@ -4,10 +4,17 @@ use btvm::core::H;
 
 use crate::mir::*;
 
-use super::{CODEGEN_SCRATCH_TRITS, Emitter, GUARD_TRITS, TOTAL_STACK_TRITS, fp_offset};
+use super::{
+    CODEGEN_SCRATCH_TRITS, Emitter, GUARD_TRITS, TOTAL_STACK_TRITS, dyna_iat::DynaImportPlan,
+    fp_offset,
+};
 
 impl<'a> Emitter<'a> {
-    pub(super) fn emit_crt0(&mut self) {
+    pub(crate) fn emit_crt0_with_plan(
+        &mut self,
+        tlib_init_hooks: &[String],
+        dyna_plan: &DynaImportPlan,
+    ) {
         let neg_h = -H;
         writeln!(self.code, "__start:").unwrap();
         // 1. Allocate dynamic stack = GUARD_TRITS (bottom none guard) + MAIN_STACK_TRITS (RW).
@@ -47,13 +54,17 @@ impl<'a> Emitter<'a> {
         writeln!(self.code, "    FILL.27 [FP+0], {neg_h}, 1").unwrap();
         writeln!(self.code, "    FILL.27 [FP+27], {neg_h}, 1").unwrap();
 
-        if !self.mir.globals.is_empty() {
-            let init_fn = self
-                .mir
-                .funcs
-                .iter()
-                .find(|f| f.symbol == "__init_globals")
-                .expect("__init_globals emitted when globals exist");
+        let _ = dyna_plan;
+        // Bootstrap runtime metadata headers, static `.tlib` init hooks, and global initializers.
+
+        for hook in tlib_init_hooks {
+            writeln!(self.code, "    GETFP [FP-27]").unwrap();
+            writeln!(self.code, "    SETFP [FP-54]").unwrap();
+            writeln!(self.code, "    JAL [FP+0], {hook}").unwrap();
+            writeln!(self.code, "    SETFP [[FP+27]]").unwrap();
+        }
+
+        if let Some(init_fn) = self.mir.funcs.iter().find(|f| f.symbol == "__init_globals") {
             let child_off = init_fn.io_size;
             writeln!(self.code, "    GETFP [FP-{}]", child_off - 27).unwrap();
             writeln!(self.code, "    SETFP [FP-{child_off}]").unwrap();
@@ -263,13 +274,21 @@ impl<'a> Emitter<'a> {
             }
             PlaceRoot::ReturnSlot => fp_offset(54 + total_off),
             PlaceRoot::Global(idx) => {
-                let name = &self.mir.globals[idx].name;
+                if self.mir.globals[idx]
+                    .extern_link
+                    .as_ref()
+                    .is_some_and(|e| e.dyna_dep.is_some())
+                {
+                    let got_slot = format!("[__got_g_{idx}]");
+                    return self.indirect_ptr_with_offset(func, &got_slot, total_off, slot);
+                }
+                let label = self.global_label(idx);
                 if total_off == 0 {
-                    format!("[__g_{idx}_{name}]")
+                    format!("[{label}]")
                 } else if total_off > 0 {
-                    format!("[__g_{idx}_{name}+{total_off}]")
+                    format!("[{label}+{total_off}]")
                 } else {
-                    format!("[__g_{idx}_{name}{total_off}]")
+                    format!("[{label}{total_off}]")
                 }
             }
             PlaceRoot::IndirectParam(idx) => {
@@ -349,21 +368,28 @@ impl<'a> Emitter<'a> {
                 }
             }
             PlaceRoot::Global(idx) => {
-                let name = &self.mir.globals[idx].name;
+                if self.mir.globals[idx]
+                    .extern_link
+                    .as_ref()
+                    .is_some_and(|e| e.dyna_dep.is_some())
+                {
+                    let got_slot = format!("[__got_g_{idx}]");
+                    if total_off == 0 {
+                        writeln!(self.code, "    COPY {dst_27t}, {got_slot}, 27").unwrap();
+                    } else {
+                        writeln!(self.code, "    FILL.27 {t_const}, {total_off}, 1").unwrap();
+                        writeln!(self.code, "    ADD.27 {dst_27t}, {got_slot}, {t_const}, 1")
+                            .unwrap();
+                    }
+                    return;
+                }
+                let label = self.global_label(idx);
                 if total_off == 0 {
-                    writeln!(self.code, "    FILL.27 {dst_27t}, __g_{idx}_{name}, 1").unwrap();
+                    writeln!(self.code, "    FILL.27 {dst_27t}, {label}, 1").unwrap();
                 } else if total_off > 0 {
-                    writeln!(
-                        self.code,
-                        "    FILL.27 {dst_27t}, __g_{idx}_{name}+{total_off}, 1"
-                    )
-                    .unwrap();
+                    writeln!(self.code, "    FILL.27 {dst_27t}, {label}+{total_off}, 1").unwrap();
                 } else {
-                    writeln!(
-                        self.code,
-                        "    FILL.27 {dst_27t}, __g_{idx}_{name}{total_off}, 1"
-                    )
-                    .unwrap();
+                    writeln!(self.code, "    FILL.27 {dst_27t}, {label}{total_off}, 1").unwrap();
                 }
             }
         }
@@ -381,7 +407,7 @@ impl<'a> Emitter<'a> {
         writeln!(self.code, "    FILL.1 {}, 0, 1", fp_offset(-end_neg)).unwrap();
     }
 
-    pub(super) fn emit_func(&mut self, func: &MirFunc) {
+    pub(crate) fn emit_func(&mut self, func: &MirFunc) {
         if func.source_line > 0 {
             if let Some(ref file) = func.source_file {
                 writeln!(self.code, "; {}:{}", file, func.source_line).unwrap();

@@ -13,16 +13,16 @@ pub(super) fn unwrap_pair(input: &str, open: char, close: char) -> Option<&str> 
     Some(input.strip_prefix(open)?.strip_suffix(close)?.trim())
 }
 
-#[derive(Clone, Copy)]
-enum AddressBase {
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum AddressBase {
     Absolute,
     Pc,
     Fp,
 }
 
-pub(super) struct Address<'a> {
-    field: Field<'a>,
-    base: AddressBase,
+pub(crate) struct Address<'a> {
+    pub(crate) field: Field<'a>,
+    pub(crate) base: AddressBase,
     indirect: bool,
 }
 
@@ -106,7 +106,7 @@ impl<'a> Address<'a> {
     }
 }
 
-pub(super) enum OperandPlan<'a> {
+pub(crate) enum OperandPlan<'a> {
     Addr(Address<'a>),
     Target(Address<'a>),
     Next,
@@ -170,8 +170,8 @@ impl<'a> OperandPlan<'a> {
         })
     }
 
-    fn resolve(&self, value: &impl Fn(&Field<'a>) -> Checked<i64>) -> Checked<Operand> {
-        let address = |addr: &Address<'a>| value(&addr.field).map(|v| addr.descriptor(v));
+    fn resolve(&self, value: &mut impl FnMut(&Field<'a>) -> Checked<i64>) -> Checked<Operand> {
+        let mut address = |addr: &Address<'a>| value(&addr.field).map(|v| addr.descriptor(v));
         Ok(match self {
             Self::Addr(addr) => Operand::Addr(address(addr)?),
             Self::Target(addr) => Operand::Target(TargetDesc::Addr(address(addr)?)),
@@ -186,14 +186,14 @@ impl<'a> OperandPlan<'a> {
     }
 }
 
-pub(super) struct InstructionPlan<'a> {
-    spec: &'static OpcodeSpec,
+pub(crate) struct InstructionPlan<'a> {
+    pub(crate) spec: &'static OpcodeSpec,
     mode: InstructionMode,
-    operands: Vec<OperandPlan<'a>>,
+    pub(crate) operands: Vec<OperandPlan<'a>>,
 }
 
 impl<'a> InstructionPlan<'a> {
-    pub(super) fn parse(
+    pub(crate) fn parse(
         command: &str,
         input: &'a str,
         pc: i64,
@@ -242,11 +242,14 @@ impl<'a> InstructionPlan<'a> {
         })
     }
 
-    pub(super) fn encode(&self, value: impl Fn(&Field<'a>) -> Checked<i64>) -> Checked<Vec<Trit>> {
+    pub(crate) fn encode(
+        &self,
+        mut value: impl FnMut(&Field<'a>) -> Checked<i64>,
+    ) -> Checked<Vec<Trit>> {
         let operands = self
             .operands
             .iter()
-            .map(|operand| operand.resolve(&value))
+            .map(|operand| operand.resolve(&mut value))
             .collect::<Checked<_>>()?;
         Ok(encode_instruction(&Instruction {
             opcode: self.spec.opcode,
@@ -254,9 +257,73 @@ impl<'a> InstructionPlan<'a> {
             operands,
         }))
     }
+
+    pub(crate) fn encode_with_offsets(
+        &self,
+        mut resolve: impl FnMut(&Field<'a>, i64, AddressBase) -> Checked<i64>,
+    ) -> Checked<Vec<Trit>> {
+        let mut cur_off = 6i64 + if self.spec.subop.is_some() { 3 } else { 0 };
+        let mut operands = Vec::with_capacity(self.operands.len());
+        for plan in &self.operands {
+            let (prefix_trits, op, total_trits) = match plan {
+                OperandPlan::Next => (0, Operand::Target(TargetDesc::Next), 4),
+                OperandPlan::Addr(addr) => {
+                    let prefix = if addr.base == AddressBase::Fp { 4 } else { 2 };
+                    let val = resolve(&addr.field, cur_off + prefix, addr.base)?;
+                    let w = i64::from(addr.field.width.trits());
+                    (prefix, Operand::Addr(addr.descriptor(val)), prefix + w)
+                }
+                OperandPlan::Target(addr) => {
+                    let prefix = if addr.base == AddressBase::Fp { 4 } else { 2 };
+                    let val = resolve(&addr.field, cur_off + prefix, addr.base)?;
+                    let w = i64::from(addr.field.width.trits());
+                    (
+                        prefix,
+                        Operand::Target(TargetDesc::Addr(addr.descriptor(val))),
+                        prefix + w,
+                    )
+                }
+                OperandPlan::Quantity(field) => {
+                    let val = resolve(field, cur_off + 1, AddressBase::Absolute)?;
+                    let w = i64::from(field.width.trits());
+                    let q = if field.width == Width::W9 {
+                        QtyDesc::Imm9(val as i16)
+                    } else {
+                        QtyDesc::Imm27(val)
+                    };
+                    (1, Operand::Quantity(q), 1 + w)
+                }
+                OperandPlan::MemoryQuantity(addr) => {
+                    let prefix = 1 + if addr.base == AddressBase::Fp { 4 } else { 2 };
+                    let val = resolve(&addr.field, cur_off + prefix, addr.base)?;
+                    let w = i64::from(addr.field.width.trits());
+                    (
+                        prefix,
+                        Operand::Quantity(QtyDesc::Indirect(addr.descriptor(val))),
+                        prefix + w,
+                    )
+                }
+                OperandPlan::Immediate(field) => {
+                    let val = resolve(field, cur_off, AddressBase::Absolute)?;
+                    let w = i64::from(field.width.trits());
+                    (0, Operand::Immediate(val), w)
+                }
+            };
+            let _ = prefix_trits;
+            operands.push(op);
+            cur_off += total_trits;
+        }
+        let encoded = encode_instruction(&Instruction {
+            opcode: self.spec.opcode,
+            mode: self.mode,
+            operands,
+        });
+        debug_assert_eq!(encoded.len() as i64, cur_off);
+        Ok(encoded)
+    }
 }
 
-pub(super) fn arguments(input: &str, count: usize) -> Checked<Vec<&str>> {
+pub(crate) fn arguments(input: &str, count: usize) -> Checked<Vec<&str>> {
     if count == 0 && input.is_empty() {
         return Ok(Vec::new());
     }
@@ -299,7 +366,7 @@ pub(super) fn count<'a>(
     Ok(value as i64)
 }
 
-pub(super) fn split_comment(line: &str) -> (&str, Option<&str>) {
+pub(crate) fn split_comment(line: &str) -> (&str, Option<&str>) {
     let mut quoted = false;
     let mut chars = line.char_indices();
     while let Some((i, ch)) = chars.next() {
@@ -315,7 +382,7 @@ pub(super) fn split_comment(line: &str) -> (&str, Option<&str>) {
     (line, None)
 }
 
-pub(super) fn parse_source_comment(
+pub(crate) fn parse_source_comment(
     comment: &str,
     current_file: &mut Option<String>,
     current_line: &mut Option<u32>,
@@ -349,7 +416,7 @@ pub(super) fn parse_source_comment(
     }
 }
 
-pub(super) fn utf8_literal(input: &str) -> Checked<String> {
+pub(crate) fn utf8_literal(input: &str) -> Checked<String> {
     let mut chars = input
         .strip_prefix('"')
         .ok_or("expected a quoted UTF-8 string")?

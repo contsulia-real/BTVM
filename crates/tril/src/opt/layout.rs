@@ -317,7 +317,7 @@ pub(super) fn compact_unused_locals(func: &mut MirFunc, types: &TypeRegistry) {
     func.locals_trits = cur;
 }
 
-pub(super) fn prune_unreachable_funcs(mir: &mut MirProgram) {
+pub(super) fn prune_unreachable_funcs(mir: &mut MirProgram, extra_roots: &[crate::hir::FuncId]) {
     if mir.funcs.is_empty() {
         return;
     }
@@ -327,11 +327,17 @@ pub(super) fn prune_unreachable_funcs(mir: &mut MirProgram) {
     let mut reachable_vtables = vec![false; num_vtables];
     let mut queue = VecDeque::new();
 
-    if mir.main_id.0 < num_funcs {
+    if extra_roots.is_empty() && mir.main_id.0 < num_funcs {
         reachable_funcs[mir.main_id.0] = true;
         queue.push_back(mir.main_id.0);
     }
-    if !mir.globals.is_empty() {
+    for &root in extra_roots {
+        if root.0 < num_funcs && !reachable_funcs[root.0] {
+            reachable_funcs[root.0] = true;
+            queue.push_back(root.0);
+        }
+    }
+    if mir.globals.iter().any(|g| g.extern_link.is_none()) {
         for (idx, f) in mir.funcs.iter().enumerate() {
             if f.symbol == "__init_globals" && !reachable_funcs[idx] {
                 reachable_funcs[idx] = true;
@@ -429,7 +435,11 @@ pub(super) fn prune_unreachable_funcs(mir: &mut MirProgram) {
         }
     }
 
-    mir.main_id = func_remap[mir.main_id.0].expect("main_id reachable");
+    mir.main_id = if mir.main_id.0 < func_remap.len() {
+        func_remap[mir.main_id.0].unwrap_or(crate::hir::FuncId(0))
+    } else {
+        crate::hir::FuncId(0)
+    };
     mir.funcs = new_funcs;
     mir.vtables = new_vtables;
 }

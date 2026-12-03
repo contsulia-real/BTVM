@@ -25,7 +25,7 @@ impl Vm {
             }
             return;
         }
-        let result = self.dispatch_syscall(resp_addr, nr, [a0, a1, a2, a3]);
+        let result = self.dispatch_syscall(index, resp_addr, nr, [a0, a1, a2, a3]);
         let (status, r0, r1) = match result {
             Ok((r0, r1)) if (-H..=H).contains(&r0) && (-H..=H).contains(&r1) => (0, r0, r1),
             Ok(_) => (SysError::Eoverflow.code(), 0, 0),
@@ -53,6 +53,7 @@ impl Vm {
 
     fn dispatch_syscall(
         &mut self,
+        index: usize,
         resp_addr: i64,
         nr: i64,
         args: [i64; 4],
@@ -312,6 +313,12 @@ impl Vm {
                 Self::exclusive(&mut self.memory).protect_region(a0, a1, perms)?;
                 Ok((0, 0))
             }
+            // 27 SYS_DYNA_OPEN(dir_id, path_ptr, path_len, flags)
+            27 => self.sys_dyna_open(index, a0, a1, a2, a3),
+            // 28 SYS_DYNA_SYM(lib_handle, sym_ptr, sym_len, expected_abi_fp)
+            28 => self.sys_dyna_sym(a0, a1, a2, a3),
+            // 29 SYS_DYNA_CLOSE(lib_handle, mode)
+            29 => self.sys_dyna_close(index, a0, a1),
             _ => Err(SysError::Enosys),
         }
     }

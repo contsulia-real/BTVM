@@ -1,0 +1,11 @@
+use std.io.println
+use math_core.{Vector2, clamp_i27, scaled_dot}
+
+func main() -> i27 {
+    val a = Vector2 { x: 3, y: 4 }
+    val b = Vector2 { x: 5, y: 6 }
+    val s = scaled_dot(a, b)
+    val c = clamp_i27(s, 0, 300)
+    println("scaled=${s} clamped=${c}")
+    return 0
+}

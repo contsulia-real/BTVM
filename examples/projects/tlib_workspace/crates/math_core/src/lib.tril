@@ -1,0 +1,24 @@
+pub val SCALE_FACTOR: i27 = 10
+
+pub struct Vector2 {
+    pub val x: i27
+    pub val y: i27
+
+    pub func dot(self, other: Vector2) -> i27 {
+        return self.x * other.x + self.y * other.y
+    }
+}
+
+pub func clamp_i27(value: i27, low: i27, high: i27) -> i27 {
+    if value < low {
+        return low
+    }
+    if value > high {
+        return high
+    }
+    return value
+}
+
+pub func scaled_dot(a: Vector2, b: Vector2) -> i27 {
+    return a.dot(b) * SCALE_FACTOR
+}

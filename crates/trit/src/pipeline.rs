@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -5,12 +6,18 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use tril::pkg_meta::{ContentHash, PackageMeta};
 use tril::{CompileKind, diag::CompileError};
 
+mod build;
+pub mod inspect;
+
 use crate::manifest::{
-    LoadedPackage, ProjectContext, TargetKind, build_package_graph_for_entry, find_lib_entry,
-    validate_package_name,
+    LoadedPackage, ProjectContext, TargetKind, build_package_graph_for_entry,
+    build_package_graph_with_report, collect_declared_dyna_dirs, find_lib_entry,
 };
+pub use build::build_context;
+use build::{BuildClosure, build_lib_or_dyna_entry};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EmitMode {
@@ -23,6 +30,7 @@ pub enum EmitMode {
 pub enum TargetSelector {
     Default,
     Lib,
+    Dyna,
     Bin,
     Example(String),
 }
@@ -35,6 +43,8 @@ pub struct RunOptions {
     pub trace_limit: Option<usize>,
     pub max_steps: Option<u64>,
     pub dirs: Vec<(PathBuf, bool)>,
+    pub dyna_dirs: Vec<PathBuf>,
+    pub stores: Vec<PathBuf>,
     pub prog_args: Vec<String>,
 }
 
@@ -50,75 +60,15 @@ pub fn scaffold_project(
     is_lib: bool,
     create_dir: bool,
 ) -> Result<(), String> {
-    let raw_name = match explicit_name {
-        Some(n) => n.to_string(),
-        None => dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| format!("cannot infer package name from '{}'", dir.display()))?
-            .replace('-', "_"),
-    };
-    validate_package_name(&raw_name)?;
-
-    if create_dir {
-        if dir.exists() {
-            return Err(format!("destination '{}' already exists", dir.display()));
-        }
-        fs::create_dir_all(dir)
-            .map_err(|e| format!("failed to create '{}': {e}", dir.display()))?;
-    }
-    let manifest_path = dir.join("trit.toml");
-    if manifest_path.exists() {
-        return Err(format!("'{}' already exists", manifest_path.display()));
-    }
-
-    let src_dir = dir.join("src");
-    fs::create_dir_all(&src_dir)
-        .map_err(|e| format!("failed to create '{}': {e}", src_dir.display()))?;
-
-    let kind_str = if is_lib { "lib" } else { "bin" };
-    let manifest = format!(
-        "[package]\nname = \"{raw_name}\"\nversion = \"0.1.0\"\nkind = \"{kind_str}\"\n\n[dependencies]\n"
-    );
-    fs::write(&manifest_path, manifest)
-        .map_err(|e| format!("failed to write '{}': {e}", manifest_path.display()))?;
-
-    if is_lib {
-        let lib_file = src_dir.join("lib.tril");
-        if !lib_file.exists() {
-            fs::write(
-                &lib_file,
-                "pub func sum2(a: i27, b: i27) -> i27 {\n    return a + b\n}\n",
-            )
-            .map_err(|e| format!("failed to write '{}': {e}", lib_file.display()))?;
-        }
-        let tests_dir = dir.join("tests");
-        fs::create_dir_all(&tests_dir)
-            .map_err(|e| format!("failed to create '{}': {e}", tests_dir.display()))?;
-        let test_file = tests_dir.join("basic.tril");
-        if !test_file.exists() {
-            fs::write(
-                &test_file,
-                format!(
-                    "use {raw_name}.sum2\n\nfunc main() -> i27 {{\n    if sum2(2, 3) != 5 {{ return 1 }}\n    return 0\n}}\n"
-                ),
-            )
-            .map_err(|e| format!("failed to write '{}': {e}", test_file.display()))?;
-        }
-    } else {
-        let main_file = src_dir.join("main.tril");
-        if !main_file.exists() {
-            fs::write(
-                &main_file,
-                "use std.io.println\n\nfunc main() -> i27 {\n    println(\"Hello from Tril!\")\n    return 0\n}\n",
-            )
-            .map_err(|e| format!("failed to write '{}': {e}", main_file.display()))?;
-        }
-    }
-    Ok(())
+    crate::templates::create_from_template(
+        if is_lib { "lib" } else { "bin" },
+        dir,
+        explicit_name,
+        create_dir,
+    )
 }
 
-fn render_compile_error(entry: &Path, err: &CompileError) -> String {
+pub(super) fn render_compile_error(entry: &Path, err: &CompileError) -> String {
     if err.file().is_some()
         && err.source().is_some()
         && err
@@ -132,7 +82,7 @@ fn render_compile_error(entry: &Path, err: &CompileError) -> String {
     err.render_with_fallback(&entry.display().to_string(), src.as_deref())
 }
 
-fn find_example_entry(pkg: &LoadedPackage, name: &str) -> Result<PathBuf, String> {
+pub(super) fn find_example_entry(pkg: &LoadedPackage, name: &str) -> Result<PathBuf, String> {
     let candidate = pkg.dir.join("examples").join(format!("{name}.tril"));
     if candidate.is_file() {
         return Ok(candidate);
@@ -143,7 +93,7 @@ fn find_example_entry(pkg: &LoadedPackage, name: &str) -> Result<PathBuf, String
     ))
 }
 
-fn bin_entry(pkg: &LoadedPackage) -> Result<PathBuf, String> {
+pub(super) fn bin_entry(pkg: &LoadedPackage) -> Result<PathBuf, String> {
     let candidate = pkg.dir.join("src").join("main.tril");
     if candidate.is_file() {
         return Ok(candidate);
@@ -174,6 +124,18 @@ pub fn check_context(
                 tril::check_file_with_packages(&lib_entry, &graph, CompileKind::Lib)
                     .map_err(|e| render_compile_error(&lib_entry, &e))?;
                 let _ = writeln!(out, "   Checking {} (lib)", pkg.pkg_name);
+            }
+            TargetSelector::Dyna => {
+                let Some((lib_root, lib_entry)) = find_lib_entry(&pkg.dir) else {
+                    return Err(format!(
+                        "dynamic library target not found for '{}' (expected `src/lib.tril`)",
+                        pkg.pkg_name
+                    ));
+                };
+                let graph = build_package_graph_for_entry(pkg, lib_root, false, false)?;
+                tril::check_file_with_packages(&lib_entry, &graph, CompileKind::Dyna)
+                    .map_err(|e| render_compile_error(&lib_entry, &e))?;
+                let _ = writeln!(out, "   Checking {} (dyna)", pkg.pkg_name);
             }
             TargetSelector::Bin => {
                 let main_path = bin_entry(pkg)?;
@@ -206,6 +168,20 @@ pub fn check_context(
                         ));
                     }
                 }
+                if pkg.kinds.contains(&TargetKind::Dyna) {
+                    if let Some((lib_root, lib_entry)) = find_lib_entry(&pkg.dir) {
+                        let graph = build_package_graph_for_entry(pkg, lib_root, false, false)?;
+                        tril::check_file_with_packages(&lib_entry, &graph, CompileKind::Dyna)
+                            .map_err(|e| render_compile_error(&lib_entry, &e))?;
+                        let _ = writeln!(out, "   Checking {} (dyna)", pkg.pkg_name);
+                        checked_any = true;
+                    } else if pkg.kinds == [TargetKind::Dyna] {
+                        return Err(format!(
+                            "package '{}' declares `kind = \"dyna\"` but `src/lib.tril` is missing",
+                            pkg.pkg_name
+                        ));
+                    }
+                }
                 if pkg.kinds.contains(&TargetKind::Bin) {
                     let main_path = pkg.dir.join("src").join("main.tril");
                     if main_path.is_file() {
@@ -233,134 +209,6 @@ pub fn check_context(
     }
     let _ = err;
     Ok(())
-}
-
-pub fn build_context(
-    ctx: &ProjectContext,
-    sel: &TargetSelector,
-    emit: EmitMode,
-    out: &mut dyn Write,
-) -> Result<Option<BuiltArtifact>, String> {
-    let out_base = ctx.target_dir.join("tril");
-    fs::create_dir_all(&out_base)
-        .map_err(|e| format!("failed to create '{}': {e}", out_base.display()))?;
-
-    let mut last_artifact = None;
-    for pkg in &ctx.packages {
-        match sel {
-            TargetSelector::Lib => {
-                return Err(format!(
-                    "cannot emit precompiled .tlib archive for '{}' yet: `.tlib` static linking is specified in docs/BTVM-Library-Specification.md §3 for Phase 2 (use `trit check --lib` for Phase 1 library verification)",
-                    pkg.pkg_name
-                ));
-            }
-            TargetSelector::Bin => {
-                let main_path = bin_entry(pkg)?;
-                let artifact = build_entry(
-                    pkg,
-                    &main_path,
-                    pkg.dir.join("src"),
-                    &pkg.pkg_name,
-                    &out_base,
-                    emit,
-                    out,
-                )?;
-                last_artifact = artifact;
-            }
-            TargetSelector::Example(name) => {
-                let ex_path = find_example_entry(pkg, name)?;
-                let ex_out = out_base.join("examples");
-                fs::create_dir_all(&ex_out)
-                    .map_err(|e| format!("failed to create '{}': {e}", ex_out.display()))?;
-                let artifact = build_entry(
-                    pkg,
-                    &ex_path,
-                    pkg.dir.join("examples"),
-                    name,
-                    &ex_out,
-                    emit,
-                    out,
-                )?;
-                last_artifact = artifact;
-            }
-            TargetSelector::Default => {
-                if pkg.kinds.contains(&TargetKind::Lib)
-                    && let Some((lib_root, lib_entry)) = find_lib_entry(&pkg.dir)
-                {
-                    let graph = build_package_graph_for_entry(pkg, lib_root, false, false)?;
-                    tril::check_file_with_packages(&lib_entry, &graph, CompileKind::Lib)
-                        .map_err(|e| render_compile_error(&lib_entry, &e))?;
-                    let _ = writeln!(out, "   Checked {} (lib)", pkg.pkg_name);
-                }
-                if pkg.kinds.contains(&TargetKind::Bin) {
-                    let main_path = pkg.dir.join("src").join("main.tril");
-                    if main_path.is_file() {
-                        let artifact = build_entry(
-                            pkg,
-                            &main_path,
-                            pkg.dir.join("src"),
-                            &pkg.pkg_name,
-                            &out_base,
-                            emit,
-                            out,
-                        )?;
-                        last_artifact = artifact;
-                    }
-                }
-            }
-        }
-    }
-    Ok(last_artifact)
-}
-
-fn build_entry(
-    pkg: &LoadedPackage,
-    entry_path: &Path,
-    entry_dir: PathBuf,
-    artifact_stem: &str,
-    out_dir: &Path,
-    emit: EmitMode,
-    out: &mut dyn Write,
-) -> Result<Option<BuiltArtifact>, String> {
-    let graph = build_package_graph_for_entry(pkg, entry_dir, true, false)?;
-    match emit {
-        EmitMode::Mir => {
-            let mir = tril::compile_file_to_mir_with_packages(entry_path, &graph)
-                .map_err(|e| render_compile_error(entry_path, &e))?;
-            let path = out_dir.join(format!("{artifact_stem}.mir"));
-            fs::write(&path, format!("{mir}"))
-                .map_err(|e| format!("failed to write '{}': {e}", path.display()))?;
-            let _ = writeln!(out, "   Compiled {} -> {}", pkg.pkg_name, path.display());
-            Ok(None)
-        }
-        EmitMode::Tasm => {
-            let tasm = tril::compile_file_to_tasm_with_packages(entry_path, &graph)
-                .map_err(|e| render_compile_error(entry_path, &e))?;
-            let path = out_dir.join(format!("{artifact_stem}.tasm"));
-            fs::write(&path, tasm)
-                .map_err(|e| format!("failed to write '{}': {e}", path.display()))?;
-            let _ = writeln!(out, "   Compiled {} -> {}", pkg.pkg_name, path.display());
-            Ok(None)
-        }
-        EmitMode::Tef => {
-            let (bytes, map) =
-                tril::compile_file_to_tef_bytes_with_map_and_packages(entry_path, &graph)
-                    .map_err(|e| render_compile_error(entry_path, &e))?;
-            let tef_path = out_dir.join(format!("{artifact_stem}.tef"));
-            let map_path = out_dir.join(format!("{artifact_stem}.map"));
-            fs::write(&tef_path, bytes)
-                .map_err(|e| format!("failed to write '{}': {e}", tef_path.display()))?;
-            fs::write(&map_path, map)
-                .map_err(|e| format!("failed to write '{}': {e}", map_path.display()))?;
-            let _ = writeln!(
-                out,
-                "   Finished {} -> {}",
-                pkg.pkg_name,
-                tef_path.display()
-            );
-            Ok(Some(BuiltArtifact { tef_path, map_path }))
-        }
-    }
 }
 
 pub fn locate_btvm_binary() -> PathBuf {
@@ -417,12 +265,69 @@ fn append_run_flags(args: &mut Vec<OsString>, artifact: &BuiltArtifact, opts: &R
         args.push(OsString::from(if *ro { "--ro-dir" } else { "--dir" }));
         args.push(dir.as_os_str().to_os_string());
     }
+    for dir in &opts.dyna_dirs {
+        args.push(OsString::from("--dyna-dir"));
+        args.push(dir.as_os_str().to_os_string());
+    }
+    for store in &opts.stores {
+        args.push(OsString::from("--store"));
+        args.push(store.as_os_str().to_os_string());
+    }
     if !opts.prog_args.is_empty() {
         args.push(OsString::from("--"));
         for a in &opts.prog_args {
             args.push(OsString::from(a));
         }
     }
+}
+
+fn merged_dyna_dirs(
+    ctx: &ProjectContext,
+    pkg: &LoadedPackage,
+    include_dev: bool,
+    explicit: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |p: PathBuf| {
+        if seen.insert(p.clone()) {
+            out.push(p);
+        }
+    };
+    for p in explicit {
+        push(p.clone());
+    }
+    for p in collect_declared_dyna_dirs(pkg, include_dev) {
+        push(p);
+    }
+    let tril_out = ctx.target_dir.join("tril");
+    let has_built_dyna = fs::read_dir(&tril_out).is_ok_and(|entries| {
+        entries
+            .filter_map(Result::ok)
+            .any(|e| e.path().extension().is_some_and(|ext| ext == "dyna"))
+    });
+    if has_built_dyna {
+        push(tril_out);
+    }
+    out
+}
+
+fn merged_stores(ctx: &ProjectContext, explicit: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |p: PathBuf| {
+        if seen.insert(p.clone()) {
+            out.push(p);
+        }
+    };
+    for p in explicit {
+        push(p.clone());
+    }
+    let view_dir = ctx.target_dir.join("tril").join("dyna");
+    if view_dir.is_dir() {
+        push(view_dir);
+    }
+    out
 }
 
 pub fn run_context(
@@ -446,9 +351,13 @@ pub fn run_context(
     let artifact = build_context(ctx, &effective_sel, EmitMode::Tef, err)?
         .ok_or_else(|| "no runnable binary target produced".to_string())?;
 
+    let mut run_opts = opts.clone();
+    run_opts.dyna_dirs = merged_dyna_dirs(ctx, &ctx.packages[0], false, &opts.dyna_dirs);
+    run_opts.stores = merged_stores(ctx, &opts.stores);
+
     let btvm = locate_btvm_binary();
     let mut cmd_args = Vec::new();
-    append_run_flags(&mut cmd_args, &artifact, opts);
+    append_run_flags(&mut cmd_args, &artifact, &run_opts);
     if live_stdio {
         let status = Command::new(&btvm)
             .args(&cmd_args)
@@ -473,9 +382,33 @@ pub fn test_context(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<i32, String> {
-    let tests_out = ctx.target_dir.join("tril").join("tests");
+    let tril_out = ctx.target_dir.join("tril");
+    let tests_out = tril_out.join("tests");
     fs::create_dir_all(&tests_out)
         .map_err(|e| format!("failed to create '{}': {e}", tests_out.display()))?;
+    let mut test_acc = BuildClosure::default();
+    for pkg in &ctx.packages {
+        for d in collect_declared_dyna_dirs(pkg, true) {
+            if !test_acc.search_dirs.contains(&d) {
+                test_acc.search_dirs.push(d);
+            }
+        }
+        if pkg.kinds.contains(&TargetKind::Dyna)
+            && let Some((lib_root, lib_entry)) = find_lib_entry(&pkg.dir)
+        {
+            build_lib_or_dyna_entry(
+                ctx,
+                pkg,
+                &lib_entry,
+                lib_root,
+                &tril_out,
+                EmitMode::Tef,
+                true,
+                &mut test_acc,
+                out,
+            )?;
+        }
+    }
 
     let btvm = locate_btvm_binary();
     let mut passed = 0usize;
@@ -506,9 +439,22 @@ pub fn test_context(
                 continue;
             }
 
-            let graph = build_package_graph_for_entry(pkg, tests_dir.clone(), true, true)?;
-            let compiled =
-                tril::compile_file_to_tef_bytes_with_map_and_packages(&test_path, &graph);
+            let (graph, report) = build_package_graph_with_report(
+                pkg,
+                tests_dir.clone(),
+                true,
+                true,
+                Some(&tril_out),
+                Some(&ctx.root_dir),
+            )?;
+            test_acc.absorb_report(report);
+            test_acc.finalize(ctx, &tril_out)?;
+            let meta = PackageMeta::new(&pkg.pkg_name, pkg.semver, ContentHash::ZERO);
+            let compiled = tril::compile_file_to_tef_bytes_with_map_meta_and_packages(
+                &test_path,
+                Some(meta),
+                &graph,
+            );
             let (bytes, map) = match compiled {
                 Ok(pair) => pair,
                 Err(e) => {
@@ -528,6 +474,8 @@ pub fn test_context(
                 .map_err(|e| format!("failed to write '{}': {e}", map_path.display()))?;
 
             let mut run_opts = opts.clone();
+            run_opts.dyna_dirs = merged_dyna_dirs(ctx, pkg, true, &opts.dyna_dirs);
+            run_opts.stores = merged_stores(ctx, &opts.stores);
             if run_opts.max_steps.is_none() {
                 run_opts.max_steps = Some(50_000_000);
             }

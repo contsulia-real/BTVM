@@ -30,6 +30,8 @@ pub struct TypedGlobal {
     pub ty: Type,
     pub is_var: bool,
     pub init: Option<TypedExpr>,
+    pub extern_link: Option<crate::ast::ExternLink>,
+    pub mod_id: Option<crate::module::ModuleId>,
     pub span: Span,
 }
 
@@ -52,6 +54,8 @@ pub struct TypedFunc {
     pub return_type: Type,
     pub locals: Vec<TypedVar>,
     pub body: TypedBlock,
+    pub extern_link: Option<crate::ast::ExternLink>,
+    pub mod_id: Option<crate::module::ModuleId>,
     pub span: Span,
     pub source_file: Option<String>,
 }

@@ -1,0 +1,216 @@
+use std.sys
+
+pub val ABI_ANY: i27 = 0
+pub val ABI_UNIT_0: i27 = 526274996565
+pub val ABI_UNIT_1_I27: i27 = 991012384062
+pub val ABI_I27_0: i27 = -2644736637313
+pub val ABI_I27_1: i27 = 2260067397924
+pub val ABI_I27_2: i27 = -2202537114522
+pub val ABI_I27_3: i27 = 2417177700657
+
+pub func call_raw_unit_0(fn_addr: i27) -> unit {
+    var target: i27 = fn_addr
+    unsafe {
+        asm {
+            COPY [FP-864], [target], 27
+            GETFP [FP-1053]
+            SETFP [FP-1080]
+            JAL [FP+0], [FP+216]
+            SETFP [[FP+27]]
+        }
+    }
+}
+
+pub func call_raw_unit_1(fn_addr: i27, a0: i27) -> unit {
+    var target: i27 = fn_addr
+    var arg0: i27 = a0
+    unsafe {
+        asm {
+            COPY [FP-864], [target], 27
+            COPY [FP-1026], [arg0], 27
+            GETFP [FP-1053]
+            SETFP [FP-1080]
+            JAL [FP+0], [FP+216]
+            SETFP [[FP+27]]
+        }
+    }
+}
+
+pub func call_raw_i27_0(fn_addr: i27) -> i27 {
+    var target: i27 = fn_addr
+    var out: i27 = 0
+    unsafe {
+        asm {
+            COPY [FP-864], [target], 27
+            GETFP [FP-1053]
+            SETFP [FP-1080]
+            JAL [FP+0], [FP+216]
+            SETFP [[FP+27]]
+            COPY [out], [FP-1026], 27
+        }
+    }
+    return out
+}
+
+pub func call_raw_i27_1(fn_addr: i27, a0: i27) -> i27 {
+    var target: i27 = fn_addr
+    var arg0: i27 = a0
+    var out: i27 = 0
+    unsafe {
+        asm {
+            COPY [FP-864], [target], 27
+            COPY [FP-999], [arg0], 27
+            GETFP [FP-1053]
+            SETFP [FP-1080]
+            JAL [FP+0], [FP+216]
+            SETFP [[FP+27]]
+            COPY [out], [FP-1026], 27
+        }
+    }
+    return out
+}
+
+pub func call_raw_i27_2(fn_addr: i27, a0: i27, a1: i27) -> i27 {
+    var target: i27 = fn_addr
+    var arg0: i27 = a0
+    var arg1: i27 = a1
+    var out: i27 = 0
+    unsafe {
+        asm {
+            COPY [FP-864], [target], 27
+            COPY [FP-999], [arg0], 27
+            COPY [FP-972], [arg1], 27
+            GETFP [FP-1053]
+            SETFP [FP-1080]
+            JAL [FP+0], [FP+216]
+            SETFP [[FP+27]]
+            COPY [out], [FP-1026], 27
+        }
+    }
+    return out
+}
+
+pub func call_raw_i27_3(fn_addr: i27, a0: i27, a1: i27, a2: i27) -> i27 {
+    var target: i27 = fn_addr
+    var arg0: i27 = a0
+    var arg1: i27 = a1
+    var arg2: i27 = a2
+    var out: i27 = 0
+    unsafe {
+        asm {
+            COPY [FP-864], [target], 27
+            COPY [FP-999], [arg0], 27
+            COPY [FP-972], [arg1], 27
+            COPY [FP-945], [arg2], 27
+            GETFP [FP-1053]
+            SETFP [FP-1080]
+            JAL [FP+0], [FP+216]
+            SETFP [[FP+27]]
+            COPY [out], [FP-1026], 27
+        }
+    }
+    return out
+}
+
+pub struct DynaLib {
+    var handle: i27
+
+    func drop(var self) -> unit {
+        if self.handle > 0 {
+            val h = self.handle
+            self.handle = -1
+            val _c = sys.syscall(sys.SYS_DYNA_CLOSE, h, sys.DYNA_CLOSE_DEFER, 0, 0)
+        }
+    }
+
+    pub func open(dir_id: i27, path: string) -> Result<DynaLib, Error> {
+        val resp = sys.syscall(sys.SYS_DYNA_OPEN, dir_id, path.data_addr(), path.len(), 0)
+        if resp.status != 0 {
+            return Err(Error { code: resp.status })
+        }
+        return Ok(DynaLib { handle: resp.r0 })
+    }
+
+    pub func open_default(path: string) -> Result<DynaLib, Error> {
+        return DynaLib.open(0, path)
+    }
+
+    pub func raw_handle(self) -> i27 {
+        return self.handle
+    }
+
+    pub func resolve_raw(self, name: string, expected_abi_fp: i27) -> Result<i27, Error> {
+        if self.handle <= 0 {
+            return Err(Error { code: sys.EBADF })
+        }
+        val resp = sys.syscall(
+            sys.SYS_DYNA_SYM,
+            self.handle,
+            name.data_addr(),
+            name.len(),
+            expected_abi_fp,
+        )
+        if resp.status != 0 {
+            return Err(Error { code: resp.status })
+        }
+        return Ok(resp.r0)
+    }
+
+    pub func close(var self) -> Result<unit, Error> {
+        if self.handle <= 0 {
+            return Err(Error { code: sys.EBADF })
+        }
+        val h = self.handle
+        self.handle = -1
+        val resp = sys.syscall(sys.SYS_DYNA_CLOSE, h, sys.DYNA_CLOSE_NOW, 0, 0)
+        if resp.status != 0 {
+            return Err(Error { code: resp.status })
+        }
+        return Ok
+    }
+
+    pub func close_deferred(var self) -> Result<unit, Error> {
+        if self.handle <= 0 {
+            return Err(Error { code: sys.EBADF })
+        }
+        val h = self.handle
+        self.handle = -1
+        val resp = sys.syscall(sys.SYS_DYNA_CLOSE, h, sys.DYNA_CLOSE_DEFER, 0, 0)
+        if resp.status != 0 {
+            return Err(Error { code: resp.status })
+        }
+        return Ok
+    }
+
+    pub func call_unit_0(self, name: string) -> Result<unit, Error> {
+        val addr = self.resolve_raw(name, ABI_UNIT_0)?
+        call_raw_unit_0(addr)
+        return Ok
+    }
+
+    pub func call_unit_1(self, name: string, a0: i27) -> Result<unit, Error> {
+        val addr = self.resolve_raw(name, ABI_UNIT_1_I27)?
+        call_raw_unit_1(addr, a0)
+        return Ok
+    }
+
+    pub func call_i27_0(self, name: string) -> Result<i27, Error> {
+        val addr = self.resolve_raw(name, ABI_I27_0)?
+        return Ok(call_raw_i27_0(addr))
+    }
+
+    pub func call_i27_1(self, name: string, a0: i27) -> Result<i27, Error> {
+        val addr = self.resolve_raw(name, ABI_I27_1)?
+        return Ok(call_raw_i27_1(addr, a0))
+    }
+
+    pub func call_i27_2(self, name: string, a0: i27, a1: i27) -> Result<i27, Error> {
+        val addr = self.resolve_raw(name, ABI_I27_2)?
+        return Ok(call_raw_i27_2(addr, a0, a1))
+    }
+
+    pub func call_i27_3(self, name: string, a0: i27, a1: i27, a2: i27) -> Result<i27, Error> {
+        val addr = self.resolve_raw(name, ABI_I27_3)?
+        return Ok(call_raw_i27_3(addr, a0, a1, a2))
+    }
+}

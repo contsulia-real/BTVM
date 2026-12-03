@@ -1,9 +1,12 @@
 use std::collections::BTreeMap;
 
 use crate::core::H;
+use crate::dyna::DynaImage;
+use crate::pkg_meta::DynaNeed;
 
 use super::{
     ClockId, FileKind, Host, OpenFlags, SeekWhence, Stat, SysError, Timestamp, normalized_key,
+    pick_best_dyna_candidate,
 };
 
 #[derive(Clone, Debug)]
@@ -41,6 +44,8 @@ pub struct MemoryHost {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     dirs: Vec<MemDir>,
+    dyna_dirs: Vec<BTreeMap<String, Vec<u8>>>,
+    dyna_stores: Vec<BTreeMap<String, Vec<u8>>>,
     fds: BTreeMap<i64, MemFd>,
     args: Vec<String>,
     monotonic: (i128, i128),
@@ -70,6 +75,8 @@ impl MemoryHost {
             stdout: Vec::new(),
             stderr: Vec::new(),
             dirs: Vec::new(),
+            dyna_dirs: Vec::new(),
+            dyna_stores: Vec::new(),
             fds,
             args: Vec::new(),
             monotonic: (0, 0),
@@ -124,6 +131,57 @@ impl MemoryHost {
 
     pub fn set_fail_next_io(&mut self, fail: bool) {
         self.fail_next_io = fail;
+    }
+
+    pub fn mount_dyna_dir(&mut self) -> i64 {
+        let id = self.dyna_dirs.len() as i64;
+        self.dyna_dirs.push(BTreeMap::new());
+        id
+    }
+
+    pub fn mount_dyna_store(&mut self) -> i64 {
+        let id = self.dyna_stores.len() as i64;
+        self.dyna_stores.push(BTreeMap::new());
+        id
+    }
+
+    pub fn insert_store_dyna(
+        &mut self,
+        store_id: i64,
+        bytes: impl Into<Vec<u8>>,
+    ) -> Result<String, SysError> {
+        let idx = usize::try_from(store_id).map_err(|_| SysError::Enoent)?;
+        let store = self.dyna_stores.get_mut(idx).ok_or(SysError::Enoent)?;
+        let raw: Vec<u8> = bytes.into();
+        let mut img = DynaImage::from_bytes(&raw).map_err(|_| SysError::Einval)?;
+        if img.meta.content_hash.is_zero() {
+            img.meta.content_hash = img.compute_content_hash().map_err(|_| SysError::Einval)?;
+        }
+        let key = format!("{}/{}.dyna", img.meta.store_key(), img.meta.name);
+        store.insert(key.clone(), raw);
+        Ok(key)
+    }
+
+    pub fn insert_dyna(
+        &mut self,
+        dir_id: i64,
+        path: &str,
+        bytes: impl Into<Vec<u8>>,
+    ) -> Result<(), SysError> {
+        let idx = usize::try_from(dir_id).map_err(|_| SysError::Enoent)?;
+        let dir = self.dyna_dirs.get_mut(idx).ok_or(SysError::Enoent)?;
+        let key = normalized_key(path)?;
+        dir.insert(key, bytes.into());
+        Ok(())
+    }
+
+    pub fn mount_dyna(&mut self, path: &str, bytes: impl Into<Vec<u8>>) -> i64 {
+        if self.dyna_dirs.is_empty() {
+            self.mount_dyna_dir();
+        }
+        self.insert_dyna(0, path, bytes)
+            .expect("valid relative .dyna path in test mount");
+        0
     }
 
     pub fn mount_dir(&mut self, read_only: bool) -> i64 {
@@ -398,5 +456,28 @@ impl Host for MemoryHost {
             return Err(SysError::Eoverflow);
         }
         Ok(len as i64)
+    }
+
+    fn load_dyna(&mut self, dir_id: i64, path: &str) -> Result<(String, Vec<u8>), SysError> {
+        let idx = usize::try_from(dir_id).map_err(|_| SysError::Enoent)?;
+        let dir = self.dyna_dirs.get(idx).ok_or(SysError::Enoent)?;
+        let key = normalized_key(path)?;
+        let bytes = dir.get(&key).ok_or(SysError::Enoent)?.clone();
+        Ok((format!("mem:{idx}:{key}"), bytes))
+    }
+
+    fn resolve_dyna_need(&mut self, need: &DynaNeed) -> Result<(String, Vec<u8>), SysError> {
+        let mut candidates: Vec<(String, &[u8])> = Vec::new();
+        for (idx, store) in self.dyna_stores.iter().enumerate() {
+            for (k, bytes) in store {
+                candidates.push((format!("mem-store:{idx}:{k}"), bytes.as_slice()));
+            }
+        }
+        for (idx, dir) in self.dyna_dirs.iter().enumerate() {
+            for (k, bytes) in dir {
+                candidates.push((format!("mem:{idx}:{k}"), bytes.as_slice()));
+            }
+        }
+        pick_best_dyna_candidate(need, candidates)
     }
 }

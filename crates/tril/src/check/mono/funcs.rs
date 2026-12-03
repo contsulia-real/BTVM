@@ -440,25 +440,32 @@ impl<'ast> Checker<'ast> {
             param_ids.push(pid);
         }
 
-        let typed_body = fn_ctx
-            .check_block(&decl.body)
-            .map_err(|e| fn_ctx.checker.attach_mod_err(mod_id, e))?;
-        let always_returns = !fn_ctx.reachable;
-        if sig.return_type != Type::Unit && !always_returns {
-            return Err(self.attach_mod_err(
-                mod_id,
-                CompileError::new(
-                    decl.span,
-                    format!(
-                        "function '{}' must explicitly `return` on all control-flow paths",
-                        decl.name
+        let typed_body = if decl.extern_link.is_some() {
+            TypedBlock {
+                owned_locals: Vec::new(),
+                stmts: Vec::new(),
+            }
+        } else {
+            let typed_body = fn_ctx
+                .check_block(&decl.body)
+                .map_err(|e| fn_ctx.checker.attach_mod_err(mod_id, e))?;
+            let always_returns = !fn_ctx.reachable;
+            if sig.return_type != Type::Unit && !always_returns {
+                return Err(self.attach_mod_err(
+                    mod_id,
+                    CompileError::new(
+                        decl.span,
+                        format!(
+                            "function '{}' must explicitly `return` on all control-flow paths",
+                            decl.name
+                        ),
                     ),
-                ),
-            ));
-        }
-
-        fn_ctx.finish_var_param_clears(id);
-        fn_ctx.finish_global_returns(id);
+                ));
+            }
+            fn_ctx.finish_var_param_clears(id);
+            fn_ctx.finish_global_returns(id);
+            typed_body
+        };
         let locals = std::mem::take(&mut fn_ctx.locals);
         self.funcs[id.0] = Some(TypedFunc {
             id,
@@ -467,6 +474,8 @@ impl<'ast> Checker<'ast> {
             return_type: sig.return_type,
             locals,
             body: typed_body,
+            extern_link: decl.extern_link.clone(),
+            mod_id: Some(mod_id),
             span: decl.span,
             source_file: self
                 .module_sources

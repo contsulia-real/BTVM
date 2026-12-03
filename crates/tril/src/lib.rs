@@ -13,11 +13,15 @@ pub mod module;
 pub mod opt;
 pub mod parser;
 pub mod span;
+pub mod tlib_abi;
+pub mod tlib_emit;
+pub mod tlib_source;
 pub mod types;
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use btvm::tef::TefProgram;
 
@@ -25,19 +29,58 @@ pub use crate::check::CompileKind;
 use crate::diag::CompileError;
 use crate::mir::MirProgram;
 pub use crate::module::{PackageGraph, PackageId, PackageSpec};
+pub use btvm::dyna::DynaImage;
+pub use btvm::{pkg_meta, tef};
+pub use tasm::tlib::TlibArchive;
+
+/// Precompiled `.tlib` package input for package graph construction.
+#[derive(Clone, Debug)]
+pub struct TlibDepSpec {
+    pub name: String,
+    pub archive: Arc<tasm::tlib::TlibArchive>,
+}
+
+/// Precompiled `.dyna` shared library input for implicit DLL linking (`--dyna`).
+#[derive(Clone, Debug)]
+pub struct DynaDepSpec {
+    pub name: String,
+    pub runtime_name: String,
+    pub version_req: Option<String>,
+    pub image: Arc<DynaImage>,
+}
 
 /// Builds a two-layer `PackageGraph` for CLI `--lib <name>=<dir>` invocations.
 pub fn build_simple_package_graph(root_dir: PathBuf, libs: &[(String, PathBuf)]) -> PackageGraph {
+    build_simple_package_graph_with_tlibs(root_dir, libs, &[])
+}
+
+/// Builds a two-layer `PackageGraph` combining `--lib` source dirs and `--tlib` archives.
+pub fn build_simple_package_graph_with_tlibs(
+    root_dir: PathBuf,
+    libs: &[(String, PathBuf)],
+    tlibs: &[TlibDepSpec],
+) -> PackageGraph {
+    build_simple_package_graph_with_deps(root_dir, libs, tlibs, &[])
+}
+
+/// Builds a two-layer `PackageGraph` combining `--lib`, `--tlib`, and `--dyna` dependencies.
+pub fn build_simple_package_graph_with_deps(
+    root_dir: PathBuf,
+    libs: &[(String, PathBuf)],
+    tlibs: &[TlibDepSpec],
+    dynas: &[DynaDepSpec],
+) -> PackageGraph {
     let mut deps = HashMap::new();
-    let mut packages = Vec::with_capacity(libs.len() + 1);
+    let mut packages = Vec::with_capacity(libs.len() + tlibs.len() + dynas.len() + 1);
     packages.push(PackageSpec {
         id: PackageId(0),
         name: String::new(),
         source: Box::new(module::FsModuleSource { root_dir }),
         deps: HashMap::new(),
+        tlib_archive: None,
     });
-    for (idx, (alias, dir)) in libs.iter().enumerate() {
-        let pkg_id = PackageId(idx + 1);
+    for (alias, dir) in libs {
+        let pkg_id = PackageId(packages.len());
         deps.insert(alias.clone(), pkg_id);
         packages.push(PackageSpec {
             id: pkg_id,
@@ -46,6 +89,36 @@ pub fn build_simple_package_graph(root_dir: PathBuf, libs: &[(String, PathBuf)])
                 root_dir: dir.clone(),
             }),
             deps: HashMap::new(),
+            tlib_archive: None,
+        });
+    }
+    for tlib in tlibs {
+        let pkg_id = PackageId(packages.len());
+        deps.insert(tlib.name.clone(), pkg_id);
+        packages.push(PackageSpec {
+            id: pkg_id,
+            name: tlib.name.clone(),
+            source: Box::new(tlib_source::TlibModuleSource::new(
+                &tlib.name,
+                &tlib.archive,
+            )),
+            deps: HashMap::new(),
+            tlib_archive: Some(Arc::clone(&tlib.archive)),
+        });
+    }
+    for dyna in dynas {
+        let pkg_id = PackageId(packages.len());
+        deps.insert(dyna.name.clone(), pkg_id);
+        packages.push(PackageSpec {
+            id: pkg_id,
+            name: dyna.name.clone(),
+            source: Box::new(tlib_source::DynaModuleSource::with_version_req(
+                &dyna.name,
+                dyna.version_req.clone(),
+                &dyna.image,
+            )),
+            deps: HashMap::new(),
+            tlib_archive: None,
         });
     }
     packages[0].deps = deps;
@@ -255,14 +328,89 @@ pub fn compile_file_to_tef_bytes_with_map(
     Ok((bytes, map))
 }
 
+/// Compiles a Tril library entry file with external package dependencies to serialized `.tlib` bytes.
+/// Compiles a Tril file with external package dependencies to a serialized `.tlib` archive.
+pub fn compile_file_to_tlib_bytes_with_packages(
+    entry_path: &Path,
+    pkg_name: &str,
+    packages: &PackageGraph,
+) -> Result<Vec<u8>, CompileError> {
+    compile_file_to_tlib_bytes_with_meta_and_packages(
+        entry_path,
+        btvm::pkg_meta::PackageMeta::new(
+            pkg_name,
+            btvm::pkg_meta::SemVer::ZERO_ONE_ZERO,
+            btvm::pkg_meta::ContentHash::ZERO,
+        ),
+        packages,
+    )
+}
+
+/// Like `compile_file_to_tlib_bytes_with_packages`, embedding explicit `PackageMeta` and finalized hash.
+pub fn compile_file_to_tlib_bytes_with_meta_and_packages(
+    entry_path: &Path,
+    meta: btvm::pkg_meta::PackageMeta,
+    packages: &PackageGraph,
+) -> Result<Vec<u8>, CompileError> {
+    let (entry_src, stem, entry_file) = read_entry_parts(entry_path)?;
+    let graph =
+        module::load_program_with_packages(&entry_src, stem.as_deref(), &entry_file, packages)?;
+    let archive = tlib_emit::compile_graph_to_tlib_with_meta(&graph, meta)?;
+    archive.to_bytes().map_err(|err| {
+        CompileError::new(span::Span::default(), format!("TLIB encode error: {err}"))
+    })
+}
+
+/// Compiles a Tril library entry file with external package dependencies to serialized `.dyna` bytes.
+pub fn compile_file_to_dyna_bytes_with_packages(
+    entry_path: &Path,
+    pkg_name: &str,
+    packages: &PackageGraph,
+) -> Result<Vec<u8>, CompileError> {
+    compile_file_to_dyna_bytes_with_meta_and_packages(
+        entry_path,
+        btvm::pkg_meta::PackageMeta::new(
+            pkg_name,
+            btvm::pkg_meta::SemVer::ZERO_ONE_ZERO,
+            btvm::pkg_meta::ContentHash::ZERO,
+        ),
+        packages,
+    )
+}
+
+/// Like `compile_file_to_dyna_bytes_with_packages`, embedding explicit `PackageMeta` and finalized hash.
+pub fn compile_file_to_dyna_bytes_with_meta_and_packages(
+    entry_path: &Path,
+    meta: btvm::pkg_meta::PackageMeta,
+    packages: &PackageGraph,
+) -> Result<Vec<u8>, CompileError> {
+    let (entry_src, stem, entry_file) = read_entry_parts(entry_path)?;
+    let graph =
+        module::load_program_with_packages(&entry_src, stem.as_deref(), &entry_file, packages)?;
+    let image = tlib_emit::compile_graph_to_dyna_with_meta(&graph, meta)?;
+    image.to_bytes().map_err(|err| {
+        CompileError::new(span::Span::default(), format!("DYNA encode error: {err}"))
+    })
+}
+
 /// Compiles a Tril file with external package dependencies to serialized TEF binary bytes.
 pub fn compile_file_to_tef_bytes_with_packages(
     entry_path: &Path,
     packages: &PackageGraph,
 ) -> Result<Vec<u8>, CompileError> {
-    let tasm = compile_file_to_tasm_with_packages(entry_path, packages)?;
-    let program = assemble_tasm(&tasm)?;
-    encode_tef_bytes(&program)
+    let (bytes, _) = compile_file_to_tef_bytes_with_map_and_packages(entry_path, packages)?;
+    Ok(bytes)
+}
+
+/// Like `compile_file_to_tef_bytes_with_packages`, attaching optional `PackageMeta` (producing TEF v2).
+pub fn compile_file_to_tef_bytes_with_meta_and_packages(
+    entry_path: &Path,
+    meta: Option<btvm::pkg_meta::PackageMeta>,
+    packages: &PackageGraph,
+) -> Result<Vec<u8>, CompileError> {
+    let (bytes, _) =
+        compile_file_to_tef_bytes_with_map_meta_and_packages(entry_path, meta, packages)?;
+    Ok(bytes)
 }
 
 /// Compiles a Tril file with external package dependencies to TEF bytes and a symbol/source-line map.
@@ -270,8 +418,32 @@ pub fn compile_file_to_tef_bytes_with_map_and_packages(
     entry_path: &Path,
     packages: &PackageGraph,
 ) -> Result<(Vec<u8>, String), CompileError> {
-    let tasm = compile_file_to_tasm_with_packages(entry_path, packages)?;
-    let (program, map) = assemble_tasm_with_map(&tasm)?;
+    compile_file_to_tef_bytes_with_map_meta_and_packages(entry_path, None, packages)
+}
+
+/// Like `compile_file_to_tef_bytes_with_map_and_packages`, attaching optional `PackageMeta` and finalized hash.
+pub fn compile_file_to_tef_bytes_with_map_meta_and_packages(
+    entry_path: &Path,
+    meta: Option<btvm::pkg_meta::PackageMeta>,
+    packages: &PackageGraph,
+) -> Result<(Vec<u8>, String), CompileError> {
+    let (entry_src, stem, entry_file) = read_entry_parts(entry_path)?;
+    let graph =
+        module::load_program_with_packages(&entry_src, stem.as_deref(), &entry_file, packages)?;
+    let typed = check::check_loaded_graph_with_kind(&graph, CompileKind::Bin)?;
+    let mut mir = lower::lower_program(&typed);
+    opt::optimize_program(&mut mir);
+    let (mut program, map) = if graph.tlib_archives.is_empty() {
+        let tasm = codegen::emit_tasm_with_meta(&mir, meta.as_ref());
+        assemble_tasm_with_map(&tasm)?
+    } else {
+        tlib_emit::compile_graph_to_tef_via_linker_with_meta(&graph, &mir, meta.as_ref())?
+    };
+    if program.meta.is_some() {
+        program.finalize_hash().map_err(|err| {
+            CompileError::new(span::Span::default(), format!("TEF hash error: {err}"))
+        })?;
+    }
     let bytes = encode_tef_bytes(&program)?;
     Ok((bytes, map))
 }

@@ -23,6 +23,7 @@ pub struct PackageSpec {
     pub name: String,
     pub source: Box<dyn ModuleSource>,
     pub deps: HashMap<String, PackageId>,
+    pub tlib_archive: Option<std::sync::Arc<tasm::tlib::TlibArchive>>,
 }
 
 pub struct PackageGraph {
@@ -70,6 +71,7 @@ pub struct LoadedGraph {
     pub modules: Vec<LoadedModule>,
     pub topo_order: Vec<ModuleId>,
     pub entry_id: ModuleId,
+    pub tlib_archives: Vec<std::sync::Arc<tasm::tlib::TlibArchive>>,
 }
 
 pub trait ModuleSource {
@@ -77,6 +79,40 @@ pub trait ModuleSource {
     fn read_module(&self, path: &[String]) -> Result<String, String>;
     fn display_path(&self, path: &[String]) -> String {
         format!("{}.tril", path.join("/"))
+    }
+    fn is_tlib_stub(&self) -> bool {
+        false
+    }
+    fn dyna_dep_ref(&self) -> Option<crate::ast::DynaDepRef> {
+        None
+    }
+}
+
+fn stamp_dyna_dep(prog: &mut Program, dep_ref: &crate::ast::DynaDepRef) {
+    let stamp = |link: &mut Option<crate::ast::ExternLink>| {
+        if let Some(ext) = link
+            && let Some(dep) = &mut ext.dyna_dep
+            && dep.name.is_empty()
+        {
+            *dep = dep_ref.clone();
+        }
+    };
+    for item in &mut prog.items {
+        match item {
+            TopItem::Func(f) => stamp(&mut f.extern_link),
+            TopItem::Binding(b) => stamp(&mut b.extern_link),
+            TopItem::Struct(s) => {
+                for m in &mut s.methods {
+                    stamp(&mut m.extern_link);
+                }
+            }
+            TopItem::Extend(ext) => {
+                for m in &mut ext.methods {
+                    stamp(&mut m.extern_link);
+                }
+            }
+            TopItem::Use(_) | TopItem::Enum(_) | TopItem::Interface(_) => {}
+        }
     }
 }
 
@@ -170,6 +206,7 @@ pub fn builtin_std_source(path: &[String]) -> Option<&'static str> {
             "io" => Some(include_str!("../std/io.tril")),
             "fs" => Some(include_str!("../std/fs.tril")),
             "env" => Some(include_str!("../std/env.tril")),
+            "dyna" => Some(include_str!("../std/dyna.tril")),
             "parallel" => Some(include_str!("../std/parallel.tril")),
             "option" => Some(include_str!("../std/option.tril")),
             "math" => Some(include_str!("../std/math.tril")),
@@ -259,7 +296,7 @@ impl<'a> Loader<'a> {
             return Ok(cached.clone());
         }
         let (pkg_id, path) = key;
-        let (file_path, src) = if *pkg_id == STD_PKG {
+        let (file_path, src, is_tlib_stub, dyna_dep) = if *pkg_id == STD_PKG {
             let src = builtin_std_source(path)
                 .ok_or_else(|| {
                     CompileError::new(
@@ -276,21 +313,31 @@ impl<'a> Loader<'a> {
             } else {
                 format!("{}.tril", path.join("/"))
             };
-            (fp, src)
+            (fp, src, false, None)
         } else {
             let pkg = self
                 .packages
                 .get(pkg_id.0)
                 .ok_or_else(|| unknown_mod_err(raw_path, span))?;
             let fp = pkg.source.display_path(path);
+            let is_stub = pkg.source.is_tlib_stub();
+            let dyna_dep = pkg.source.dyna_dep_ref();
             let src = pkg
                 .source
                 .read_module(path)
                 .map_err(|m| CompileError::new(span, m))?;
-            (fp, src)
+            (fp, src, is_stub, dyna_dep)
         };
         let tokens = lexer::tokenize(&src).map_err(|e| e.with_source(&file_path, &src))?;
-        let prog = parser::parse(tokens).map_err(|e| e.with_source(&file_path, &src))?;
+        let mut prog = if is_tlib_stub {
+            parser::parse_tlib_stub(tokens)
+        } else {
+            parser::parse(tokens)
+        }
+        .map_err(|e| e.with_source(&file_path, &src))?;
+        if let Some(dep_ref) = dyna_dep {
+            stamp_dyna_dep(&mut prog, &dep_ref);
+        }
         let entry = (prog, file_path, src);
         self.parsed_cache.insert(key.clone(), entry.clone());
         Ok(entry)
@@ -574,7 +621,42 @@ fn load_with_views(
         modules,
         topo_order: loader.topo_order,
         entry_id,
+        tlib_archives: Vec::new(),
     })
+}
+
+fn collect_tlib_archives_topo(
+    graph: &PackageGraph,
+) -> Vec<std::sync::Arc<tasm::tlib::TlibArchive>> {
+    let mut visited = vec![false; graph.packages.len()];
+    let mut out = Vec::new();
+    fn visit(
+        idx: usize,
+        graph: &PackageGraph,
+        visited: &mut [bool],
+        out: &mut Vec<std::sync::Arc<tasm::tlib::TlibArchive>>,
+    ) {
+        if idx >= graph.packages.len() || visited[idx] {
+            return;
+        }
+        visited[idx] = true;
+        let pkg = &graph.packages[idx];
+        let mut dep_ids: Vec<(&String, PackageId)> =
+            pkg.deps.iter().map(|(k, &v)| (k, v)).collect();
+        dep_ids.sort_by(|a, b| a.0.cmp(b.0));
+        for (_, dep) in dep_ids {
+            visit(dep.0, graph, visited, out);
+        }
+        if let Some(archive) = &pkg.tlib_archive {
+            out.push(std::sync::Arc::clone(archive));
+        }
+    }
+    visit(graph.root.0, graph, &mut visited, &mut out);
+    // Include any non-reachable `.tlib` packages if registered in graph (rare).
+    for idx in 0..graph.packages.len() {
+        visit(idx, graph, &mut visited, &mut out);
+    }
+    out
 }
 
 pub fn load_program_with_packages(
@@ -591,7 +673,9 @@ pub fn load_program_with_packages(
             deps: &pkg.deps,
         })
         .collect();
-    load_with_views(entry_src, entry_stem, entry_file, graph.root, views)
+    let mut loaded = load_with_views(entry_src, entry_stem, entry_file, graph.root, views)?;
+    loaded.tlib_archives = collect_tlib_archives_topo(graph);
+    Ok(loaded)
 }
 
 pub fn load_program_with_file(

@@ -72,8 +72,10 @@ pub fn lower_program(prog: &TypedProgram) -> MirProgram {
         globals.push(MirGlobal {
             name: g.name.clone(),
             ty: g.ty,
+            extern_link: g.extern_link.clone(),
         });
     }
+    let has_local_globals = prog.globals.iter().any(|g| g.extern_link.is_none());
     let global_is_var: Vec<bool> = prog.globals.iter().map(|g| g.is_var).collect();
 
     let mut func_ios: Vec<FuncIoInfo> = prog
@@ -97,7 +99,7 @@ pub fn lower_program(prog: &TypedProgram) -> MirProgram {
         })
         .collect();
 
-    if !prog.globals.is_empty() {
+    if has_local_globals {
         func_ios.push(FuncIoInfo {
             return_type: Type::Unit,
             has_sret: false,
@@ -190,6 +192,7 @@ pub fn lower_program(prog: &TypedProgram) -> MirProgram {
                         }],
                         term: MirTerm::Return,
                     }],
+                    extern_link: None,
                     source_file: None,
                     source_line: 0,
                 });
@@ -215,7 +218,7 @@ pub fn lower_program(prog: &TypedProgram) -> MirProgram {
         ));
     }
 
-    if !prog.globals.is_empty() {
+    if has_local_globals {
         let init_id = FuncId(mir_funcs.len());
         mir_funcs.push(lower_global_init(
             &types,
@@ -331,7 +334,9 @@ fn lower_global_init(
     };
 
     for (idx, g) in prog.globals.iter().enumerate() {
-        if let Some(init) = &g.init {
+        if g.extern_link.is_none()
+            && let Some(init) = &g.init
+        {
             ctx.push_temp_scope();
             let dst = Place::global(idx, g.ty);
             let res = ctx.lower_expr(init, Some(dst));
@@ -357,6 +362,7 @@ fn lower_global_init(
         locals: ctx.locals,
         locals_trits: ctx.locals_trits,
         blocks: ctx.blocks,
+        extern_link: None,
         source_file: None,
         source_line: 0,
     };
@@ -381,6 +387,22 @@ fn lower_func(
         .collect();
     let param_is_var: Vec<bool> = param_specs.iter().map(|&(_, iv, _)| iv).collect();
     let (has_sret, params, io_size) = compute_io_layout(types, f.return_type, &param_specs);
+    if f.extern_link.is_some() {
+        return MirFunc {
+            id: f.id,
+            symbol: f.symbol.clone(),
+            has_sret,
+            params,
+            return_type: f.return_type,
+            io_size,
+            locals: Vec::new(),
+            locals_trits: 0,
+            blocks: Vec::new(),
+            extern_link: f.extern_link.clone(),
+            source_file: f.source_file.clone(),
+            source_line: u32::try_from(f.span.line).unwrap_or(0),
+        };
+    }
 
     let mut ctx = LowerCtx {
         types,
@@ -472,6 +494,7 @@ fn lower_func(
         locals: ctx.locals,
         locals_trits: ctx.locals_trits,
         blocks: ctx.blocks,
+        extern_link: None,
         source_file: f.source_file.clone(),
         source_line: u32::try_from(f.span.line).unwrap_or(0),
     };

@@ -218,3 +218,119 @@ fn trit_new_check_build_run_test_workspace_end_to_end() {
     );
     assert!(fail_out.contains("1 passed; 1 failed"), "{fail_out}");
 }
+
+#[test]
+fn trit_build_lib_tlib_delete_source_check_build_run_test() {
+    let tmp = TempDir::new("p2a_tlib");
+    let btvm_exe = ensure_btvm_binary(&tmp.0);
+    let trit_exe = env!("CARGO_BIN_EXE_trit");
+    let root = &tmp.0;
+
+    // 1. Build a library package to `.tlib` using `trit build --lib`.
+    let lib_dir = root.join("geo_lib");
+    assert!(
+        Command::new(trit_exe)
+            .current_dir(root)
+            .args(["new", "geo_lib", "--lib"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    fs::write(
+        lib_dir.join("src").join("lib.tril"),
+        "pub var BIAS: i27 = 7\npub func area(w: i27, h: i27) -> i27 { return w * h + BIAS }\n",
+    )
+    .unwrap();
+    let build_lib = Command::new(trit_exe)
+        .current_dir(&lib_dir)
+        .args(["build", "--lib"])
+        .output()
+        .unwrap();
+    assert!(
+        build_lib.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&build_lib.stdout),
+        String::from_utf8_lossy(&build_lib.stderr)
+    );
+    let produced_tlib = lib_dir.join("target").join("tril").join("geo_lib.tlib");
+    assert!(produced_tlib.is_file());
+
+    // Copy `.tlib` out and DELETE `geo_lib` source tree completely!
+    let prebuilt = root.join("prebuilt");
+    fs::create_dir_all(&prebuilt).unwrap();
+    let stored_tlib = prebuilt.join("geo_lib.tlib");
+    fs::copy(&produced_tlib, &stored_tlib).unwrap();
+    fs::remove_dir_all(&lib_dir).unwrap();
+    assert!(!lib_dir.exists());
+
+    // 2. Consumer project depends ONLY on `{ tlib = "../prebuilt/geo_lib.tlib" }`.
+    let app_dir = root.join("app");
+    assert!(
+        Command::new(trit_exe)
+            .current_dir(root)
+            .args(["new", "app", "--bin"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    fs::write(
+        app_dir.join("trit.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nkind = \"bin\"\n\n[dependencies]\ngeo_lib = { tlib = \"../prebuilt/geo_lib.tlib\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("src").join("main.tril"),
+        "use std.io.println\nuse geo_lib\nfunc main() -> i27 {\n    val a = geo_lib.area(3, 4)\n    println(\"area=${a}\")\n    return 0\n}\n",
+    )
+    .unwrap();
+    fs::create_dir_all(app_dir.join("tests")).unwrap();
+    fs::write(
+        app_dir.join("tests").join("tlib_test.tril"),
+        "use geo_lib.area\nfunc main() -> i27 {\n    if area(2, 5) != 17 { return 1 }\n    return 0\n}\n",
+    )
+    .unwrap();
+
+    for cmd_args in [vec!["check"], vec!["build"]] {
+        let out = Command::new(trit_exe)
+            .current_dir(&app_dir)
+            .args(&cmd_args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{cmd_args:?} failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let run_out = Command::new(trit_exe)
+        .current_dir(&app_dir)
+        .env("BTVM_BIN", &btvm_exe)
+        .arg("run")
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert_eq!(String::from_utf8(run_out.stdout).unwrap(), "area=19\n");
+
+    let test_out = Command::new(trit_exe)
+        .current_dir(&app_dir)
+        .env("BTVM_BIN", &btvm_exe)
+        .arg("test")
+        .output()
+        .unwrap();
+    assert!(
+        test_out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&test_out.stdout),
+        String::from_utf8_lossy(&test_out.stderr)
+    );
+    let stdout = String::from_utf8(test_out.stdout).unwrap();
+    assert!(stdout.contains("test app::tlib_test ... ok"), "{stdout}");
+}

@@ -2,11 +2,13 @@
 
 **状态**：
 - **一期（开发时包与工程系统：`talc` + `trit`）**：已在工作区完整实现并验收通过；
-- **二期（预编译静态库 `.tlib` 与运行时共享库 `.dyna` 二进制机制）**：架构、格式、ABI 签名指纹、系统调用与安全契约已在本规范冻结定稿，待下一阶段实施。
+- **二期 A（预编译静态库 `.tlib` 与静态链接器：`tasm::tlib` + `talc` + `trit`）**：已在工作区完整实现并验收通过；
+- **二期 B（运行时共享库 `.dyna` 二进制机制：`btvm` + `tasm::dyna` + `talc` + `trit` + `std.dyna`）**：已在工作区完整实现并验收通过。
 
 **版本基线**：
 - 虚拟机 / 工具链 crate 版本：`0.1.0`
-- 原生可执行文件格式：**TEF `v1`**（`Version = +1`，扩展静态/动态库不修改 TEF `v1` 版本号语义）
+- 原生可执行文件格式：**TEF `v1` / `v2`**：纯静态零依赖可执行文件默认保持 **TEF `v1`（`Version = +1`）** Canonical 字节布局；包含包元数据 `.meta` 或动态库需求 `dyna_needs` / `dyna_imports` 时自动封装为 **TEF `v2`（`Version = +2`）**，装载器对 `v1`/`v2` 双向兼容且严格满足 `tasm` 无损反汇编往返。
+- 预编译静态库：**TLIB `v1` / `v2`**，全产物统一内嵌 `PackageMeta { name, version: SemVer, content_hash: SHA-256 }`。
 
 ---
 
@@ -16,10 +18,10 @@ BTVM / Tril 明确区分 **开发时库** 与 **运行时库**，两者共享同
 
 | 组件 | 定位 | 外部依赖约束 | 安全性 | 主要产物 / 职责 |
 |---|---|---|---|---|
-| `btvm` 核心库 | 61 指令 TCIM 虚拟机 | **0 外部依赖** | 零 `unsafe` | `.tef` 执行、并发调度（`StdHost` 可选引入 `cap-std = "4.0.3"`） |
-| `tasm` | TASM/TEF 工具箱 | **0 外部依赖** | 零 `unsafe` | 汇编、无损反汇编、`.map` 符号映射、`--inspect` |
-| `tril` / **`talc`** | Tril 编译器（原 `tric` 更名） | **0 外部依赖** | 零 `unsafe` | 词法/语法/类型/借用检查、`TCIM-MIR` 优化、`--kind bin\|lib`、`--lib`、生成 `.tef`/`.map` |
-| **`trit`** | 工程与包管理器（类 Cargo） | 仅允许 `serde` + `toml` 解析 `trit.toml` | 零 `unsafe` | 读取 `trit.toml`、解析多包依赖图、Workspace 统一 `target/`、`new`/`init`/`check`/`build`/`run`/`test` |
+| `btvm` 核心库 | 61 指令 TCIM 虚拟机 | **0 外部依赖** | 零 `unsafe` | `.tef`（v1/v2）/`.dyna` 原生装载、`init`/`fini`、SemVer + SHA-256 校验与多版本共存、`SYS_DYNA_*`（`StdHost` 可选引入 `cap-std = "4.0.3"`） |
+| `tasm` | TASM/TEF/TLIB/DYNA 工具箱 | **0 外部依赖** | 零 `unsafe` | 汇编、无损反汇编（含 `.meta`/`.dyna_need`/`.dyna_import`）、`.tlib`/`.dyna` 容器与链接器（`--inspect`）、`.map` 符号映射 |
+| `tril` / **`talc`** | Tril 编译器（原 `tric` 更名） | **0 外部依赖** | 零 `unsafe` | 词法/语法/类型/借用检查、`TCIM-MIR` 优化、`--kind bin\|lib\|dyna`、`--pkg-name`/`--pkg-version`、`--lib`/`--tlib`/`--dyna`、原生 IAT/GOT/PLT 表生成与 `std.dyna` |
+| **`trit`** | 工程与 Store 包管理器（pnpm+Nix） | 仅允许 `serde` + `toml` 解析 `trit.toml` / `trit.lock` | 零 `unsafe` | 解析 `trit.toml`（SemVer Store 依赖 / `path` / `tlib` / `dyna`）、管理 `TRIT_STORE` 不可变内容寻址 Store 与 `<target>/tril/dyna` 隔离视图、生成 `trit.lock`、`new`/`init`/`check`/`build`/`run`/`test`/`store`/`ldd` |
 
 ### 三种产物形态（`kind`）
 
@@ -49,15 +51,16 @@ BTVM / Tril 明确区分 **开发时库** 与 **运行时库**，两者共享同
 ### 2.2 `talc` 命令行契约（替代 `tric`）
 
 ```sh
-talc check <input.tril> [--kind bin|lib] [--lib <name>=<dir>]... [--emit=mir]
-talc build <input.tril> -o <output.tef> [--kind bin|lib] [--lib <name>=<dir>]... [--emit=tef|mir|tasm] [--emit-map <output.map>]
+talc check <input.tril> [--kind bin|lib|dyna] [--lib <name>=<dir>]... [--tlib <name>=<file.tlib>]... [--dyna <name>=<file.dyna>[:<ver_req>]]... [--emit=mir]
+talc build <input.tril> -o <output.tef|output.tlib|output.dyna> [--kind bin|lib|dyna] [--pkg-name <name>] [--pkg-version <semver>] [--lib <name>=<dir>]... [--tlib <name>=<file.tlib>]... [--dyna <name>=<file.dyna>[:<ver_req>]]... [--emit=tef|mir|tasm] [--emit-map <output.map>]
 talc --help | -h
 talc --version | -V
 ```
 
 - `--kind bin`（默认）：要求入口文件定义且仅定义一次合法的 `func main() -> i27` 或 `Result<i27, Error>`；
-- `--kind lib`：`talc check --kind lib <src/lib.tril>` 跳过 `func main()` 强制存在性校验，照常全量检查库内所有模块、`pub` 可见性、泛型约束与借用/所有权规则（二期实现 `.tlib` 生成后，`talc build --kind lib` 将直接产出 `.tlib` 二进制包）；
-- `--lib <name>=<dir>`：可多次重复指定，将外部库目录 `<dir>` 绑定到当前根包命名空间下的别名 `<name>`（拒绝保留字 `std` 与重复别名）。
+- `--kind lib`：`talc check --kind lib <src/lib.tril>` 验证库包并跳过 `func main()`；`talc build --kind lib <src/lib.tril> -o <out.tlib>` 产出纯 5T/Byte `.tlib` 预编译静态库（含 `PackageMeta` 与 finalized SHA-256）；
+- `--kind dyna`：`talc build --kind dyna <src/lib.tril> -o <out.dyna>` 产出对标 `.dll`/`.so` 的运行时动态共享库（携带 `PackageMeta`、可重定位代码/数据/只读接口存根、`init`/`fini` 生命周期钩子与 27T ABI 指纹）；
+- `--lib <name>=<dir>` / `--tlib <name>=<file.tlib>` / `--dyna <name>=<file.dyna>[:<ver_req>]`：分别绑定源码库目录、预编译 `.tlib` 静态库或 `.dyna` 动态共享库（`--dyna` 默认衍生 `^<ver>` 约束或使用冒号后显式 `ver_req`，拒绝保留字 `std` 与重复别名）。
 
 ### 2.3 `trit.toml` 清单与标准项目布局
 
@@ -98,14 +101,15 @@ test_helper = { path = "../test_helper" }
 members = ["crates/math_core", "crates/my_app"]
 ```
 
-### 2.4 `trit` CLI 命令管线
+### 2.4 `trit` CLI、pnpm+Nix Hybrid Store 与 `trit.lock`
 
-- `trit new <dir> [--lib | --bin]` / `trit init [--lib | --bin]`：生成最小 `trit.toml`、`src/lib.tril` + `tests/basic.tril`（或 `src/main.tril`）；
-- `trit check [--manifest-path <path>] [--lib] [--bin]`：检查本包所有目标；
-- `trit build [--manifest-path <path>] [--lib] [--bin] [--example <name>] [--emit=tef|mir|tasm] [--emit-map]`：
-  - 将产物与 `.map` 符号表统一写入当前工程/Workspace 根目录下的 `target/tril/`（严禁向外部依赖目录写入任何文件）；
-- `trit run [...] [-- <args>...]`：构建目标后直接调用 `btvm run <tef> --symbols <map>` 并透传运行参数与 `--profile`/`--trace`/`--max-steps`/`--dir`/`--ro-dir`；
-- `trit test [<filter>] [...]`：发现 `tests/*.tril`（每文件独立运行），自动将本包 `src/lib.tril` 以 `[package].name` 挂载，并同时解析 `[dependencies]` 与 `[dev-dependencies]`；通过 `btvm` 子进程带默认 `--max-steps` 与 `--symbols` 沙箱执行，按 `test <name> ... ok / FAILED` 汇总结果。
+- **Store 布局**：环境变量 `TRIT_STORE`（默认 `~/.trit/store`）按不可变内容寻址主键 `<hash16>-<name>-<ver>/<name>.dyna` 存储已校验 SHA-256 的 `.dyna` 产物；
+- **工程隔离视图与 `trit.lock`**：每次 `trit build`/`run`/`test` 在 `<target>/tril/dyna/<store_key>/<name>.dyna` 生成仅包含本项目闭包所需的独立硬链接/拷贝视图（与全局 Store 解耦、天然支持多版本共存），并同步写出确定性的 **`trit.lock` v1** 锁定各产物版本、SHA-256 与依赖图；
+- `[dependencies]` 支持 `pkg = "^1.2.0"`、`pkg_alias = { version = "^2.0.0", package = "pkg" }`（Store SemVer 解析）以及带可选 `version` 约束的 `{ path = "..." }`、`{ tlib = "..." }`、`{ dyna = "..." }`；
+- `trit new <dir> [--template <tpl>|--lib|--bin|--dyna]` / `trit init` / `trit template list|new`：脚手架与内置模板工程创建；
+- `trit check` / `trit build` / `trit run [...] [--store <dir>]... [--dyna-dir <dir>]... [-- <args>...]` / `trit test [<filter>]`；
+- `trit store path|list|add <file.dyna>`：检查与向 Store 注册带签名哈希的 `.dyna` 共享库；
+- `trit ldd <file.tef|file.dyna> [--store <dir>]... [--dyna-dir <dir>]...`：递归解析并校验二进制或共享库的全部动态 `.dyna` 依赖闭包。
 
 ---
 
@@ -146,16 +150,23 @@ members = ["crates/math_core", "crates/my_app"]
 
 ## 4. 二期规范：运行时动态共享库（`.dyna`，对标 `.dll` / `.so`）
 
-`.dyna` 是 BTVM 虚拟机的**运行期原生动态共享库**，严格对标桌面操作系统的 `.dll` / `.so` 模型，同时不破坏 **TEF `v1`** 规范号、不破坏 `MemoryHost` 确定性重放能力，并保留严格的能力沙箱隔离。
+`.dyna` 是 BTVM 虚拟机的**运行期原生动态共享库**，严格对标桌面操作系统的 `.dll` / `.so` 模型：由虚拟机装载器在指令执行前完成依赖解析、映射、重定位、初始化与槽位回填，并完整保留 `MemoryHost` 确定性重放与能力沙箱隔离特性。
 
-### 4.1 格式与 TEF `v1` 的关系
+### 4.1 格式与 TEF `v1` / `v2` 的关系
 
-- `.tef` 仍严格保持 **TEF `v1`（`Version = +1`）**，主程序不承载动态链接器元节；
-- `.dyna` 采用与 TEF `v1` 同源的 **5T/Byte 平衡三进制段与权限编码**，具备独立魔数 `DYNA`（9T）与版本 `+1`，内部额外携带：
-  1. `Segments`：按相对基址 `0` 布局的代码段（`RX`）、只读段（`R`）与每个控制器/进程可见的全局读写数据段（`RW`）；
-  2. `Exports`：导出函数/只读常量表：`{ sym_name, seg_idx, offset, abi_fingerprint_27t }`；
-  3. `Relocs`：库内代码与常量相互引用所需的相对/基址重定位项（加载器确定全局基址 `lib_base` 后一次性修补 `RX`/`RW` 内容并在写入 `RX` 后调用 `bump_code_epoch` / 刷新 `DecodeCache`）；
-  4. `Init/Fini`（可选）：零参初始化函数偏移（遵循 ATI v1，在 `SYS_DYNA_OPEN` 返回前由当前控制器串行执行完毕，不得自行 `SPAWN` 泄漏后台控制器）。
+- 纯静态自包含 `.tef` 默认保持 **TEF `v1`（`Version = +1`）**；一旦携带 `.meta`、`dyna_needs` 或 `dyna_imports`，则使用 **TEF `v2`（`Version = +2`）** 原生表头描述运行期动态库依赖与 RW IAT/GOT 槽位；
+- `.dyna` 采用与 TEF 同源的 **5T/Byte 平衡三进制段与权限编码**，具备独立魔数 `DYNA`（9T）与版本 `+1`，内部携带：
+  1. `PackageMeta`：`name`、严格三段 `SemVer` 与针对整包载荷的纯 Rust零依赖 FIPS 180-4 **SHA-256** 内容哈希；
+  2. `Segments`：按相对基址 `0` 布局的代码段（`RX`）、只读段（`R`）与全局变量数据段（`RW`）；
+  3. `Exports`：导出函数/结构体方法/虚表实现方法/全局变量表：`{ sym_name, seg_idx, offset, abi_fingerprint_27t }`；
+  4. `Relocs`：库内代码与常量相互引用所需的重定位项（加载器确定全局基址 `lib_base` 后一次性修补 `RX`/`RW` 内容并在写入 `RX` 后刷新 `DecodeCache`）；
+  5. `Stubs`：公开接口存根与泛型模板（`InterfaceHeader` 携带 `extern dyna` 签名与 27T ABI 指纹，`GenericTemplate` 携带公开泛型定义，供消费方零源码 `use pkg` 编译检查）；
+  6. `DynaNeeds / DynaImports`（支持 `.dyna -> .dyna` 传递动态依赖）与可选 `Init/Fini` 钩子：由当前控制器按拓扑顺序在首条主程序指令执行前完成下级依赖装载、自身重定位、IAT/GOT 填充与 `init` 执行；当 VM 正常退出（`Halted`）时按**逆拓扑装载顺序**串行执行各 `.dyna` 的 `fini` 钩子。
+
+### 4.1.1 原生装载器隐式动态链接（主模式：IAT / GOT / PLT）与显式加载
+
+- **原生隐式动态链接（主模式）**：消费方通过 `talc --dyna <name>=<file.dyna>[:<ver_req>]` 或 `trit.toml` Store / `{ dyna = "<path>" }` / Workspace `kind = "dyna"` 依赖声明，直接以常规 `use pkg.{...}` 语法调用导出函数、结构体/方法、跨库 `interface` 虚表分派、读写全局变量与单态化泛型；编译器在目标 `.tef`/`.dyna` 中直接生成 `.meta`、`.dyna_need`、`.dyna_import` 表、RW `.word 0` 槽位以及 PLT `JMP [__iat_f_*]` 跳板（彻底不生成运行期 `crt0` syscall 引导代码）。**VM 装载器 `Vm::link_program_dyna`** 在首条主指令执行前递归解析 `SemVer` 与校验 `SHA-256`、允许同一 VM 进程内同时挂载同库多个不兼容主版本（按 `(name, version, hash16)` 共存隔离）、校验 27T ABI 指纹并填充全部 IAT/GOT 槽位；支持兼容 SemVer 补丁热替换并在出错时于首条指令之前立即失败退出；
+- **显式插件加载（补充模式）**：同时保留 `std.dyna.DynaLib`（`open`/`open_default`/`resolve_raw`/`call_raw_*`），服务于运行期按动态路径按需加载插件的 `dlopen`/`LoadLibrary` 场景。
 
 ### 4.2 原生系统调用契约（扩展编号 `27..=29`）
 
@@ -187,5 +198,5 @@ members = ["crates/math_core", "crates/my_app"]
 | 阶段 | 核心内容 | 当前状态 |
 |---|---|---|
 | **一期（已实施）** | `tric` → `talc`；`crates/tril` `PackageId` 隔离、`lib.tril` 包根、`--kind bin\|lib`、`--lib`；新建 `crates/trit`（`trit.toml`、`new`/`init`/`check`/`build`/`run`/`test`、`tests/*.tril`、统一 `target/`） | **本阶段完成并验收** |
-| **二期 A（静态库分发）** | `tlib` 编码器/链接器、非泛型可重定位机器码发射与泛型模板存根、`talc build --kind lib` 产出 `.tlib`、`trit` 自动解析 `{ tlib = ... }` 实现零源码重编静态链接 | 规范已定稿，下一阶段实施 |
-| **二期 B（运行时共享库）** | `.dyna` 生成器与重定位表、`btvm` `SYS_DYNA_*` 与 `--dyna-dir` 沙箱、27T ABI 指纹、`MemoryHost` 虚拟 `.dyna` 与 `std.dyna` 标准库模块 | 规范已定稿，下一阶段实施 |
+| **二期 A（静态库分发）** | `tasm::tlib` 5T/Byte 容器/静态链接器、`InterfaceHeader`+`GenericTemplate` 存根与零源码body泄露、`talc build --kind lib`/`--tlib`、`trit build --lib` 与 `{ tlib = ... }` 菱形去重与静态链接 | **本阶段完成并验收** |
+| **二期 B（运行时共享库）** | `.dyna` 生成器与重定位表、`btvm` `SYS_DYNA_*` 与 `--dyna-dir` 沙箱、27T ABI 指纹、`MemoryHost` 虚拟 `.dyna` 与 `std.dyna` 标准库模块 | **本阶段完成并验收** |

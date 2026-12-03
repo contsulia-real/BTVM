@@ -1,5 +1,6 @@
 //! BTVM controller state and instruction scheduling.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::core::{H, Trit};
@@ -10,6 +11,8 @@ use crate::tcim;
 use crate::tef::{TefError, TefProgram};
 use crate::worker_pool::WorkerPool;
 
+mod dyna_loader;
+mod dyna_rt;
 mod scheduler;
 mod syscall;
 #[cfg(test)]
@@ -227,6 +230,12 @@ pub struct Vm {
     pub(super) max_steps: Option<u64>,
     pub(super) executed_steps: u64,
     pub(super) step_limit_reached: bool,
+    dyna_libs: BTreeMap<i64, dyna_rt::LoadedDynaLib>,
+    dyna_by_key: HashMap<String, i64>,
+    opening_dyna_keys: HashSet<String>,
+    dyna_load_order: Vec<i64>,
+    dyna_fini_ran: bool,
+    next_dyna_handle: i64,
 }
 
 impl Vm {
@@ -235,8 +244,13 @@ impl Vm {
     }
 
     pub fn load_with_host(program: &TefProgram, host: Box<dyn Host>) -> Result<Self, TefError> {
-        let mut vm = program.load_vm()?;
-        vm.host = host;
+        let mut vm = Self::with_host(
+            program.to_memory()?,
+            program.entry,
+            ScheduleMode::default(),
+            host,
+        );
+        vm.link_program_dyna(program)?;
         Ok(vm)
     }
 
@@ -267,6 +281,12 @@ impl Vm {
             max_steps: None,
             executed_steps: 0,
             step_limit_reached: false,
+            dyna_libs: BTreeMap::new(),
+            dyna_by_key: HashMap::new(),
+            opening_dyna_keys: HashSet::new(),
+            dyna_load_order: Vec::new(),
+            dyna_fini_ran: false,
+            next_dyna_handle: 1,
         }
     }
 
@@ -467,6 +487,7 @@ impl Vm {
         } else {
             while self.schedule(self.mode) {}
         }
+        self.run_dyna_fini_all();
         self.exec_state()
     }
 }

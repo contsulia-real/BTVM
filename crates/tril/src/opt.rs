@@ -45,12 +45,18 @@ fn visit_term_places(term: &MirTerm, mut visit: impl FnMut(Place)) {
 }
 
 pub fn optimize_program(mir: &mut MirProgram) {
+    optimize_program_with_roots(mir, &[]);
+}
+
+pub fn optimize_program_with_roots(mir: &mut MirProgram, extra_roots: &[crate::hir::FuncId]) {
     let types = mir.types.clone();
     for func in &mut mir.funcs {
-        optimize_func(func, &types);
+        if func.extern_link.is_none() {
+            optimize_func(func, &types);
+        }
     }
     inline_small_funcs(mir, &types);
-    prune_unreachable_funcs(mir);
+    prune_unreachable_funcs(mir, extra_roots);
 }
 
 fn compute_local_ranges(func: &MirFunc, types: &TypeRegistry) -> Vec<(i64, i64)> {
