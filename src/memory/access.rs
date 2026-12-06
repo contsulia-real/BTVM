@@ -523,9 +523,7 @@ impl Memory {
             if count > 0 {
                 if let Some(bank) = self.shard(bank_id).banks.read().unwrap().get(&bank_id) {
                     let guard = bank.read().unwrap();
-                    for k in 0..count {
-                        dst[cursor + k] = guard.read_w27(offset + k * 27);
-                    }
+                    guard.read_w27_batch(offset, &mut dst[cursor..cursor + count]);
                 } else {
                     dst[cursor..cursor + count].fill(0);
                 }
@@ -546,9 +544,7 @@ impl Memory {
             let count = ((BANK_SIZE as usize - offset) / 27).min(len - cursor);
             if count > 0 {
                 if let Some(bank) = self.exclusive_bank(bank_id, false) {
-                    for k in 0..count {
-                        dst[cursor + k] = bank.read_w27(offset + k * 27);
-                    }
+                    bank.read_w27_batch(offset, &mut dst[cursor..cursor + count]);
                 } else {
                     dst[cursor..cursor + count].fill(0);
                 }
@@ -571,9 +567,7 @@ impl Memory {
                 let slice = &src[cursor..cursor + count];
                 let all_zero = slice.iter().all(|&v| v == 0);
                 if let Some(bank) = self.exclusive_bank_write(bank_id, !all_zero) {
-                    for (k, &val) in slice.iter().enumerate() {
-                        bank.write_w27(offset + k * 27, val);
-                    }
+                    bank.write_w27_batch(offset, slice);
                 }
                 cursor += count;
             } else {
@@ -594,9 +588,7 @@ impl Memory {
                 let slice = &src[cursor..cursor + count];
                 let all_zero = slice.iter().all(|&v| v == 0);
                 self.with_shared_write_bank(bank_id, !all_zero, |bank| {
-                    for (k, &val) in slice.iter().enumerate() {
-                        bank.write_w27(offset + k * 27, val);
-                    }
+                    bank.write_w27_batch(offset, slice);
                 });
                 cursor += count;
             } else {

@@ -697,7 +697,11 @@ fn tril_compile_and_stdlib_bench() {
 fn main() {
     let start = Instant::now();
     let threads = std::thread::available_parallelism().map_or(1, |count| count.get());
-    println!("BTVM benchmark | logical CPUs available: {threads}");
+    let caps = btvm::backend::resolve_caps(btvm::backend::BackendConfig::auto());
+    println!(
+        "BTVM benchmark | logical CPUs available: {threads} | SIMD: {} (active: {})",
+        caps.simd_isa, caps.simd_active
+    );
     let scalar_stats = scalar_loop();
     println!("Single controller | execution time excludes loading, setup and result checks");
     println!(

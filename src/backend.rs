@@ -114,11 +114,22 @@ pub struct BackendCaps {
 }
 
 /// Resolves active backend capabilities for the requested configuration.
-pub fn resolve_caps(_config: BackendConfig) -> BackendCaps {
+pub fn resolve_caps(config: BackendConfig) -> BackendCaps {
+    #[cfg(feature = "simd")]
+    let (simd_compiled, simd_isa, simd_active) = {
+        let isa = btvm_simd::detected_isa();
+        let active = config.enable_simd && btvm_simd::is_accelerated();
+        (true, if active { isa } else { "scalar" }, active)
+    };
+    #[cfg(not(feature = "simd"))]
+    let (simd_compiled, simd_isa, simd_active) = {
+        let _ = config;
+        (false, "scalar", false)
+    };
     BackendCaps {
-        simd_compiled: false,
-        simd_active: false,
-        simd_isa: "scalar",
+        simd_compiled,
+        simd_active,
+        simd_isa,
         jit_compiled: false,
         jit_active: false,
         jit_arch: "none",
@@ -344,8 +355,79 @@ impl VectorBackend for ScalarBackend {
     }
 }
 
+#[cfg(feature = "simd")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SimdBackend;
+
+#[cfg(feature = "simd")]
+impl VectorBackend for SimdBackend {
+    fn name(&self) -> &'static str {
+        btvm_simd::detected_isa()
+    }
+
+    fn packed_not(&self, bytes: &mut [u8]) {
+        btvm_simd::packed_not(bytes);
+    }
+
+    fn packed_logic(&self, op: Opcode, dst: &mut [u8], rhs: &[u8]) {
+        let logic_op = match op {
+            Opcode::AND => btvm_simd::LogicOp::And,
+            Opcode::OR => btvm_simd::LogicOp::Or,
+            Opcode::XOR => btvm_simd::LogicOp::Xor,
+            _ => unreachable!("unsupported packed logic opcode"),
+        };
+        btvm_simd::packed_logic(logic_op, dst, rhs);
+    }
+
+    fn lut3(&self, out: &mut [Trit], b: &[Trit], c: &[Trit], table: &[Trit; 27]) {
+        btvm_simd::lut3(out, b, c, table);
+    }
+
+    fn int_w27_binop(&self, op: Opcode, out: &mut [i64], a: &[i64], b: &[i64]) {
+        match op {
+            Opcode::ADD => btvm_simd::add_w27(out, a, b),
+            Opcode::SUB => btvm_simd::sub_w27(out, a, b),
+            Opcode::MUL => ScalarBackend.int_w27_binop(op, out, a, b),
+            _ => unreachable!("unsupported W27 integer batch opcode"),
+        }
+    }
+
+    fn int_binop_trits(&self, op: Opcode, width: Width, out: &mut [Trit], rhs: &[Trit]) {
+        ScalarBackend.int_binop_trits(op, width, out, rhs);
+    }
+
+    fn tdot_w27(&self, lhs: &[i64], weights: &[Trit]) -> i128 {
+        btvm_simd::tdot_w27(lhs, weights)
+    }
+
+    fn tdot_trits(&self, width: Width, lhs: &[Trit], weights: &[Trit]) -> i128 {
+        ScalarBackend.tdot_trits(width, lhs, weights)
+    }
+
+    fn dot_w27(&self, lhs: &[i64], rhs: &[i64]) -> i128 {
+        ScalarBackend.dot_w27(lhs, rhs)
+    }
+
+    fn sum_w27(&self, lhs: &[i64]) -> i128 {
+        btvm_simd::sum_w27(lhs)
+    }
+
+    fn float_binop_trits(&self, op: Opcode, format: FloatFormat, out: &mut [Trit], rhs: &[Trit]) {
+        ScalarBackend.float_binop_trits(op, format, out, rhs);
+    }
+
+    fn float_unary_trits(&self, op: Opcode, format: FloatFormat, out: &mut [Trit]) {
+        ScalarBackend.float_unary_trits(op, format, out);
+    }
+}
+
 /// Builds the active `VectorBackend` for the given configuration.
-pub fn build_vector_backend(_config: BackendConfig) -> Arc<dyn VectorBackend> {
+pub fn build_vector_backend(config: BackendConfig) -> Arc<dyn VectorBackend> {
+    #[cfg(feature = "simd")]
+    if config.enable_simd && btvm_simd::is_accelerated() {
+        return Arc::new(SimdBackend);
+    }
+    let _ = config;
     Arc::new(ScalarBackend)
 }
 
@@ -372,8 +454,91 @@ mod tests {
         let gpu = BackendConfig::from_policy(BackendPolicy::Gpu);
         assert!(gpu.enable_simd && !gpu.enable_jit && gpu.enable_gpu);
 
-        assert_eq!(resolve_caps(auto).simd_isa, "scalar");
-        assert_eq!(build_vector_backend(auto).name(), "scalar");
+        let caps = resolve_caps(auto);
+        if cfg!(feature = "simd") && caps.simd_active {
+            assert_eq!(build_vector_backend(auto).name(), caps.simd_isa);
+            assert_eq!(build_vector_backend(interp).name(), "scalar");
+        } else {
+            assert_eq!(caps.simd_isa, "scalar");
+            assert_eq!(build_vector_backend(auto).name(), "scalar");
+        }
+    }
+
+    #[cfg(all(test, feature = "simd"))]
+    #[test]
+    fn simd_backend_matches_reference_interpreter_bit_for_bit() {
+        use crate::tef::TefProgram;
+        use crate::vm::{ExecState, Vm};
+
+        let src = r#"
+.entry 0
+.segment code, 0, rx
+    ADD.27  [50000], [10000], [30000], 257
+    SUB.27  [60000], [10000], [30000], 257
+    MUL.27  [70000], [10000], [30000], 65
+    TDOT.27 [80000], [10000], [90000], 257
+    SUM.27  [80027], [50000], 257
+    NOT     [95000], [90000], 257
+    AND     [95500], [90000], [95000], 257
+    OR      [96000], [90000], [95000], 257
+    XOR     [96500], [90000], [95000], 257
+    LUT3    [97000], [99000], [90000], [95000], [96500], 257
+    COPY    [97500], [50000], 257
+    HALT
+.segment data, 10000, rw
+    .reserve 90000
+"#;
+        let bytes = tasm::assemble_to_bytes(src).unwrap();
+        let prog = TefProgram::from_bytes(&bytes).unwrap();
+
+        let setup = |vm: &mut Vm| {
+            let mem = vm.memory_mut();
+            for i in 0..257i64 {
+                let va = if i % 7 == 0 {
+                    H - i
+                } else {
+                    i * 1_000_003 - 500_000
+                };
+                let vb = if i % 5 == 0 { -H + i } else { -(i * 77_777) };
+                let w = ((i * 11 + 1) % 3 - 1) as Trit;
+                mem.write_int((10_000 + i * 27).into(), Width::W27, va)
+                    .unwrap();
+                mem.write_int((30_000 + i * 27).into(), Width::W27, vb)
+                    .unwrap();
+                mem.write_trit((90_000 + i).into(), w).unwrap();
+            }
+            let lut: [Trit; 27] = std::array::from_fn(|i| ((i * 5 + 1) % 3) as Trit - 1);
+            mem.write_trits(99_000, &lut).unwrap();
+        };
+
+        let mut ref_vm = Vm::load(&prog).unwrap();
+        ref_vm.set_backend_config(BackendConfig::interp());
+        setup(&mut ref_vm);
+        assert_eq!(ref_vm.run(), ExecState::Halted);
+
+        let mut simd_vm = Vm::load(&prog).unwrap();
+        simd_vm.set_backend_config(BackendConfig::auto());
+        setup(&mut simd_vm);
+        assert_eq!(simd_vm.run(), ExecState::Halted);
+
+        for (addr, len) in [
+            (50_000i128, 257 * 27),
+            (60_000, 257 * 27),
+            (70_000, 65 * 27),
+            (80_000, 54),
+            (95_000, 257),
+            (95_500, 257),
+            (96_000, 257),
+            (96_500, 257),
+            (97_000, 257),
+            (97_500, 257),
+        ] {
+            assert_eq!(
+                simd_vm.inspect_memory(addr, len).unwrap(),
+                ref_vm.inspect_memory(addr, len).unwrap(),
+                "mismatch at addr={addr}"
+            );
+        }
     }
 
     #[test]

@@ -91,6 +91,24 @@ impl PackedBank {
         }
         let (chunks, tail) = src.as_chunks::<5>();
         let mut byte_idx = offset / 5;
+        #[cfg(feature = "simd")]
+        if chunks.len() >= 8 {
+            debug_assert!(src.iter().all(|&t| (-1..=1).contains(&t)));
+            let aligned_len = chunks.len() * 5;
+            btvm_simd::pack_5trits_batch(
+                &src[..aligned_len],
+                &mut self.bytes[byte_idx..byte_idx + chunks.len()],
+            );
+            byte_idx += chunks.len();
+        } else {
+            for chunk in chunks {
+                debug_assert!(chunk.iter().all(|&t| (-1..=1).contains(&t)));
+                let [a, b, c, d, e] = chunk.map(|t| (t + 1) as u8);
+                self.bytes[byte_idx] = a + 3 * b + 9 * c + 27 * d + 81 * e;
+                byte_idx += 1;
+            }
+        }
+        #[cfg(not(feature = "simd"))]
         for chunk in chunks {
             debug_assert!(chunk.iter().all(|&t| (-1..=1).contains(&t)));
             let [a, b, c, d, e] = chunk.map(|t| (t + 1) as u8);
@@ -198,6 +216,64 @@ impl PackedBank {
         };
         let u = head + mid20 * MID_POW[digit] + tail;
         u as i64 - H
+    }
+
+    pub(crate) fn read_w27_batch(&self, mut offset: usize, dst: &mut [i64]) {
+        let mut cursor = 0;
+        let len = dst.len();
+        #[cfg(feature = "simd")]
+        {
+            while cursor < len && !offset.is_multiple_of(5) {
+                dst[cursor] = self.read_w27(offset);
+                offset += 27;
+                cursor += 1;
+            }
+            let groups = (len - cursor) / 5;
+            if groups > 0 {
+                let words = groups * 5;
+                let byte_start = offset / 5;
+                btvm_simd::decode_w27_aligned_5x(
+                    &self.bytes[byte_start..byte_start + groups * 27],
+                    &mut dst[cursor..cursor + words],
+                );
+                offset += words * 27;
+                cursor += words;
+            }
+        }
+        while cursor < len {
+            dst[cursor] = self.read_w27(offset);
+            offset += 27;
+            cursor += 1;
+        }
+    }
+
+    pub(crate) fn write_w27_batch(&mut self, mut offset: usize, src: &[i64]) {
+        let mut cursor = 0;
+        let len = src.len();
+        #[cfg(feature = "simd")]
+        {
+            while cursor < len && !offset.is_multiple_of(5) {
+                self.write_w27(offset, src[cursor]);
+                offset += 27;
+                cursor += 1;
+            }
+            let groups = (len - cursor) / 5;
+            if groups > 0 {
+                let words = groups * 5;
+                let byte_start = offset / 5;
+                btvm_simd::encode_w27_aligned_5x(
+                    &src[cursor..cursor + words],
+                    &mut self.bytes[byte_start..byte_start + groups * 27],
+                );
+                offset += words * 27;
+                cursor += words;
+            }
+        }
+        while cursor < len {
+            self.write_w27(offset, src[cursor]);
+            offset += 27;
+            cursor += 1;
+        }
     }
 
     pub(crate) fn write_w27(&mut self, offset: usize, value: i64) {
