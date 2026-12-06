@@ -63,7 +63,7 @@ impl<'ast> Checker<'ast> {
         span: Span,
     ) -> Result<Option<Vec<FuncSig>>, CompileError> {
         self.ensure_impls(ty, scopes, depth, span)?;
-        if matches!(iface, EQ | ORD | HASH) {
+        if matches!(iface, EQ | ORD | HASH | CLONE) {
             self.ensure_builtin_iface_impl(ty, iface, mid, scopes, depth, span)?;
         }
         Ok(self
@@ -84,6 +84,23 @@ impl<'ast> Checker<'ast> {
     ) -> Result<(), CompileError> {
         if iface == DISPLAY {
             self.ensure_display_method(ty);
+            return Ok(());
+        }
+        if iface == CLONE {
+            return self.ensure_builtin_clone_impl(ty, mid, scopes, depth, span);
+        }
+        if matches!(iface, ADD | SUB | MUL | DIV | MOD | NEG) {
+            if self.impls.resolved.contains_key(&(ty, iface)) || !ty.is_numeric() {
+                return Ok(());
+            }
+            if iface == MOD && ty.is_float() {
+                return Ok(());
+            }
+            let sig = self.build_builtin_arith_op(ty, iface, self.iface_decls[iface.0].0);
+            self.impls.builtin_ops.insert((ty, iface));
+            self.impls
+                .resolved
+                .insert((ty, iface), (self.iface_decls[iface.0].0, true, vec![sig]));
             return Ok(());
         }
         if !matches!(iface, EQ | ORD | HASH) || self.impls.resolved.contains_key(&(ty, iface)) {
@@ -485,69 +502,46 @@ impl<'ast> Checker<'ast> {
                     span,
                 }
             } else if ty.is_float() {
-                let lt_e = TypedExpr {
-                    kind: TypedExprKind::Binary {
-                        op: BinaryOp::Lt,
-                        lhs: Box::new(self_var.clone()),
-                        rhs: Box::new(other_var.clone()),
-                    },
-                    ty: Type::Bool,
-                    span,
-                };
-                let gt_e = TypedExpr {
-                    kind: TypedExprKind::Binary {
-                        op: BinaryOp::Gt,
-                        lhs: Box::new(self_var.clone()),
-                        rhs: Box::new(other_var.clone()),
-                    },
-                    ty: Type::Bool,
-                    span,
-                };
-                TypedExpr {
-                    kind: TypedExprKind::IfExpr {
-                        cond: Box::new(lt_e),
-                        then_block: TypedBlock {
-                            owned_locals: Vec::new(),
-                            stmts: Vec::new(),
-                        },
-                        then_val: Box::new(TypedExpr {
-                            kind: TypedExprKind::TritConst(-1),
-                            ty: Type::Trit,
-                            span,
-                        }),
-                        else_block: TypedBlock {
-                            owned_locals: Vec::new(),
-                            stmts: Vec::new(),
-                        },
-                        else_val: Box::new(TypedExpr {
-                            kind: TypedExprKind::IfExpr {
-                                cond: Box::new(gt_e),
-                                then_block: TypedBlock {
-                                    owned_locals: Vec::new(),
-                                    stmts: Vec::new(),
-                                },
-                                then_val: Box::new(TypedExpr {
-                                    kind: TypedExprKind::TritConst(1),
-                                    ty: Type::Trit,
-                                    span,
-                                }),
-                                else_block: TypedBlock {
-                                    owned_locals: Vec::new(),
-                                    stmts: Vec::new(),
-                                },
-                                else_val: Box::new(TypedExpr {
-                                    kind: TypedExprKind::TritConst(0),
-                                    ty: Type::Trit,
-                                    span,
-                                }),
+                let if_expr =
+                    |cond: TypedExpr, then_val: TypedExpr, else_val: TypedExpr| TypedExpr {
+                        kind: TypedExprKind::IfExpr {
+                            cond: Box::new(cond),
+                            then_block: TypedBlock {
+                                owned_locals: Vec::new(),
+                                stmts: Vec::new(),
                             },
-                            ty: Type::Trit,
-                            span,
-                        }),
-                    },
+                            then_val: Box::new(then_val),
+                            else_block: TypedBlock {
+                                owned_locals: Vec::new(),
+                                stmts: Vec::new(),
+                            },
+                            else_val: Box::new(else_val),
+                        },
+                        ty: Type::Trit,
+                        span,
+                    };
+                let trit_c = |v: i8| TypedExpr {
+                    kind: TypedExprKind::TritConst(v),
                     ty: Type::Trit,
                     span,
-                }
+                };
+                let cmp_bin = |op: BinaryOp, lhs: &TypedExpr, rhs: &TypedExpr| TypedExpr {
+                    kind: TypedExprKind::Binary {
+                        op,
+                        lhs: Box::new(lhs.clone()),
+                        rhs: Box::new(rhs.clone()),
+                    },
+                    ty: Type::Bool,
+                    span,
+                };
+                let self_nan = cmp_bin(BinaryOp::Ne, &self_var, &self_var);
+                let other_nan = cmp_bin(BinaryOp::Ne, &other_var, &other_var);
+                let lt_e = cmp_bin(BinaryOp::Lt, &self_var, &other_var);
+                let gt_e = cmp_bin(BinaryOp::Gt, &self_var, &other_var);
+                let normal_cmp = if_expr(lt_e, trit_c(-1), if_expr(gt_e, trit_c(1), trit_c(0)));
+                let non_nan_self = if_expr(other_nan.clone(), trit_c(-1), normal_cmp);
+                let nan_self = if_expr(other_nan, trit_c(0), trit_c(1));
+                if_expr(self_nan, nan_self, non_nan_self)
             } else {
                 TypedExpr {
                     kind: TypedExprKind::Cmp3 {
@@ -627,5 +621,78 @@ impl<'ast> Checker<'ast> {
             ));
         }
         out
+    }
+
+    fn build_builtin_arith_op(&mut self, ty: Type, iface: IfaceId, mid: ModuleId) -> FuncSig {
+        let span = Span::default();
+        let tname = sanitize_symbol(&self.types.type_name(ty));
+        let self_var = TypedExpr {
+            kind: TypedExprKind::Var {
+                id: VarId(0),
+                is_global: false,
+            },
+            ty,
+            span,
+        };
+        if iface == NEG {
+            let expr = TypedExpr {
+                kind: TypedExprKind::Unary {
+                    op: UnaryOp::Neg,
+                    expr: Box::new(self_var),
+                },
+                ty,
+                span,
+            };
+            return self.alloc_builtin_fn(
+                format!("__builtin_{tname}_neg"),
+                vec![(ParamMode::Val, "self".into(), ty)],
+                ty,
+                ty,
+                mid,
+                TypedBlock {
+                    owned_locals: Vec::new(),
+                    stmts: vec![TypedStmt::Return { value: Some(expr) }],
+                },
+            );
+        }
+        let (mname, bin_op) = match iface {
+            ADD => ("add", BinaryOp::Add),
+            SUB => ("sub", BinaryOp::Sub),
+            MUL => ("mul", BinaryOp::Mul),
+            DIV => ("div", BinaryOp::Div),
+            MOD => ("rem", BinaryOp::Mod),
+            _ => unreachable!(),
+        };
+        let rhs_var = TypedExpr {
+            kind: TypedExprKind::Var {
+                id: VarId(1),
+                is_global: false,
+            },
+            ty,
+            span,
+        };
+        let expr = TypedExpr {
+            kind: TypedExprKind::Binary {
+                op: bin_op,
+                lhs: Box::new(self_var),
+                rhs: Box::new(rhs_var),
+            },
+            ty,
+            span,
+        };
+        self.alloc_builtin_fn(
+            format!("__builtin_{tname}_{mname}"),
+            vec![
+                (ParamMode::Val, "self".into(), ty),
+                (ParamMode::Val, "rhs".into(), ty),
+            ],
+            ty,
+            ty,
+            mid,
+            TypedBlock {
+                owned_locals: Vec::new(),
+                stmts: vec![TypedStmt::Return { value: Some(expr) }],
+            },
+        )
     }
 }

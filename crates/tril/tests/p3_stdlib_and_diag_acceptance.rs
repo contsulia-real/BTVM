@@ -194,12 +194,11 @@ fn std_str_operations_parsing_edge_cases_and_raii() {
 #[test]
 fn std_collections_string_map_and_int_map_copy_and_move() {
     let src = r#"
-        use std.collections
-        use std.collections.{IntMap, StringMap}
+        use std.collections.Map
         use std.io.println
 
         func main() -> Result<i27, Error> {
-            sm: StringMap<i27> = StringMap<i27>.new()
+            sm: Map<string, i27> = Map<string, i27>.new()
             if !sm.is_empty or sm.len != 0 { return Ok(1) }
 
             // Insert 30 keys to force multiple hash bucket expansions (16 -> 32 -> 64).
@@ -228,18 +227,18 @@ fn std_collections_string_map_and_int_map_copy_and_move() {
             sm.clear
             if !sm.is_empty or sm.contains("k15") { return Ok(12) }
 
-            // Move value type `StringMap<string>`.
-            dict: StringMap<string> = StringMap<string>.new()
+            // Move value type `Map<string, string>`.
+            dict: Map<string, string> = Map<string, string>.new()
             dict.insert("lang".clone, "Tril".clone)?
             dict.insert("vm".clone, "BTVM".clone)?
             dict.insert("lang".clone, "Tril v0.1".clone)?
-            lang_v: string = collections.get_string(dict, "lang").unwrap_or("?")
-            miss_v: string = collections.get_string(dict, "other").unwrap_or("none")
+            lang_v: string = dict.get("lang").unwrap_or("?")
+            miss_v: string = dict.get("other").unwrap_or("none")
             if lang_v != "Tril v0.1" or miss_v != "none" { return Ok(13) }
             if !dict.remove("vm") or dict.len != 1 { return Ok(14) }
 
-            // IntMap<i27> with negative/zero/positive keys and rehash.
-            im: IntMap<i27> = IntMap<i27>.new()
+            // Map<i27, i27> with negative/zero/positive keys and rehash.
+            im: Map<i27, i27> = Map<i27, i27>.new()
             var j: i27 = -12
             while j <= 12 {
                 im.insert(j, j * j)?
@@ -479,7 +478,7 @@ fn std_str_advanced_parsing_and_slicing() {
 #[test]
 fn std_collections_queue_and_min_heap() {
     let src = r#"
-        use std.collections.{Queue, MinHeap}
+        use std.collections.{Queue, Heap}
         use std.option.Option
         use std.io.println
 
@@ -511,8 +510,8 @@ fn std_collections_queue_and_min_heap() {
             qs.clear
             if !qs.is_empty or qs.pop().is_some { return Ok(8) }
 
-            // MinHeap
-            var h = MinHeap.new()
+            // Heap<i27>
+            var h = Heap<i27>.new()
             if !h.is_empty or h.peek().is_some { return Ok(9) }
             h.push(42)?
             h.push(-7)?

@@ -192,10 +192,10 @@ fn multi_error_collection_reports_all_errors_across_functions_and_modules() {
 fn std_collections_sets_cover_string_and_int_sets() {
     let src = r#"
         use std.io.println
-        use std.collections.{StringSet, IntSet}
+        use std.collections.Set
 
         func main() -> Result<i27, Error> {
-            var ss = StringSet.new()
+            var ss = Set<string>.new()
             if !ss.is_empty { return Ok(1) }
             if !(ss.insert("alpha")?) { return Ok(2) }
             if ss.insert("alpha")? { return Ok(3) }
@@ -215,7 +215,7 @@ fn std_collections_sets_cover_string_and_int_sets() {
             ss.clear
             if !ss.is_empty or ss.len != 0 { return Ok(10) }
 
-            var iset = IntSet.new()
+            var iset = Set<i27>.new()
             var n: i27 = -10
             while n < 25 {
                 if !(iset.insert(n)?) { return Ok(11) }
@@ -249,11 +249,11 @@ fn std_algo_sorting_searching_and_extremes() {
         func main() -> Result<i27, Error> {
             // Empty and single-element lists
             var empty_i = list<i27>.new()
-            algo.sort_i27(empty_i)
-            algo.reverse_i27(empty_i)
-            if !algo.is_sorted_i27(empty_i) { return Ok(1) }
-            if algo.binary_search_i27(empty_i, 7).is_some { return Ok(2) }
-            if algo.min_i27(empty_i).is_some or algo.max_i27(empty_i).is_some { return Ok(3) }
+            algo.sort(empty_i)
+            algo.reverse(empty_i)
+            if !algo.is_sorted(empty_i) { return Ok(1) }
+            if algo.binary_search(empty_i, 7).is_some { return Ok(2) }
+            if algo.min(empty_i).is_some or algo.max(empty_i).is_some { return Ok(3) }
 
             // Integer sort, extremes, binary search, reverse
             var nums = list<i27>.new()
@@ -264,18 +264,18 @@ fn std_algo_sorting_searching_and_extremes() {
             nums.push(-7)
             nums.push(100)
             nums.push(-99)
-            if algo.min_i27(nums).unwrap_or(0) != -99 { return Ok(4) }
-            if algo.max_i27(nums).unwrap_or(0) != 100 { return Ok(5) }
-            if algo.is_sorted_i27(nums) { return Ok(6) }
-            algo.sort_i27(nums)
-            if !algo.is_sorted_i27(nums) { return Ok(7) }
+            if algo.min(nums).unwrap_or(0) != -99 { return Ok(4) }
+            if algo.max(nums).unwrap_or(0) != 100 { return Ok(5) }
+            if algo.is_sorted(nums) { return Ok(6) }
+            algo.sort(nums)
+            if !algo.is_sorted(nums) { return Ok(7) }
             if nums[0] != -99 or nums[1] != -7 or nums[2] != -7 or nums[6] != 100 { return Ok(8) }
-            if algo.binary_search_i27(nums, -99).unwrap_or(-1) != 0 { return Ok(9) }
-            if algo.binary_search_i27(nums, 42).unwrap_or(-1) != 5 { return Ok(10) }
-            if algo.binary_search_i27(nums, 100).unwrap_or(-1) != 6 { return Ok(11) }
-            if algo.binary_search_i27(nums, 8).is_some { return Ok(12) }
+            if algo.binary_search(nums, -99).unwrap_or(-1) != 0 { return Ok(9) }
+            if algo.binary_search(nums, 42).unwrap_or(-1) != 5 { return Ok(10) }
+            if algo.binary_search(nums, 100).unwrap_or(-1) != 6 { return Ok(11) }
+            if algo.binary_search(nums, 8).is_some { return Ok(12) }
 
-            algo.reverse_i27(nums)
+            algo.reverse(nums)
             if nums[0] != 100 or nums[6] != -99 { return Ok(13) }
 
             // Float sort with NaN pushed to the end safely
@@ -285,7 +285,7 @@ fn std_algo_sorting_searching_and_extremes() {
             floats.push(-3.25)
             floats.push(0.0)
             floats.push(-10.0)
-            algo.sort_f54(floats)
+            algo.sort(floats)
             if floats[0] != -10.0 or floats[1] != -3.25 or floats[2] != 0.0 or floats[3] != 2.5 {
                 return Ok(14)
             }
@@ -301,14 +301,14 @@ fn std_algo_sorting_searching_and_extremes() {
             words.push("apple")
             words.push("orange")
             words.push("banana")
-            algo.sort_strings(words)
-            if !algo.is_sorted_strings(words) { return Ok(19) }
+            algo.sort(words)
+            if !algo.is_sorted(words) { return Ok(19) }
             if words[0] != "apple" or words[1] != "banana" or words[2] != "orange" or words[3] != "pear" {
                 return Ok(20)
             }
-            if algo.binary_search_string(words, "orange").unwrap_or(-1) != 2 { return Ok(21) }
-            if algo.binary_search_string(words, "plum").is_some { return Ok(22) }
-            algo.reverse_strings(words)
+            if algo.binary_search(words, "orange").unwrap_or(-1) != 2 { return Ok(21) }
+            if algo.binary_search(words, "plum").is_some { return Ok(22) }
+            algo.reverse(words)
             if words[0] != "pear" or words[3] != "apple" { return Ok(23) }
 
             println("algo-ok")

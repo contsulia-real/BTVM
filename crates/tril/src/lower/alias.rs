@@ -117,7 +117,18 @@ impl<'a> LowerCtx<'a> {
             TypedExprKind::ListOp { op, args, .. } => {
                 let reads_heap = matches!(
                     op,
-                    ListOp::Sum | ListOp::Push | ListOp::TryPush | ListOp::Pop | ListOp::Clear
+                    ListOp::Sum
+                        | ListOp::Push
+                        | ListOp::TryPush
+                        | ListOp::Pop
+                        | ListOp::Clear
+                        | ListOp::Insert
+                        | ListOp::Remove
+                        | ListOp::Swap
+                        | ListOp::Reserve
+                        | ListOp::Clone
+                        | ListOp::ExtendMove
+                        | ListOp::ExtendCopy
                 ) && matches!(
                     place.root,
                     PlaceRoot::Global(_)
@@ -323,7 +334,16 @@ impl<'a> LowerCtx<'a> {
             TypedExprKind::ListOp { op, args, .. } => {
                 let mutates_heap_or_list = matches!(
                     op,
-                    ListOp::Push | ListOp::TryPush | ListOp::Pop | ListOp::Clear
+                    ListOp::Push
+                        | ListOp::TryPush
+                        | ListOp::Pop
+                        | ListOp::Clear
+                        | ListOp::Insert
+                        | ListOp::Remove
+                        | ListOp::Swap
+                        | ListOp::Reserve
+                        | ListOp::ExtendMove
+                        | ListOp::ExtendCopy
                 ) && (matches!(
                     place.root,
                     PlaceRoot::Global(_)
@@ -332,7 +352,11 @@ impl<'a> LowerCtx<'a> {
                         | PlaceRoot::SretPtr
                 ) || self
                     .try_expr_place(&args[0])
-                    .is_none_or(|ap| self.places_may_alias(ap, place)));
+                    .is_none_or(|ap| self.places_may_alias(ap, place))
+                    || (*op == ListOp::ExtendMove
+                        && self
+                            .try_expr_place(&args[1])
+                            .is_none_or(|ap| self.places_may_alias(ap, place))));
                 mutates_heap_or_list || args.iter().any(|a| self.expr_may_mutate_place(a, place))
             }
             TypedExprKind::IntConst(_)

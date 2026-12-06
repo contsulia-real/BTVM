@@ -10,12 +10,13 @@ pub(in crate::check) const MUL: IfaceId = IfaceId(6);
 pub(in crate::check) const DIV: IfaceId = IfaceId(7);
 pub(in crate::check) const MOD: IfaceId = IfaceId(8);
 pub(in crate::check) const NEG: IfaceId = IfaceId(9);
+pub(in crate::check) const CLONE: IfaceId = IfaceId(10);
 
 pub(in crate::check) const INDEX_GENERIC: GenericIfaceId = GenericIfaceId(1);
 pub(in crate::check) const INDEX_MUT_GENERIC: GenericIfaceId = GenericIfaceId(2);
 
-pub(in crate::check) const BUILTIN_CONCRETE_IFACE_NAMES: [&str; 10] = [
-    "Display", "Eq", "Ord", "Hash", "Add", "Sub", "Mul", "Div", "Mod", "Neg",
+pub(in crate::check) const BUILTIN_CONCRETE_IFACE_NAMES: [&str; 11] = [
+    "Display", "Eq", "Ord", "Hash", "Add", "Sub", "Mul", "Div", "Mod", "Neg", "Clone",
 ];
 
 pub(in crate::check) const BUILTIN_GENERIC_IFACE_NAMES: [&str; 3] = ["From", "Index", "IndexMut"];
@@ -154,7 +155,7 @@ fn binop_iface(name: &str, method: &str) -> InterfaceDecl {
     )
 }
 
-pub(in crate::check) fn builtin_concrete_ifaces() -> [InterfaceDecl; 10] {
+pub(in crate::check) fn builtin_concrete_ifaces() -> [InterfaceDecl; 11] {
     [
         // 0: Display
         simple_iface(
@@ -242,6 +243,12 @@ pub(in crate::check) fn builtin_concrete_ifaces() -> [InterfaceDecl; 10] {
             "Neg",
             Vec::new(),
             vec![sig("neg", Some(SelfParam::Val), Vec::new(), "Self", None)],
+        ),
+        // 10: Clone
+        simple_iface(
+            "Clone",
+            Vec::new(),
+            vec![sig("clone", Some(SelfParam::Val), Vec::new(), "Self", None)],
         ),
     ]
 }

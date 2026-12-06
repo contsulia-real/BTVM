@@ -227,6 +227,13 @@ pub enum ListOp {
     Pop,
     Clear,
     Sum,
+    Insert,
+    Remove,
+    Swap,
+    Reserve,
+    Clone,
+    ExtendMove,
+    ExtendCopy,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -1,5 +1,4 @@
 use std.option.Option
-use std.math
 
 pub func cmp_string(a: string, b: string) -> i27 {
     val la = a.len
@@ -26,147 +25,19 @@ pub func cmp_string(a: string, b: string) -> i27 {
     return 0
 }
 
-func f54_lt(a: f54, b: f54) -> bool {
-    if math.is_nan_f54(a) {
-        return false
-    }
-    if math.is_nan_f54(b) {
-        return true
-    }
-    return a < b
+pub func sort<T: Ord>(var xs: list<T>) -> unit {
+    xs.sort()
 }
 
-func sift_down_i27(var xs: list<i27>, root: i27, heap_len: i27) -> unit {
-    var hole = root
-    val pivot = xs[hole]
-    while true {
-        val left = (2 * hole) + 1
-        if left >= heap_len {
-            break
-        }
-        var best = left
-        val right = left + 1
-        if right < heap_len and xs[left] < xs[right] {
-            best = right
-        }
-        if pivot >= xs[best] {
-            break
-        }
-        xs[hole] = xs[best]
-        hole = best
-    }
-    xs[hole] = pivot
+pub func sort_by<T>(var xs: list<T>, cmp: var func(T, T) -> trit) -> unit {
+    xs.sort_by(cmp)
 }
 
-pub func sort_i27(var xs: list<i27>) -> unit {
-    val n = xs.len
-    if n <= 1 {
-        return
-    }
-    var start = (n / 2) - 1
-    while start >= 0 {
-        sift_down_i27(xs, start, n)
-        start -= 1
-    }
-    var end_idx = n - 1
-    while end_idx > 0 {
-        val top = xs[0]
-        xs[0] = xs[end_idx]
-        xs[end_idx] = top
-        sift_down_i27(xs, 0, end_idx)
-        end_idx -= 1
-    }
-}
-
-func sift_down_f54(var xs: list<f54>, root: i27, heap_len: i27) -> unit {
-    var hole = root
-    val pivot = xs[hole]
-    while true {
-        val left = (2 * hole) + 1
-        if left >= heap_len {
-            break
-        }
-        var best = left
-        val right = left + 1
-        if right < heap_len and f54_lt(xs[left], xs[right]) {
-            best = right
-        }
-        if !f54_lt(pivot, xs[best]) {
-            break
-        }
-        xs[hole] = xs[best]
-        hole = best
-    }
-    xs[hole] = pivot
-}
-
-pub func sort_f54(var xs: list<f54>) -> unit {
-    val n = xs.len
-    if n <= 1 {
-        return
-    }
-    var start = (n / 2) - 1
-    while start >= 0 {
-        sift_down_f54(xs, start, n)
-        start -= 1
-    }
-    var end_idx = n - 1
-    while end_idx > 0 {
-        val top = xs[0]
-        xs[0] = xs[end_idx]
-        xs[end_idx] = top
-        sift_down_f54(xs, 0, end_idx)
-        end_idx -= 1
-    }
-}
-
-func sift_down_string(var xs: list<string>, root: i27, heap_len: i27) -> unit {
-    var hole = root
-    val pivot = xs[hole].clone
-    while true {
-        val left = (2 * hole) + 1
-        if left >= heap_len {
-            break
-        }
-        var best = left
-        val right = left + 1
-        if right < heap_len and cmp_string(xs[left], xs[right]) < 0 {
-            best = right
-        }
-        if cmp_string(pivot, xs[best]) >= 0 {
-            break
-        }
-        xs[hole] = xs[best].clone
-        hole = best
-    }
-    xs[hole] = pivot
-}
-
-pub func sort_strings(var xs: list<string>) -> unit {
-    val n = xs.len
-    if n <= 1 {
-        return
-    }
-    var start = (n / 2) - 1
-    while start >= 0 {
-        sift_down_string(xs, start, n)
-        start -= 1
-    }
-    var end_idx = n - 1
-    while end_idx > 0 {
-        val top = xs[0].clone
-        xs[0] = xs[end_idx].clone
-        xs[end_idx] = top
-        sift_down_string(xs, 0, end_idx)
-        end_idx -= 1
-    }
-}
-
-pub func is_sorted_i27(xs: list<i27>) -> bool {
-    val n = xs.len
+pub func is_sorted<T: Ord>(xs: list<T>) -> bool {
+    val n = xs.len()
     var i: i27 = 1
     while i < n {
-        if xs[i - 1] > xs[i] {
+        if xs[i - 1].cmp(xs[i]) == 0t+ {
             return false
         }
         i += 1
@@ -174,11 +45,11 @@ pub func is_sorted_i27(xs: list<i27>) -> bool {
     return true
 }
 
-pub func is_sorted_strings(xs: list<string>) -> bool {
-    val n = xs.len
+pub func is_sorted_by<T>(xs: list<T>, cmp: var func(T, T) -> trit) -> bool {
+    val n = xs.len()
     var i: i27 = 1
     while i < n {
-        if cmp_string(xs[i - 1], xs[i]) > 0 {
+        if cmp(xs[i - 1], xs[i]) == 0t+ {
             return false
         }
         i += 1
@@ -186,16 +57,16 @@ pub func is_sorted_strings(xs: list<string>) -> bool {
     return true
 }
 
-pub func binary_search_i27(xs: list<i27>, target: i27) -> Option<i27> {
+pub func binary_search<T: Ord>(xs: list<T>, target: T) -> Option<i27> {
     var lo: i27 = 0
-    var hi: i27 = xs.len - 1
+    var hi: i27 = xs.len() - 1
     while lo <= hi {
         val mid = lo + ((hi - lo) / 2)
-        val v = xs[mid]
-        if v == target {
+        val ord = xs[mid].cmp(target)
+        if ord == 0t0 {
             return Option<i27>.Some(mid)
         }
-        if v < target {
+        if ord == 0t- {
             lo = mid + 1
         } else {
             hi = mid - 1
@@ -204,76 +75,44 @@ pub func binary_search_i27(xs: list<i27>, target: i27) -> Option<i27> {
     return Option<i27>.None
 }
 
-pub func binary_search_string(xs: list<string>, target: string) -> Option<i27> {
-    var lo: i27 = 0
-    var hi: i27 = xs.len - 1
-    while lo <= hi {
-        val mid = lo + ((hi - lo) / 2)
-        val ord = cmp_string(xs[mid], target)
-        if ord == 0 {
-            return Option<i27>.Some(mid)
-        }
-        if ord < 0 {
-            lo = mid + 1
-        } else {
-            hi = mid - 1
-        }
-    }
-    return Option<i27>.None
-}
-
-pub func reverse_i27(var xs: list<i27>) -> unit {
+pub func reverse<T>(var xs: list<T>) -> unit {
     var left: i27 = 0
-    var right: i27 = xs.len - 1
+    var right: i27 = xs.len() - 1
     while left < right {
-        val tmp = xs[left]
-        xs[left] = xs[right]
-        xs[right] = tmp
+        xs.swap(left, right)
         left += 1
         right -= 1
     }
 }
 
-pub func reverse_strings(var xs: list<string>) -> unit {
-    var left: i27 = 0
-    var right: i27 = xs.len - 1
-    while left < right {
-        val tmp = xs[left].clone
-        xs[left] = xs[right].clone
-        xs[right] = tmp
-        left += 1
-        right -= 1
+pub func min<T: Ord + Clone>(xs: list<T>) -> Option<T> {
+    val n = xs.len()
+    if n == 0 {
+        return Option<T>.None
     }
-}
-
-pub func min_i27(xs: list<i27>) -> Option<i27> {
-    if xs.len == 0 {
-        return Option<i27>.None
-    }
-    var best = xs[0]
+    var best_idx: i27 = 0
     var i: i27 = 1
-    val n = xs.len
     while i < n {
-        if xs[i] < best {
-            best = xs[i]
+        if xs[i].cmp(xs[best_idx]) == 0t- {
+            best_idx = i
         }
         i += 1
     }
-    return Option<i27>.Some(best)
+    return Option<T>.Some(xs[best_idx].clone())
 }
 
-pub func max_i27(xs: list<i27>) -> Option<i27> {
-    if xs.len == 0 {
-        return Option<i27>.None
+pub func max<T: Ord + Clone>(xs: list<T>) -> Option<T> {
+    val n = xs.len()
+    if n == 0 {
+        return Option<T>.None
     }
-    var best = xs[0]
+    var best_idx: i27 = 0
     var i: i27 = 1
-    val n = xs.len
     while i < n {
-        if xs[i] > best {
-            best = xs[i]
+        if xs[i].cmp(xs[best_idx]) == 0t+ {
+            best_idx = i
         }
         i += 1
     }
-    return Option<i27>.Some(best)
+    return Option<T>.Some(xs[best_idx].clone())
 }

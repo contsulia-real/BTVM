@@ -16,7 +16,7 @@ pub struct ModuleId(pub usize);
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct PackageId(pub usize);
 
-const STD_PKG: PackageId = PackageId(usize::MAX);
+pub(crate) const STD_PKG: PackageId = PackageId(usize::MAX);
 
 pub struct PackageSpec {
     pub id: PackageId,
@@ -209,6 +209,8 @@ pub fn builtin_std_source(path: &[String]) -> Option<&'static str> {
             "dyna" => Some(include_str!("../std/dyna.tril")),
             "parallel" => Some(include_str!("../std/parallel.tril")),
             "option" => Some(include_str!("../std/option.tril")),
+            "cmp" => Some(include_str!("../std/cmp.tril")),
+            "ops" => Some(include_str!("../std/ops.tril")),
             "math" => Some(include_str!("../std/math.tril")),
             "str" => Some(include_str!("../std/str.tril")),
             "collections" => Some(include_str!("../std/collections.tril")),
@@ -611,6 +613,21 @@ fn load_with_views(
         entry_src.to_string(),
         entry_prog,
     )?;
+
+    let opt_key = (STD_PKG, vec!["std".to_string(), "option".to_string()]);
+    if !loader.key_to_id.contains_key(&opt_key) {
+        let opt_id = loader.alloc_mod_id(&opt_key);
+        let (opt_prog, opt_file, opt_src) =
+            loader.read_and_parse(&opt_key, &opt_key.1, Span::default())?;
+        loader.visit_module(
+            opt_id,
+            opt_key,
+            "std.option".to_string(),
+            opt_file,
+            opt_src,
+            opt_prog,
+        )?;
+    }
 
     let modules = loader
         .modules

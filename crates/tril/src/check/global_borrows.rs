@@ -171,9 +171,21 @@ pub(super) fn collect_expr_globals(
         TypedExprKind::ListOp { op, args, .. } => {
             if matches!(
                 op,
-                ListOp::Push | ListOp::TryPush | ListOp::Clear | ListOp::Pop
+                ListOp::Push
+                    | ListOp::TryPush
+                    | ListOp::Clear
+                    | ListOp::Pop
+                    | ListOp::Insert
+                    | ListOp::Remove
+                    | ListOp::Swap
+                    | ListOp::Reserve
+                    | ListOp::ExtendMove
+                    | ListOp::ExtendCopy
             ) {
                 out.direct_writes.extend(extract_global_root(&args[0]));
+            }
+            if *op == ListOp::ExtendMove {
+                out.direct_writes.extend(extract_global_root(&args[1]));
             }
             for arg in args {
                 collect_expr_globals(arg, funcs, out);

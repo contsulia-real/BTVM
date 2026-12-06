@@ -1,0 +1,23 @@
+pub func apply_add<T: Add>(a: T, b: T) -> T {
+    return a + b
+}
+
+pub func apply_sub<T: Sub>(a: T, b: T) -> T {
+    return a - b
+}
+
+pub func apply_mul<T: Mul>(a: T, b: T) -> T {
+    return a * b
+}
+
+pub func apply_div<T: Div>(a: T, b: T) -> T {
+    return a / b
+}
+
+pub func apply_rem<T: Mod>(a: T, b: T) -> T {
+    return a % b
+}
+
+pub func apply_neg<T: Neg>(x: T) -> T {
+    return -x
+}

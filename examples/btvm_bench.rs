@@ -576,12 +576,12 @@ fn tril_vs_tasm(tasm_scalar: (Duration, usize, u64)) {
                 xs.try_push(seed - 500000)?
                 i += 1
             }
-            algo.sort_i27(xs)
-            if !algo.is_sorted_i27(xs) { return Ok(1) }
-            val mn = algo.min_i27(xs).unwrap_or(0)
-            val mx = algo.max_i27(xs).unwrap_or(0)
-            if algo.binary_search_i27(xs, mn).is_none { return Ok(2) }
-            if algo.binary_search_i27(xs, mx).is_none { return Ok(3) }
+            algo.sort(xs)
+            if !algo.is_sorted(xs) { return Ok(1) }
+            val mn = algo.min(xs).unwrap_or(0)
+            val mx = algo.max(xs).unwrap_or(0)
+            if algo.binary_search(xs, mn).is_none { return Ok(2) }
+            if algo.binary_search(xs, mx).is_none { return Ok(3) }
             return Ok(0)
         }
     "#;

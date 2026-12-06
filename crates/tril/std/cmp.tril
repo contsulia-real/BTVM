@@ -1,0 +1,39 @@
+pub val LESS: trit = 0t-
+pub val EQUAL: trit = 0t0
+pub val GREATER: trit = 0t+
+
+pub func compare<T: Ord>(a: T, b: T) -> trit {
+    return a.cmp(b)
+}
+
+pub func equals<T: Eq>(a: T, b: T) -> bool {
+    return a.eq(b)
+}
+
+pub func hash_of<T: Hash>(x: T) -> i27 {
+    return x.hash()
+}
+
+pub func min<T: Ord + Clone>(a: T, b: T) -> T {
+    if a.cmp(b) == 0t+ {
+        return b.clone()
+    }
+    return a.clone()
+}
+
+pub func max<T: Ord + Clone>(a: T, b: T) -> T {
+    if a.cmp(b) == 0t- {
+        return b.clone()
+    }
+    return a.clone()
+}
+
+pub func clamp<T: Ord + Clone>(x: T, lo: T, hi: T) -> T {
+    if x.cmp(lo) == 0t- {
+        return lo.clone()
+    }
+    if x.cmp(hi) == 0t+ {
+        return hi.clone()
+    }
+    return x.clone()
+}

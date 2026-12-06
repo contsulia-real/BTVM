@@ -3,23 +3,25 @@
 use super::*;
 use crate::types::ListId;
 
-fn list_addr(l: Place) -> Place {
+mod ops;
+
+pub(super) fn list_addr(l: Place) -> Place {
     l.project(0, Type::I27)
 }
-fn list_len(l: Place) -> Place {
+pub(super) fn list_len(l: Place) -> Place {
     l.project(27, Type::I27)
 }
-fn list_cap(l: Place) -> Place {
+pub(super) fn list_cap(l: Place) -> Place {
     l.project(54, Type::I27)
 }
 
 impl LowerCtx<'_> {
-    fn list_elem_w(&self, lid: ListId) -> (Type, i64) {
+    pub(super) fn list_elem_w(&self, lid: ListId) -> (Type, i64) {
         let ldef = &self.types.lists[lid.0];
         (ldef.elem, i64::from(ldef.elem_width_trits))
     }
 
-    fn emit_empty_list_header(&mut self, dst: Place) {
+    pub(super) fn emit_empty_list_header(&mut self, dst: Place) {
         self.emit(MirStmt::ConstInt {
             dst: list_addr(dst),
             value: -btvm::core::H,
@@ -123,7 +125,12 @@ impl LowerCtx<'_> {
         self.switch_to(done_bb);
     }
 
-    fn emit_grow_list(&mut self, list_p: Place, lid: ListId, err_code_out: Place) -> Place {
+    pub(super) fn emit_grow_list(
+        &mut self,
+        list_p: Place,
+        lid: ListId,
+        err_code_out: Place,
+    ) -> Place {
         let (_, elem_w) = self.list_elem_w(lid);
         let zero = self.word(0);
         let max_cap_val = btvm::core::H / elem_w;
@@ -681,6 +688,13 @@ impl LowerCtx<'_> {
                 }
                 out
             }
+            ListOp::Insert
+            | ListOp::Remove
+            | ListOp::Swap
+            | ListOp::Reserve
+            | ListOp::Clone
+            | ListOp::ExtendMove
+            | ListOp::ExtendCopy => self.lower_extra_list_op(op, lid, args, dst, expr_ty),
         }
     }
 }

@@ -1,7 +1,7 @@
 use std.io
 use std.str
 use std.option.Option
-use std.collections.{StringMap, Queue}
+use std.collections.{Map, Queue}
 
 func is_ident_start(b: i9) -> bool {
     return (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
@@ -71,7 +71,7 @@ struct Parser {
     }
 }
 
-func parse_factor(var p: Parser, env: StringMap<i27>) -> Result<i27, Error> {
+func parse_factor(var p: Parser, env: Map<string, i27>) -> Result<i27, Error> {
     val tok = p.peek()
     if tok == "(" {
         p.bump
@@ -101,7 +101,7 @@ func parse_factor(var p: Parser, env: StringMap<i27>) -> Result<i27, Error> {
     }
 }
 
-func parse_term(var p: Parser, env: StringMap<i27>) -> Result<i27, Error> {
+func parse_term(var p: Parser, env: Map<string, i27>) -> Result<i27, Error> {
     var acc = parse_factor(p, env)?
     while true {
         val op = p.peek()
@@ -122,7 +122,7 @@ func parse_term(var p: Parser, env: StringMap<i27>) -> Result<i27, Error> {
     return Ok(acc)
 }
 
-func parse_expr(var p: Parser, env: StringMap<i27>) -> Result<i27, Error> {
+func parse_expr(var p: Parser, env: Map<string, i27>) -> Result<i27, Error> {
     var acc = parse_term(p, env)?
     while true {
         val op = p.peek()
@@ -139,8 +139,8 @@ func parse_expr(var p: Parser, env: StringMap<i27>) -> Result<i27, Error> {
     return Ok(acc)
 }
 
-func eval_script(script: string) -> Result<StringMap<i27>, Error> {
-    var env: StringMap<i27> = StringMap<i27>.new()
+func eval_script(script: string) -> Result<Map<string, i27>, Error> {
+    var env: Map<string, i27> = Map<string, i27>.new()
     val lines = script.lines()?
     var i: i27 = 0
     while i < lines.len {

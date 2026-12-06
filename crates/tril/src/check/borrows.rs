@@ -736,23 +736,41 @@ impl FnChecker<'_, '_> {
                 }
             }
             TypedExprKind::ListOp {
-                op: ListOp::Push | ListOp::TryPush,
+                op:
+                    ListOp::Push
+                    | ListOp::TryPush
+                    | ListOp::Insert
+                    | ListOp::ExtendMove
+                    | ListOp::ExtendCopy,
                 args,
                 ..
-            } if self.checker.types.contains_iface_view(args[1].ty) => {
-                let receiver = self.extract_path_from_typed_expr(&args[0]);
-                let origins = self.expr_origins(&args[1]);
-                if receiver.as_ref().is_some_and(|recv| {
-                    origins
-                        .iter()
-                        .any(|o| o.path.as_ref().is_some_and(|p| paths_overlap(p, recv)))
-                }) {
-                    return Err(CompileError::new(
-                        args[1].span,
-                        "cannot grow a list while borrowing its storage",
-                    ));
+            } => {
+                let val_idx = if matches!(
+                    typed.kind,
+                    TypedExprKind::ListOp {
+                        op: ListOp::Insert,
+                        ..
+                    }
+                ) {
+                    2
+                } else {
+                    1
+                };
+                if self.checker.types.contains_iface_view(args[val_idx].ty) {
+                    let receiver = self.extract_path_from_typed_expr(&args[0]);
+                    let origins = self.expr_origins(&args[val_idx]);
+                    if receiver.as_ref().is_some_and(|recv| {
+                        origins
+                            .iter()
+                            .any(|o| o.path.as_ref().is_some_and(|p| paths_overlap(p, recv)))
+                    }) {
+                        return Err(CompileError::new(
+                            args[val_idx].span,
+                            "cannot grow a list while borrowing its storage",
+                        ));
+                    }
+                    self.store_origins(receiver, true, origins, args[val_idx].span)?;
                 }
-                self.store_origins(receiver, true, origins, args[1].span)?;
             }
             TypedExprKind::ListOp {
                 op: ListOp::Clear,

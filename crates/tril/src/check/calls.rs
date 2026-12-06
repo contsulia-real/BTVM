@@ -6,6 +6,8 @@ mod args;
 mod builtins;
 mod diag;
 mod dispatch;
+mod list_hof;
+mod list_methods;
 mod member;
 mod methods;
 

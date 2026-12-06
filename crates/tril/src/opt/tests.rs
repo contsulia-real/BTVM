@@ -308,7 +308,7 @@ fn prunes_unreachable_functions_and_vtables_safely() {
         func live_helper(xs: list<i27>) -> i27 {
             val ls = LiveStruct { y: G_BASE }
             val v: Greet = ls as Greet
-            return algo.min_i27(xs).unwrap_or(0) + v.tag()
+            return algo.min(xs).unwrap_or(0) + v.tag()
         }
 
         func main() -> i27 {
@@ -321,7 +321,7 @@ fn prunes_unreachable_functions_and_vtables_safely() {
     let mir = compile_to_mir(src).unwrap();
     assert!(mir.funcs.iter().any(|f| f.symbol.contains("live_helper")));
     assert!(!mir.funcs.iter().any(|f| f.symbol.contains("dead_helper")));
-    assert!(!mir.funcs.iter().any(|f| f.symbol.contains("sort_f54")));
+    assert!(!mir.funcs.iter().any(|f| f.symbol.contains("cmp_string")));
     assert!(mir.funcs.iter().any(|f| f.symbol == "__init_globals"));
     assert_eq!(mir.vtables.len(), 1);
 

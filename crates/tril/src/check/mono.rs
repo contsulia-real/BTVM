@@ -33,6 +33,8 @@ impl<'ast> Checker<'ast> {
             struct_mono_cache: HashMap::new(),
             enum_mono_cache: HashMap::new(),
             func_mono_cache: HashMap::new(),
+            list_hof_cache: HashMap::new(),
+            std_option_enum: None,
             mono_worklist: VecDeque::new(),
             instantiating_types: 0,
             pending_layout_structs: Vec::new(),

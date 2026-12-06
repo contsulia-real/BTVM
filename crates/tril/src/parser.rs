@@ -118,6 +118,7 @@ impl Parser {
             TokenKind::Kw(Kw::Mul) => Ok(("mul".into(), self.advance().span)),
             TokenKind::Kw(Kw::Div) => Ok(("div".into(), self.advance().span)),
             TokenKind::Kw(Kw::Mod) => Ok(("mod".into(), self.advance().span)),
+            TokenKind::Kw(Kw::Extend) => Ok(("extend".into(), self.advance().span)),
             _ => Err(CompileError::new(self.peek().span, msg)),
         }
     }

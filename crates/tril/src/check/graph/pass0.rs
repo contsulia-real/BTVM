@@ -205,6 +205,12 @@ pub(super) fn pass0a_step<'a>(
                     }
                     let geid = GenericEnumId(checker.generic_enums.len());
                     checker.generic_enums.push((mid, decl));
+                    if lmod.pkg_id == crate::module::STD_PKG
+                        && lmod.path.as_slice() == ["std", "option"]
+                        && decl.name == "Option"
+                    {
+                        checker.std_option_enum = Some(geid);
+                    }
                     let tpl = GenericTypeTemplate::Enum(geid);
                     scopes[mid.0]
                         .own_generic_types
@@ -359,6 +365,49 @@ pub(super) fn pass0a_step<'a>(
             if let Some(binding) = my_scope.export_generic_types.get_mut(name) {
                 *binding = Binding::Ambiguous(msg);
             }
+        }
+    }
+    if lmod.pkg_id == crate::module::STD_PKG {
+        match lmod.path.as_slice() {
+            [ns, sub] if ns == "std" && sub == "cmp" => {
+                for (name, iface) in [("Eq", EQ), ("Ord", ORD), ("Hash", HASH)] {
+                    let ty = Type::IfaceView(iface, false);
+                    my_scope
+                        .visible_types
+                        .insert(name.to_string(), Binding::Unique(ty));
+                    my_scope
+                        .export_types
+                        .insert(name.to_string(), Binding::Unique(ty));
+                }
+            }
+            [ns, sub] if ns == "std" && sub == "ops" => {
+                for (name, iface) in [
+                    ("Add", ADD),
+                    ("Sub", SUB),
+                    ("Mul", MUL),
+                    ("Div", DIV),
+                    ("Mod", MOD),
+                    ("Neg", NEG),
+                ] {
+                    let ty = Type::IfaceView(iface, false);
+                    my_scope
+                        .visible_types
+                        .insert(name.to_string(), Binding::Unique(ty));
+                    my_scope
+                        .export_types
+                        .insert(name.to_string(), Binding::Unique(ty));
+                }
+                for (name, gid) in [("Index", INDEX_GENERIC), ("IndexMut", INDEX_MUT_GENERIC)] {
+                    let tpl = GenericTypeTemplate::Interface(gid);
+                    my_scope
+                        .visible_generic_types
+                        .insert(name.to_string(), Binding::Unique(tpl));
+                    my_scope
+                        .export_generic_types
+                        .insert(name.to_string(), Binding::Unique(tpl));
+                }
+            }
+            _ => {}
         }
     }
     for (idx, name) in BUILTIN_GENERIC_IFACE_NAMES.iter().enumerate() {

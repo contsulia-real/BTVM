@@ -181,16 +181,12 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 recv_is_move,
                 method,
                 explicit_args,
+                generics,
+                hint,
                 span,
                 is_infix,
             )?
         {
-            if !generics.is_empty() {
-                return Err(CompileError::new(
-                    span,
-                    format!("built-in method `list.{method}` does not take generic parameters"),
-                ));
-            }
             return Ok(builtin);
         }
         if let Type::Ptr(pid) = recv_typed.ty

@@ -466,6 +466,9 @@ struct Checker<'ast> {
     struct_mono_cache: HashMap<(GenericStructId, Vec<MonoArg>), StructId>,
     enum_mono_cache: HashMap<(GenericEnumId, Vec<MonoArg>), EnumId>,
     func_mono_cache: HashMap<FuncMonoKey, FuncSig>,
+    #[allow(clippy::type_complexity)]
+    list_hof_cache: HashMap<(ListId, &'static str, Option<Type>, Option<FuncTypeId>), FuncSig>,
+    std_option_enum: Option<GenericEnumId>,
     mono_worklist: VecDeque<PendingMonoBody<'ast>>,
     instantiating_types: usize,
     pending_layout_structs: Vec<(StructId, Span)>,

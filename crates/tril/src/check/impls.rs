@@ -28,6 +28,7 @@ pub(super) struct ImplTable<'ast> {
     pub(super) super_bounds: Vec<(Type, IfaceId, ModuleId, Span)>,
 }
 
+mod builtin_clone;
 mod builtin_hash;
 mod builtins;
 mod dispatch;
@@ -182,7 +183,10 @@ impl<'ast> Checker<'ast> {
         span: Span,
     ) -> Result<Vec<FuncSig>, CompileError> {
         self.ensure_impls(ty, scopes, depth, span)?;
-        if matches!(iface, DISPLAY | EQ | ORD | HASH) {
+        if matches!(
+            iface,
+            DISPLAY | EQ | ORD | HASH | CLONE | ADD | SUB | MUL | DIV | MOD | NEG
+        ) {
             self.ensure_builtin_iface_impl(ty, iface, mid, scopes, depth, span)?;
         }
         if let Some((owner, public, methods)) = self.impls.resolved.get(&(ty, iface))
@@ -273,6 +277,13 @@ impl<'ast> Checker<'ast> {
                 "gt" if arg_count == 2 && iface_visible(ORD, "Ord") => Some((ORD, 3)),
                 "ge" if arg_count == 2 && iface_visible(ORD, "Ord") => Some((ORD, 4)),
                 "hash" if arg_count == 1 && iface_visible(HASH, "Hash") => Some((HASH, 0)),
+                "clone" if arg_count == 1 && iface_visible(CLONE, "Clone") => Some((CLONE, 0)),
+                "add" if arg_count == 2 && iface_visible(ADD, "Add") => Some((ADD, 0)),
+                "sub" if arg_count == 2 && iface_visible(SUB, "Sub") => Some((SUB, 0)),
+                "mul" if arg_count == 2 && iface_visible(MUL, "Mul") => Some((MUL, 0)),
+                "div" if arg_count == 2 && iface_visible(DIV, "Div") => Some((DIV, 0)),
+                "rem" if arg_count == 2 && iface_visible(MOD, "Mod") => Some((MOD, 0)),
+                "neg" if arg_count == 1 && iface_visible(NEG, "Neg") => Some((NEG, 0)),
                 _ => None,
             };
             if let Some((bi, idx)) = cand {
@@ -398,6 +409,19 @@ impl<'ast> Checker<'ast> {
                     let needed = resolve_iface(bound, mid, scopes, self, &env, depth + 1)?;
                     let inner = env.types[name];
                     self.ensure_impls(inner, scopes, depth + 1, bound.span)?;
+                    if matches!(
+                        needed,
+                        DISPLAY | EQ | ORD | HASH | CLONE | ADD | SUB | MUL | DIV | MOD | NEG
+                    ) {
+                        self.ensure_builtin_iface_impl(
+                            inner,
+                            needed,
+                            mid,
+                            scopes,
+                            depth + 1,
+                            bound.span,
+                        )?;
+                    }
                     if !self
                         .impls
                         .resolved
@@ -441,7 +465,7 @@ impl<'ast> Checker<'ast> {
         let iface_name = self.types.ifaces[iface.0].name.clone();
         if iface == DISPLAY {
             self.ensure_display_method(ty);
-        } else if matches!(iface, EQ | ORD | HASH)
+        } else if matches!(iface, EQ | ORD | HASH | CLONE)
             && (ty.is_numeric() || matches!(ty, Type::Bool | Type::String))
         {
             self.ensure_builtin_iface_impl(ty, iface, mid, scopes, depth, span)?;

@@ -87,18 +87,27 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::check) fn check_list_builtin_method(
         &mut self,
         recv_typed: TypedExpr,
         recv_is_move: bool,
         method: &str,
         explicit_args: &[Expr],
+        generics: &[TypeArg],
+        hint: Option<Type>,
         span: Span,
         is_infix: bool,
     ) -> Result<Option<TypedExpr>, CompileError> {
         let Type::List(lid) = recv_typed.ty else {
             unreachable!("check_list_builtin_method requires Type::List receiver");
         };
+        if !generics.is_empty() && !matches!(method, "map" | "fold") {
+            return Err(CompileError::new(
+                span,
+                format!("built-in method `list.{method}` does not take generic parameters"),
+            ));
+        }
         let ldef = self.checker.types.lists[lid.0].clone();
         let err_struct = Type::Struct(self.checker.types.error_struct);
         let require_var_recv = |this: &Self| -> Result<Option<PlacePath>, CompileError> {
@@ -256,6 +265,30 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     span,
                 }))
             }
+            "insert" | "remove" | "swap" | "reserve" | "clone" | "extend" => self
+                .check_list_extra_method(
+                    recv_typed,
+                    recv_is_move,
+                    lid,
+                    ldef.elem,
+                    method,
+                    explicit_args,
+                    span,
+                    is_infix,
+                ),
+            "for_each" | "for_each_mut" | "map" | "filter" | "fold" | "find" | "any" | "all"
+            | "sort" | "sort_by" => self.check_list_hof_method(
+                recv_typed,
+                recv_is_move,
+                lid,
+                ldef.elem,
+                method,
+                explicit_args,
+                generics,
+                hint,
+                span,
+                is_infix,
+            ),
             _ => Ok(None),
         }
     }
