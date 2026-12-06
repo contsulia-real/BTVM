@@ -144,7 +144,13 @@ impl Vm {
         self.controllers[index].exec = ExecState::Running;
 
         let mut outcome = Ok(());
+        if self.vector_backend.has_any_device_state() {
+            self.vector_backend.invalidate_device_cache(&self.memory);
+        }
         loop {
+            if self.vector_backend.has_any_device_state() {
+                self.vector_backend.invalidate_device_cache(&self.memory);
+            }
             if self.controllers[index].pc == -H {
                 break;
             }

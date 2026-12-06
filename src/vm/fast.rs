@@ -632,7 +632,7 @@ fn run_fast_inner<const INSTRUMENTED: bool>(
                             #[cfg(feature = "jit")]
                             if !INSTRUMENTED && let Some(ref mut js) = jit_state {
                                 iter_count = iter_count.saturating_add(1);
-                                if iter_count >= js.threshold() {
+                                if iter_count >= js.tier1_threshold() {
                                     js.record_loop_backedge(pc, mem.code_epoch(), iter_count);
                                     break 'block_loop;
                                 }
@@ -679,6 +679,9 @@ fn run_fast_inner<const INSTRUMENTED: bool>(
 
 impl Vm {
     pub(super) fn run_fast_loop(&mut self) -> FastExit {
+        if self.vector_backend.has_any_device_state() {
+            self.vector_backend.invalidate_device_cache(&self.memory);
+        }
         let instrumented =
             self.profile.is_some() || self.trace.is_some() || self.max_steps.is_some();
         if instrumented {

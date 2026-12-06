@@ -161,7 +161,18 @@ impl SlotPlan {
                     JitOpKind::GetFp { dst } => {
                         note(dst, 27, false, true);
                     }
+                    JitOpKind::SetFp { frame } => {
+                        if matches!(frame, JitAddr::IndAbs(_) | JitAddr::IndFp(_)) {
+                            note(frame, 27, true, false);
+                        }
+                    }
                     JitOpKind::Jmp { target } => {
+                        if matches!(target, JitAddr::IndAbs(_) | JitAddr::IndFp(_)) {
+                            note(target, 27, true, false);
+                        }
+                    }
+                    JitOpKind::Jal { dst, target } => {
+                        note(dst, 27, false, true);
                         if matches!(target, JitAddr::IndAbs(_) | JitAddr::IndFp(_)) {
                             note(target, 27, true, false);
                         }

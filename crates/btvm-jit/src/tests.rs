@@ -262,3 +262,141 @@ fn jit_handles_indirect_alias_flush_and_reload() {
     assert_eq!(res.kind, JitExitKind::Halt);
     assert_eq!(host.read_unchecked(-27, 27), 100);
 }
+
+#[test]
+fn jit_handles_quota_eviction_epoch_reclaim_and_setfp_jal_ret() {
+    if !is_supported() {
+        return;
+    }
+    let mut engine = JitEngine::try_new_with_limit(2).unwrap();
+    assert_eq!(engine.max_regions(), 2);
+
+    let mk_region = |entry_pc: i64, epoch: u64, imm: i64| JitRegion {
+        entry_pc,
+        epoch,
+        blocks: vec![JitBlock {
+            entry_pc,
+            ops: vec![
+                JitOp {
+                    pc: entry_pc,
+                    next_pc: entry_pc + 10,
+                    kind: JitOpKind::Fill1 {
+                        width: JitWidth::W27,
+                        dst: JitAddr::Fp(-27),
+                        imm,
+                    },
+                },
+                JitOp {
+                    pc: entry_pc + 10,
+                    next_pc: entry_pc + 20,
+                    kind: JitOpKind::Halt,
+                },
+            ],
+        }],
+    };
+
+    engine
+        .compile_with_tier(&mk_region(0, 1, 11), JitTier::Baseline)
+        .unwrap();
+    assert_eq!(engine.compiled_tier(0, 1), Some(JitTier::Baseline));
+    engine
+        .compile_with_tier(&mk_region(0, 1, 11), JitTier::Optimized)
+        .unwrap();
+    assert_eq!(engine.compiled_tier(0, 1), Some(JitTier::Optimized));
+
+    engine.compile(&mk_region(100, 1, 22)).unwrap();
+    assert_eq!(engine.compiled_count(), 2);
+    assert_eq!(engine.evictions(), 0);
+
+    // Inserting a 3rd entry exceeds max_regions = 2 and resets RX pages cleanly.
+    engine.compile(&mk_region(200, 1, 33)).unwrap();
+    assert_eq!(engine.compiled_count(), 1);
+    assert_eq!(engine.evictions(), 1);
+
+    let mut host = MockHost::new(-270, 10, true);
+    let res = engine.execute(200, 1, 0, 100, &mut host).unwrap();
+    assert_eq!(res.kind, JitExitKind::Halt);
+    assert_eq!(host.read_unchecked(-27, 27), 33);
+
+    // Epoch bump reclaims prior modules cleanly.
+    engine.compile(&mk_region(300, 2, 44)).unwrap();
+    assert_eq!(engine.compiled_count(), 1);
+    assert_eq!(engine.evictions(), 2);
+
+    // Verify SetFp flushes old frame BEFORE switching FP, and Jal / indirect RET exit cleanly.
+    let call_region = JitRegion {
+        entry_pc: 400,
+        epoch: 2,
+        blocks: vec![JitBlock {
+            entry_pc: 400,
+            ops: vec![
+                JitOp {
+                    pc: 400,
+                    next_pc: 420,
+                    kind: JitOpKind::Fill1 {
+                        width: JitWidth::W27,
+                        dst: JitAddr::Fp(-27),
+                        imm: 77,
+                    },
+                },
+                JitOp {
+                    pc: 420,
+                    next_pc: 440,
+                    kind: JitOpKind::SetFp {
+                        frame: JitAddr::Fp(-54),
+                    },
+                },
+            ],
+        }],
+    };
+    let jal_region = JitRegion {
+        entry_pc: 500,
+        epoch: 2,
+        blocks: vec![JitBlock {
+            entry_pc: 500,
+            ops: vec![JitOp {
+                pc: 500,
+                next_pc: 530,
+                kind: JitOpKind::Jal {
+                    dst: JitAddr::Fp(-27),
+                    target: JitAddr::Abs(700),
+                },
+            }],
+        }],
+    };
+    let ret_region = JitRegion {
+        entry_pc: 600,
+        epoch: 2,
+        blocks: vec![JitBlock {
+            entry_pc: 600,
+            ops: vec![JitOp {
+                pc: 600,
+                next_pc: 620,
+                kind: JitOpKind::Jmp {
+                    target: JitAddr::IndFp(-27),
+                },
+            }],
+        }],
+    };
+    engine.compile(&call_region).unwrap();
+    host.write_unchecked(-54, 27, 0);
+    let setfp_res = engine.execute(400, 2, 0, 100, &mut host).unwrap();
+    assert_eq!(setfp_res.kind, JitExitKind::Branch);
+    assert_eq!(setfp_res.exit_pc, 440);
+    assert_eq!(setfp_res.fp, -54);
+    assert_eq!(setfp_res.steps, 2);
+    assert_eq!(host.read_unchecked(-27, 27), 77); // flushed to OLD frame (fp=0)!
+
+    engine.compile(&jal_region).unwrap();
+    let jal_res = engine.execute(500, 2, 0, 100, &mut host).unwrap();
+    assert_eq!(jal_res.kind, JitExitKind::Branch);
+    assert_eq!(jal_res.exit_pc, 700);
+    assert_eq!(jal_res.steps, 1);
+    assert_eq!(host.read_unchecked(-27, 27), 530);
+
+    engine.compile(&ret_region).unwrap();
+    let ret_res = engine.execute(600, 2, 0, 100, &mut host).unwrap();
+    assert_eq!(ret_res.kind, JitExitKind::Branch);
+    assert_eq!(ret_res.exit_pc, 530);
+    assert_eq!(ret_res.steps, 1);
+}

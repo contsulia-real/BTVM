@@ -28,7 +28,7 @@ use exec::{
     apply_element, apply_float, apply_float_batch, apply_float_conv_batch, apply_integer_batch,
     apply_lut, compare, fill, packed_vector, reduce,
 };
-pub(crate) use planner::plan;
+pub(crate) use planner::{next_is_gpu_resident, plan};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Control {
@@ -134,6 +134,23 @@ impl Operation {
 impl Plan {
     pub(crate) fn requires_serial(&self) -> bool {
         self.is_lifecycle || self.writes_exec_region
+    }
+
+    pub(crate) fn is_gpu_resident_candidate(&self) -> bool {
+        matches!(
+            &self.operation,
+            Operation::Data(data) if data.is_gpu_resident_candidate()
+        )
+    }
+
+    pub(crate) fn writes_memory(&self) -> bool {
+        match &self.operation {
+            Operation::None => false,
+            Operation::Scalars { entries, len } => {
+                entries[..*len as usize].iter().any(|(_, v)| v.is_some())
+            }
+            Operation::Data(data) => data.output_count > 0,
+        }
     }
 
     pub(crate) fn conflicts_with(&self, other: &Self) -> bool {
@@ -253,6 +270,11 @@ impl Plan {
         match &self.operation {
             Operation::None => {}
             Operation::Scalars { entries, len } => {
+                if let MemoryAccess::Exclusive(mem) = &memory
+                    && backend.has_any_device_state()
+                {
+                    backend.invalidate_device_cache(mem);
+                }
                 for &(span, value) in &entries[..*len as usize] {
                     if let Some(value) = value {
                         span.write(&mut memory, 0, value);
@@ -345,6 +367,13 @@ impl DataPlan {
         matches!(self.opcode, Opcode::SUM | Opcode::DOT | Opcode::TDOT)
     }
 
+    fn is_gpu_resident_candidate(&self) -> bool {
+        self.mode == Int(Width::W27)
+            && self.count > 1
+            && (self.is_reduction()
+                || matches!(self.opcode, Opcode::ADD | Opcode::SUB | Opcode::MUL))
+    }
+
     fn shard_limit(&self) -> i64 {
         if self.opcode == Opcode::COPY && self.spans[0].overlaps(self.spans[1]) {
             return 0;
@@ -410,6 +439,46 @@ impl DataPlan {
     }
 
     fn commit(&self, memory: &mut MemoryAccess<'_>, backend: &dyn VectorBackend) {
+        if let MemoryAccess::Exclusive(mem) = memory
+            && self.mode == Int(Width::W27)
+            && self.count > 1
+        {
+            if matches!(self.opcode, Opcode::ADD | Opcode::SUB | Opcode::MUL)
+                && backend.try_resident_w27_binop(
+                    self.opcode,
+                    mem,
+                    self.spans[0].start,
+                    self.spans[1].start,
+                    self.spans[2].start,
+                    self.count as usize,
+                )
+            {
+                return;
+            }
+            if self.is_reduction() {
+                let rhs = (self.span_count > 2)
+                    .then(|| (self.spans[2].start, self.spans[2].element_trits));
+                if rhs.is_none_or(|(_, w)| w == 1 || w == 27)
+                    && let Some(total) = backend.try_resident_w27_reduce(
+                        self.opcode,
+                        mem,
+                        self.spans[1].start,
+                        rhs,
+                        self.count as usize,
+                    )
+                {
+                    let sum = core::reduce_balanced(total, 27);
+                    backend.flush_device_overlapping(mem, self.spans[0].start, self.spans[0].len);
+                    self.spans[0].write(memory, 0, sum);
+                    return;
+                }
+            }
+        }
+        if let MemoryAccess::Exclusive(mem) = memory
+            && backend.has_any_device_state()
+        {
+            backend.invalidate_device_cache(mem);
+        }
         if self.is_reduction() {
             let sum = self.partial_sum(memory, backend);
             self.spans[0].write(memory, 0, sum);

@@ -34,6 +34,9 @@ impl Vm {
     }
 
     fn wake_joiners(&mut self) {
+        if self.vector_backend.has_any_device_state() {
+            self.vector_backend.invalidate_device_cache(&self.memory);
+        }
         loop {
             let mut newly_faulted = false;
             for index in 0..self.controllers.len() {
@@ -120,6 +123,16 @@ impl Vm {
     }
 
     fn execute_serial(&mut self, index: usize, plan: Result<tcim::Plan, Fault>) {
+        if let Ok(ref p) = plan
+            && !p.is_gpu_resident_candidate()
+        {
+            if self.vector_backend.has_dirty_device_state() {
+                self.sync_device_memory();
+            }
+            if p.writes_memory() && self.vector_backend.has_any_device_state() {
+                self.vector_backend.invalidate_device_cache(&self.memory);
+            }
+        }
         let writes_exec = plan.as_ref().is_ok_and(|p| p.writes_exec_region);
         let cid = self.controllers[index].id();
         let control = plan.map(|plan| {
@@ -147,6 +160,9 @@ impl Vm {
     }
 
     fn execute_parallel_round(&mut self, first: usize) {
+        if self.vector_backend.has_any_device_state() {
+            self.vector_backend.invalidate_device_cache(&self.memory);
+        }
         let len = self.controllers.len();
         let mut batch: Vec<(usize, tcim::Plan)> = Vec::new();
         for index in (first..len).chain(0..first) {
@@ -245,6 +261,15 @@ impl Vm {
         };
         match mode {
             ScheduleMode::RoundRobin => {
+                if self.vector_backend.has_dirty_device_state()
+                    && !tcim::next_is_gpu_resident(
+                        Self::exclusive(&mut self.memory),
+                        &mut self.decode_cache,
+                        self.controllers[index].pc,
+                    )
+                {
+                    self.sync_device_memory();
+                }
                 let plan = tcim::plan(
                     Self::exclusive(&mut self.memory),
                     &mut self.decode_cache,

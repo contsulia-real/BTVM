@@ -785,6 +785,45 @@ fn gpu_offload_bench(gpu_active: bool) {
         millis(gpu_dur),
         cpu_dur.as_secs_f64() / gpu_dur.as_secs_f64(),
     );
+
+    // Chained multi-op GPU-resident pipeline (262,144 elems x 4 rounds of ADD.27 + MUL.27 + TDOT.27).
+    let chain_body = "    ADD.27 [out], [a], [b], 262144\n    MUL.27 [out], [out], [b], 262144\n    TDOT.27 [out_tdot], [out], [w], 262144\n".repeat(4);
+    let chain_prog = assemble(&format!(
+        ".entry 0\n.segment code, 0, rx\n{chain_body}    HALT\n.segment data, {DATA}, rw\n\
+         a: .reserve {WORD_TRITS}\nb: .reserve {WORD_TRITS}\nout: .reserve {WORD_TRITS}\n\
+         out_tdot: .reserve 27\nw: .reserve {N}\n"
+    ));
+    let init_chain = |vm: &mut Vm| {
+        init_mul(vm);
+        let w_trits: Vec<Trit> = (0..N).map(|i| ((i * 7 + 1) % 3) as Trit - 1).collect();
+        vm.memory_mut()
+            .write_trits((DATA + 3 * WORD_TRITS as i64 + 27).into(), &w_trits)
+            .unwrap();
+    };
+    let mut cpu_chain = Vm::load(&chain_prog).unwrap();
+    cpu_chain.set_backend_config(BackendConfig::from_policy(BackendPolicy::Simd));
+    init_chain(&mut cpu_chain);
+    let cpu_chain_dur = timed_run(&mut cpu_chain);
+
+    let mut gpu_chain = Vm::load(&chain_prog).unwrap();
+    gpu_chain.set_backend_config(BackendConfig::auto());
+    init_chain(&mut gpu_chain);
+    let gpu_chain_dur = timed_run(&mut gpu_chain);
+
+    assert_eq!(
+        cpu_chain
+            .inspect_memory(DATA.into(), 3 * WORD_TRITS + 27)
+            .unwrap(),
+        gpu_chain
+            .inspect_memory(DATA.into(), 3 * WORD_TRITS + 27)
+            .unwrap(),
+    );
+    println!(
+        "GPU resident chain (4x [ADD.27+MUL.27+TDOT.27] {N} elems): CPU {:.3} ms vs GPU {:.3} ms ({:.2}x speedup)",
+        millis(cpu_chain_dur),
+        millis(gpu_chain_dur),
+        cpu_chain_dur.as_secs_f64() / gpu_chain_dur.as_secs_f64(),
+    );
 }
 
 fn main() {

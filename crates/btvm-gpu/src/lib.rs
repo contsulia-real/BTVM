@@ -2,9 +2,12 @@
 //! `wgpu`-backed data-parallel vector accelerator exposing 100% Safe Rust APIs to `btvm`.
 
 mod ops;
+mod resident;
 mod shaders;
 #[cfg(test)]
 mod tests;
+
+pub use resident::{ReduceOutcome, ResidentOutcome, ResidentSession, W27BinOp, W27ReduceOp};
 
 use std::sync::{Mutex, OnceLock};
 
@@ -27,14 +30,14 @@ pub enum LogicOp {
 
 pub struct GpuEngine {
     info: GpuInfo,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    add_w27: wgpu::ComputePipeline,
-    sub_w27: wgpu::ComputePipeline,
-    mul_w27: wgpu::ComputePipeline,
-    sum_w27: wgpu::ComputePipeline,
-    tdot_w27: wgpu::ComputePipeline,
-    dot_w27: wgpu::ComputePipeline,
+    pub(crate) device: wgpu::Device,
+    pub(crate) queue: wgpu::Queue,
+    pub(crate) add_w27: wgpu::ComputePipeline,
+    pub(crate) sub_w27: wgpu::ComputePipeline,
+    pub(crate) mul_w27: wgpu::ComputePipeline,
+    pub(crate) sum_w27: wgpu::ComputePipeline,
+    pub(crate) tdot_w27: wgpu::ComputePipeline,
+    pub(crate) dot_w27: wgpu::ComputePipeline,
     lut3: wgpu::ComputePipeline,
     packed_not: wgpu::ComputePipeline,
     packed_logic: wgpu::ComputePipeline,

@@ -4,7 +4,7 @@ use std::collections::{HashSet, VecDeque};
 
 use btvm_jit::ir::{
     JitAddr, JitBinOp, JitBlock, JitExitKind, JitFloatOpCode, JitHost, JitOp, JitOpKind, JitRegion,
-    JitRelOp, JitTritOp, JitUnOp, JitWidth,
+    JitRelOp, JitTier, JitTritOp, JitUnOp, JitWidth,
 };
 use btvm_jit::{JitEngine, is_supported};
 
@@ -40,33 +40,44 @@ pub(super) struct VmJitState {
     enabled: bool,
     any_hot: bool,
     threshold: u32,
+    max_regions: usize,
     engine: Option<JitEngine>,
     hits: [HitSlot; HIT_TABLE_SIZE],
 }
 
 impl VmJitState {
-    pub(super) fn new(enabled: bool, threshold: u32) -> Self {
+    pub(super) fn new(enabled: bool, threshold: u32, max_regions: usize) -> Self {
         Self {
             enabled: enabled && is_supported(),
             any_hot: false,
             threshold: threshold.max(1),
+            max_regions: max_regions.max(1),
             engine: None,
             hits: [HitSlot::default(); HIT_TABLE_SIZE],
         }
     }
 
-    pub(super) fn reconfigure(&mut self, enabled: bool, threshold: u32) {
-        self.enabled = enabled && is_supported();
-        self.threshold = threshold.max(1);
-        self.any_hot = self.engine.is_some()
-            || self
-                .hits
-                .iter()
-                .any(|s| !s.failed && s.count >= self.threshold);
+    #[inline]
+    pub(super) fn tier1_threshold(&self) -> u32 {
+        self.threshold
     }
 
-    pub(super) fn threshold(&self) -> u32 {
-        self.threshold
+    #[inline]
+    pub(super) fn tier2_threshold(&self) -> u32 {
+        self.threshold.saturating_mul(4)
+    }
+
+    pub(super) fn reconfigure(&mut self, enabled: bool, threshold: u32, max_regions: usize) {
+        self.enabled = enabled && is_supported();
+        self.threshold = threshold.max(1);
+        let max_regions = max_regions.max(1);
+        if self.max_regions != max_regions {
+            self.max_regions = max_regions;
+            self.engine = None;
+        }
+        let tier1 = self.tier1_threshold();
+        self.any_hot =
+            self.engine.is_some() || self.hits.iter().any(|s| !s.failed && s.count >= tier1);
     }
 
     #[inline]
@@ -83,7 +94,7 @@ impl VmJitState {
         } else {
             slot.count = slot.count.saturating_add(delta);
         }
-        if !slot.failed && slot.count >= self.threshold {
+        if !slot.failed && slot.count >= self.tier1_threshold() {
             self.any_hot = true;
         }
     }
@@ -513,9 +524,14 @@ fn cvt_op(op: FastOp) -> JitOp {
         },
         FastOpKind::Nop => JitOpKind::Nop,
         FastOpKind::Halt => JitOpKind::Halt,
-        FastOpKind::SetFp { .. } | FastOpKind::Jal { .. } | FastOpKind::Fallback => {
-            JitOpKind::Fallback
-        }
+        FastOpKind::SetFp { frame } => JitOpKind::SetFp {
+            frame: cvt_addr(frame),
+        },
+        FastOpKind::Jal { dst, target } => JitOpKind::Jal {
+            dst: cvt_addr(dst),
+            target: cvt_addr(target),
+        },
+        FastOpKind::Fallback => JitOpKind::Fallback,
     };
     JitOp {
         pc: op.pc,
@@ -554,7 +570,10 @@ fn region_has_backedge(blocks: &[JitBlock]) -> bool {
                     }
                 }
             }
-            JitOpKind::Halt | JitOpKind::Fallback => {}
+            JitOpKind::Halt
+            | JitOpKind::Fallback
+            | JitOpKind::SetFp { .. }
+            | JitOpKind::Jal { .. } => {}
             _ => {
                 if has_back(last.next_pc, bb_idx) {
                     return true;
@@ -612,7 +631,10 @@ fn build_jit_region(
                     }
                 }
             }
-            JitOpKind::Halt | JitOpKind::Fallback => {}
+            JitOpKind::Halt
+            | JitOpKind::Fallback
+            | JitOpKind::SetFp { .. }
+            | JitOpKind::Jal { .. } => {}
             _ => enqueue(last_next),
         }
         blocks.push(JitBlock { entry_pc: bpc, ops });
@@ -651,16 +673,32 @@ pub(super) fn try_run_jit(
     if slot.pc == entry_pc && slot.epoch == epoch && slot.failed {
         return None;
     }
-    let already = jit_state
+    let tier = jit_state
         .engine
         .as_ref()
-        .is_some_and(|e| e.has_compiled(entry_pc, epoch));
-    if !already {
-        if slot.pc != entry_pc || slot.epoch != epoch || slot.count < jit_state.threshold {
-            return None;
+        .and_then(|e| e.compiled_tier(entry_pc, epoch));
+    let tier1_threshold = jit_state.tier1_threshold();
+    let tier2_threshold = jit_state.tier2_threshold();
+    let needs_compile = match tier {
+        Some(JitTier::Optimized) => None,
+        Some(JitTier::Baseline) => {
+            (slot.pc == entry_pc && slot.epoch == epoch && slot.count >= tier2_threshold)
+                .then_some(JitTier::Optimized)
         }
+        None => {
+            if slot.pc != entry_pc || slot.epoch != epoch || slot.count < tier1_threshold {
+                return None;
+            }
+            Some(if slot.count >= tier2_threshold {
+                JitTier::Optimized
+            } else {
+                JitTier::Baseline
+            })
+        }
+    };
+    if let Some(target_tier) = needs_compile {
         if jit_state.engine.is_none() {
-            match JitEngine::try_new() {
+            match JitEngine::try_new_with_limit(jit_state.max_regions) {
                 Ok(eng) => jit_state.engine = Some(eng),
                 Err(_) => {
                     jit_state.enabled = false;
@@ -668,11 +706,19 @@ pub(super) fn try_run_jit(
                 }
             }
         }
-        let Some(region) = build_jit_region(entry_pc, mem, block_cache) else {
-            jit_state.mark_failed(entry_pc, epoch);
-            return None;
-        };
-        if jit_state.engine.as_mut().unwrap().compile(&region).is_err() {
+        if let Some(region) = build_jit_region(entry_pc, mem, block_cache) {
+            if jit_state
+                .engine
+                .as_mut()
+                .unwrap()
+                .compile_with_tier(&region, target_tier)
+                .is_err()
+                && tier.is_none()
+            {
+                jit_state.mark_failed(entry_pc, epoch);
+                return None;
+            }
+        } else if tier.is_none() {
             jit_state.mark_failed(entry_pc, epoch);
             return None;
         }
@@ -683,10 +729,26 @@ pub(super) fn try_run_jit(
         cache: reg_cache,
     };
     let engine = jit_state.engine.as_ref().unwrap();
-    let res = engine.execute(entry_pc, epoch, *fp, JIT_STEP_BUDGET, &mut host)?;
+    let active_tier = engine
+        .compiled_tier(entry_pc, epoch)
+        .unwrap_or(JitTier::Baseline);
+    let step_budget = if active_tier == JitTier::Baseline {
+        u64::from(tier2_threshold).clamp(64, 32_768)
+    } else {
+        JIT_STEP_BUDGET
+    };
+    let res = engine.execute(entry_pc, epoch, *fp, step_budget, &mut host)?;
     if res.kind == JitExitKind::Fallback && res.steps == 0 && res.exit_pc == entry_pc {
         jit_state.mark_failed(entry_pc, epoch);
         return None;
+    }
+    if active_tier == JitTier::Baseline && res.steps > 0 {
+        let hit = &mut jit_state.hits[idx];
+        if hit.pc == entry_pc && hit.epoch == epoch {
+            hit.count = hit
+                .count
+                .saturating_add(res.steps.min(u32::MAX as u64) as u32);
+        }
     }
     *steps += res.steps;
     *fp = res.fp;

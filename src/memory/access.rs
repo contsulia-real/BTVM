@@ -119,6 +119,33 @@ impl Memory {
         }
     }
 
+    #[cfg(feature = "gpu")]
+    pub(crate) fn set_range_residency(&self, start: i64, len: i64, state: super::BankResidency) {
+        if len <= 0 {
+            return;
+        }
+        let (first, _) = Self::bank_location(start);
+        let (last, _) = Self::bank_location(start + len - 1);
+        for id in first..=last {
+            self.set_bank_residency(id, state);
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(crate) fn range_any_host_dirty(&self, start: i64, len: i64) -> bool {
+        if len <= 0 {
+            return false;
+        }
+        let (first, _) = Self::bank_location(start);
+        let (last, _) = Self::bank_location(start + len - 1);
+        for id in first..=last {
+            if self.bank_residency(id) == super::BankResidency::HostDirty {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(crate) fn read_blocks(&self, address: i64, dst: &mut [u8]) {
         let (id, offset) = Self::bank_location(address);
         let range = PackedBank::block_range(offset, dst.len());

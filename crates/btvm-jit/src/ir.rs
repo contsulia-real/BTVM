@@ -153,7 +153,14 @@ pub enum JitOpKind {
     GetFp {
         dst: JitAddr,
     },
+    SetFp {
+        frame: JitAddr,
+    },
     Jmp {
+        target: JitAddr,
+    },
+    Jal {
+        dst: JitAddr,
         target: JitAddr,
     },
     Br3 {
@@ -194,6 +201,12 @@ pub struct JitRegion {
     pub entry_pc: i64,
     pub epoch: u64,
     pub blocks: Vec<JitBlock>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum JitTier {
+    Baseline = 1,
+    Optimized = 2,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

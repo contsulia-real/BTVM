@@ -440,9 +440,12 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
             self.emit_exit(JitExitKind::Branch, tpc_v, true);
             return;
         }
-        // Fp/indirect jump target: let Tier-0 execute this control transfer cleanly after flushing.
-        let pc_v = self.iconst64(op_pc);
-        self.emit_exit(JitExitKind::Fallback, pc_v, true);
+        // Fp/indirect jump target (e.g. function return `JMP [[FP+ret]]`):
+        // resolve and exit directly to target PC after flushing promoted slots.
+        let t = self.resolve_addr(target, op_pc);
+        self.check_address_bounds(t, op_pc);
+        self.emit_step_inc();
+        self.emit_exit(JitExitKind::Branch, t, true);
     }
 }
 

@@ -5,6 +5,14 @@ use std::sync::{Arc, OnceLock};
 use crate::btf::{self, FloatFormat};
 use crate::core::{self, H, M, Trit, Width};
 use crate::isa::Opcode;
+use crate::memory::Memory;
+
+#[cfg(any(feature = "simd", feature = "gpu"))]
+mod accel;
+#[cfg(feature = "gpu")]
+pub use accel::GpuBackend;
+#[cfg(feature = "simd")]
+pub use accel::SimdBackend;
 
 pub type LogicTable = [[u8; 243]; 243];
 
@@ -33,6 +41,7 @@ pub struct BackendConfig {
     pub enable_jit: bool,
     pub enable_gpu: bool,
     pub jit_threshold: u32,
+    pub jit_max_regions: usize,
     pub gpu_min_elements: usize,
 }
 
@@ -44,6 +53,7 @@ impl Default for BackendConfig {
 
 impl BackendConfig {
     pub const DEFAULT_JIT_THRESHOLD: u32 = 4096;
+    pub const DEFAULT_JIT_MAX_REGIONS: usize = 256;
     pub const DEFAULT_GPU_MIN_ELEMENTS: usize = 65_536;
 
     pub const fn auto() -> Self {
@@ -53,6 +63,7 @@ impl BackendConfig {
             enable_jit: true,
             enable_gpu: true,
             jit_threshold: Self::DEFAULT_JIT_THRESHOLD,
+            jit_max_regions: Self::DEFAULT_JIT_MAX_REGIONS,
             gpu_min_elements: Self::DEFAULT_GPU_MIN_ELEMENTS,
         }
     }
@@ -64,6 +75,7 @@ impl BackendConfig {
             enable_jit: false,
             enable_gpu: false,
             jit_threshold: Self::DEFAULT_JIT_THRESHOLD,
+            jit_max_regions: Self::DEFAULT_JIT_MAX_REGIONS,
             gpu_min_elements: Self::DEFAULT_GPU_MIN_ELEMENTS,
         }
     }
@@ -78,6 +90,7 @@ impl BackendConfig {
                 enable_jit: false,
                 enable_gpu: false,
                 jit_threshold: Self::DEFAULT_JIT_THRESHOLD,
+                jit_max_regions: Self::DEFAULT_JIT_MAX_REGIONS,
                 gpu_min_elements: Self::DEFAULT_GPU_MIN_ELEMENTS,
             },
             BackendPolicy::Jit => Self {
@@ -86,6 +99,7 @@ impl BackendConfig {
                 enable_jit: true,
                 enable_gpu: false,
                 jit_threshold: Self::DEFAULT_JIT_THRESHOLD,
+                jit_max_regions: Self::DEFAULT_JIT_MAX_REGIONS,
                 gpu_min_elements: Self::DEFAULT_GPU_MIN_ELEMENTS,
             },
             BackendPolicy::Gpu => Self {
@@ -94,6 +108,7 @@ impl BackendConfig {
                 enable_jit: false,
                 enable_gpu: true,
                 jit_threshold: Self::DEFAULT_JIT_THRESHOLD,
+                jit_max_regions: Self::DEFAULT_JIT_MAX_REGIONS,
                 gpu_min_elements: Self::DEFAULT_GPU_MIN_ELEMENTS,
             },
         }
@@ -191,6 +206,43 @@ pub trait VectorBackend: Send + Sync {
     fn name(&self) -> &'static str;
 
     fn gpu_min_elements(&self, _op: Opcode) -> Option<usize> {
+        None
+    }
+
+    fn has_dirty_device_state(&self) -> bool {
+        false
+    }
+
+    fn has_any_device_state(&self) -> bool {
+        false
+    }
+
+    fn flush_device_to_host(&self, _memory: &Memory) {}
+
+    fn flush_device_overlapping(&self, _memory: &Memory, _start: i64, _len_trits: i64) {}
+
+    fn invalidate_device_cache(&self, _memory: &Memory) {}
+
+    fn try_resident_w27_binop(
+        &self,
+        _op: Opcode,
+        _memory: &Memory,
+        _dst: i64,
+        _a: i64,
+        _b: i64,
+        _count: usize,
+    ) -> bool {
+        false
+    }
+
+    fn try_resident_w27_reduce(
+        &self,
+        _op: Opcode,
+        _memory: &Memory,
+        _lhs: i64,
+        _rhs: Option<(i64, i64)>,
+        _count: usize,
+    ) -> Option<i128> {
         None
     }
 
@@ -382,218 +434,6 @@ impl VectorBackend for ScalarBackend {
     }
 }
 
-#[cfg(feature = "simd")]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SimdBackend;
-
-#[cfg(feature = "simd")]
-impl VectorBackend for SimdBackend {
-    fn name(&self) -> &'static str {
-        btvm_simd::detected_isa()
-    }
-
-    fn packed_not(&self, bytes: &mut [u8]) {
-        btvm_simd::packed_not(bytes);
-    }
-
-    fn packed_logic(&self, op: Opcode, dst: &mut [u8], rhs: &[u8]) {
-        let logic_op = match op {
-            Opcode::AND => btvm_simd::LogicOp::And,
-            Opcode::OR => btvm_simd::LogicOp::Or,
-            Opcode::XOR => btvm_simd::LogicOp::Xor,
-            _ => unreachable!("unsupported packed logic opcode"),
-        };
-        btvm_simd::packed_logic(logic_op, dst, rhs);
-    }
-
-    fn lut3(&self, out: &mut [Trit], b: &[Trit], c: &[Trit], table: &[Trit; 27]) {
-        btvm_simd::lut3(out, b, c, table);
-    }
-
-    fn int_w27_binop(&self, op: Opcode, out: &mut [i64], a: &[i64], b: &[i64]) {
-        match op {
-            Opcode::ADD => btvm_simd::add_w27(out, a, b),
-            Opcode::SUB => btvm_simd::sub_w27(out, a, b),
-            Opcode::MUL => ScalarBackend.int_w27_binop(op, out, a, b),
-            _ => unreachable!("unsupported W27 integer batch opcode"),
-        }
-    }
-
-    fn int_binop_trits(&self, op: Opcode, width: Width, out: &mut [Trit], rhs: &[Trit]) {
-        ScalarBackend.int_binop_trits(op, width, out, rhs);
-    }
-
-    fn tdot_w27(&self, lhs: &[i64], weights: &[Trit]) -> i128 {
-        btvm_simd::tdot_w27(lhs, weights)
-    }
-
-    fn tdot_trits(&self, width: Width, lhs: &[Trit], weights: &[Trit]) -> i128 {
-        ScalarBackend.tdot_trits(width, lhs, weights)
-    }
-
-    fn dot_w27(&self, lhs: &[i64], rhs: &[i64]) -> i128 {
-        ScalarBackend.dot_w27(lhs, rhs)
-    }
-
-    fn sum_w27(&self, lhs: &[i64]) -> i128 {
-        btvm_simd::sum_w27(lhs)
-    }
-
-    fn float_binop_trits(&self, op: Opcode, format: FloatFormat, out: &mut [Trit], rhs: &[Trit]) {
-        ScalarBackend.float_binop_trits(op, format, out, rhs);
-    }
-
-    fn float_unary_trits(&self, op: Opcode, format: FloatFormat, out: &mut [Trit]) {
-        ScalarBackend.float_unary_trits(op, format, out);
-    }
-}
-
-#[cfg(feature = "gpu")]
-#[derive(Clone)]
-pub struct GpuBackend {
-    fallback: Arc<dyn VectorBackend>,
-    min_elements: usize,
-    force_all_ops: bool,
-    backend_name: &'static str,
-}
-
-#[cfg(feature = "gpu")]
-impl GpuBackend {
-    pub fn new(
-        fallback: Arc<dyn VectorBackend>,
-        min_elements: usize,
-        force_all_ops: bool,
-        backend_name: &'static str,
-    ) -> Self {
-        Self {
-            fallback,
-            min_elements: min_elements.max(1),
-            force_all_ops,
-            backend_name,
-        }
-    }
-
-    #[inline]
-    fn threshold_for(&self, op: Opcode) -> usize {
-        if self.force_all_ops || matches!(op, Opcode::MUL | Opcode::DOT) {
-            self.min_elements
-        } else {
-            self.min_elements.saturating_mul(16)
-        }
-    }
-}
-
-#[cfg(feature = "gpu")]
-impl VectorBackend for GpuBackend {
-    fn name(&self) -> &'static str {
-        self.backend_name
-    }
-
-    fn gpu_min_elements(&self, op: Opcode) -> Option<usize> {
-        Some(self.threshold_for(op))
-    }
-
-    fn packed_not(&self, bytes: &mut [u8]) {
-        if bytes.len() >= self.threshold_for(Opcode::NOT)
-            && let Some(gpu) = btvm_gpu::try_global()
-            && gpu.packed_not(bytes).is_ok()
-        {
-            return;
-        }
-        self.fallback.packed_not(bytes);
-    }
-
-    fn packed_logic(&self, op: Opcode, dst: &mut [u8], rhs: &[u8]) {
-        if dst.len() >= self.threshold_for(op)
-            && let Some(gpu) = btvm_gpu::try_global()
-        {
-            let logic_op = match op {
-                Opcode::AND => btvm_gpu::LogicOp::And,
-                Opcode::OR => btvm_gpu::LogicOp::Or,
-                Opcode::XOR => btvm_gpu::LogicOp::Xor,
-                _ => unreachable!("unsupported packed logic opcode"),
-            };
-            if gpu.packed_logic(logic_op, dst, rhs).is_ok() {
-                return;
-            }
-        }
-        self.fallback.packed_logic(op, dst, rhs);
-    }
-
-    fn lut3(&self, out: &mut [Trit], b: &[Trit], c: &[Trit], table: &[Trit; 27]) {
-        if out.len() >= self.threshold_for(Opcode::LUT3)
-            && let Some(gpu) = btvm_gpu::try_global()
-            && gpu.lut3(out, b, c, table).is_ok()
-        {
-            return;
-        }
-        self.fallback.lut3(out, b, c, table);
-    }
-
-    fn int_w27_binop(&self, op: Opcode, out: &mut [i64], a: &[i64], b: &[i64]) {
-        if out.len() >= self.threshold_for(op)
-            && let Some(gpu) = btvm_gpu::try_global()
-        {
-            let res = match op {
-                Opcode::ADD => gpu.add_w27(out, a, b),
-                Opcode::SUB => gpu.sub_w27(out, a, b),
-                Opcode::MUL => gpu.mul_w27(out, a, b),
-                _ => unreachable!("unsupported W27 integer batch opcode"),
-            };
-            if res.is_ok() {
-                return;
-            }
-        }
-        self.fallback.int_w27_binop(op, out, a, b);
-    }
-
-    fn int_binop_trits(&self, op: Opcode, width: Width, out: &mut [Trit], rhs: &[Trit]) {
-        self.fallback.int_binop_trits(op, width, out, rhs);
-    }
-
-    fn tdot_w27(&self, lhs: &[i64], weights: &[Trit]) -> i128 {
-        if lhs.len() >= self.threshold_for(Opcode::TDOT)
-            && let Some(gpu) = btvm_gpu::try_global()
-            && let Ok(total) = gpu.tdot_w27(lhs, weights)
-        {
-            return total;
-        }
-        self.fallback.tdot_w27(lhs, weights)
-    }
-
-    fn tdot_trits(&self, width: Width, lhs: &[Trit], weights: &[Trit]) -> i128 {
-        self.fallback.tdot_trits(width, lhs, weights)
-    }
-
-    fn dot_w27(&self, lhs: &[i64], rhs: &[i64]) -> i128 {
-        if lhs.len() >= self.threshold_for(Opcode::DOT)
-            && let Some(gpu) = btvm_gpu::try_global()
-            && let Ok(total) = gpu.dot_w27(lhs, rhs)
-        {
-            return total;
-        }
-        self.fallback.dot_w27(lhs, rhs)
-    }
-
-    fn sum_w27(&self, lhs: &[i64]) -> i128 {
-        if lhs.len() >= self.threshold_for(Opcode::SUM)
-            && let Some(gpu) = btvm_gpu::try_global()
-            && let Ok(total) = gpu.sum_w27(lhs)
-        {
-            return total;
-        }
-        self.fallback.sum_w27(lhs)
-    }
-
-    fn float_binop_trits(&self, op: Opcode, format: FloatFormat, out: &mut [Trit], rhs: &[Trit]) {
-        self.fallback.float_binop_trits(op, format, out, rhs);
-    }
-
-    fn float_unary_trits(&self, op: Opcode, format: FloatFormat, out: &mut [Trit]) {
-        self.fallback.float_unary_trits(op, format, out);
-    }
-}
-
 /// Builds the active `VectorBackend` for the given configuration.
 pub fn build_vector_backend(config: BackendConfig) -> Arc<dyn VectorBackend> {
     #[cfg(feature = "simd")]
@@ -607,13 +447,14 @@ pub fn build_vector_backend(config: BackendConfig) -> Arc<dyn VectorBackend> {
 
     #[cfg(feature = "gpu")]
     if config.enable_gpu
-        && let Some(info) = btvm_gpu::probe()
+        && let Some(engine) = btvm_gpu::try_global()
     {
         return Arc::new(GpuBackend::new(
             cpu,
             config.gpu_min_elements,
             config.policy == BackendPolicy::Gpu,
-            info.backend,
+            engine.info().backend,
+            engine,
         ));
     }
     let _ = config;

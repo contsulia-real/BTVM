@@ -6,7 +6,7 @@ use wgpu::BufferUsages;
 
 use crate::{GpuEngine, LogicOp, WORKGROUP_SIZE};
 
-const GPU_MAX_INT_ELEMS: usize = 1 << 20;
+pub(crate) const GPU_MAX_INT_ELEMS: usize = 1 << 20;
 const GPU_MAX_TRIT_BYTES: usize = 4 << 20;
 
 #[derive(Default)]
@@ -24,12 +24,27 @@ pub(crate) struct ScratchBuffers {
     pack_out: Vec<u8>,
 }
 
-struct SlotBuf {
-    buf: wgpu::Buffer,
-    capacity: u64,
+pub(crate) struct SlotBuf {
+    pub(crate) buf: wgpu::Buffer,
+    pub(crate) capacity: u64,
 }
 
-fn ensure_slot<'a>(
+pub(crate) fn buf_entry<'a>(
+    binding: u32,
+    buffer: &'a wgpu::Buffer,
+    size: u64,
+) -> wgpu::BindGroupEntry<'a> {
+    wgpu::BindGroupEntry {
+        binding,
+        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer,
+            offset: 0,
+            size: wgpu::BufferSize::new(size),
+        }),
+    }
+}
+
+pub(crate) fn ensure_slot<'a>(
     device: &wgpu::Device,
     slot: &'a mut Option<SlotBuf>,
     min_bytes: u64,
@@ -54,7 +69,7 @@ fn ensure_slot<'a>(
     &slot.as_ref().unwrap().buf
 }
 
-fn ensure_uniform<'a>(
+pub(crate) fn ensure_uniform<'a>(
     device: &wgpu::Device,
     slot: &'a mut Option<wgpu::Buffer>,
     size: u64,
@@ -70,7 +85,7 @@ fn ensure_uniform<'a>(
     })
 }
 
-fn fill_padded_i8(dst: &mut Vec<u8>, src: &[i8]) {
+pub(crate) fn fill_padded_i8(dst: &mut Vec<u8>, src: &[i8]) {
     dst.clear();
     dst.extend_from_slice(bytemuck::cast_slice(src));
     let padded = dst.len().next_multiple_of(4).max(4);
@@ -84,7 +99,7 @@ fn fill_padded_u8(dst: &mut Vec<u8>, src: &[u8]) {
     dst.resize(padded, 0);
 }
 
-fn readback_bytes(
+pub(crate) fn readback_bytes(
     device: &wgpu::Device,
     staging: &wgpu::Buffer,
     size: u64,
@@ -112,7 +127,7 @@ fn readback_bytes(
 }
 
 impl GpuEngine {
-    fn submit_and_copy(
+    pub(crate) fn submit_and_copy(
         &self,
         pipeline: &wgpu::ComputePipeline,
         entries: &[wgpu::BindGroupEntry<'_>],
@@ -199,30 +214,9 @@ impl GpuEngine {
             self.queue.write_buffer(params, 0, bytemuck::cast_slice(&p));
 
             let entries = [
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: buf_a,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(bytes),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: buf_b,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(bytes),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: buf_out,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(bytes),
-                    }),
-                },
+                buf_entry(0, buf_a, bytes),
+                buf_entry(1, buf_b, bytes),
+                buf_entry(2, buf_out, bytes),
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: params.as_entire_binding(),
@@ -282,22 +276,8 @@ impl GpuEngine {
             self.queue.write_buffer(params, 0, bytemuck::cast_slice(&p));
 
             let entries = [
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: buf_a,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(in_bytes),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: buf_out,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(out_bytes),
-                    }),
-                },
+                buf_entry(0, buf_a, in_bytes),
+                buf_entry(1, buf_out, out_bytes),
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: params.as_entire_binding(),
@@ -367,30 +347,9 @@ impl GpuEngine {
             self.queue.write_buffer(params, 0, bytemuck::cast_slice(&p));
 
             let entries = [
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: buf_a,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(in_bytes),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: buf_b,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(w_bytes),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: buf_out,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(out_bytes),
-                    }),
-                },
+                buf_entry(0, buf_a, in_bytes),
+                buf_entry(1, buf_b, w_bytes),
+                buf_entry(2, buf_out, out_bytes),
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: params.as_entire_binding(),
@@ -466,30 +425,9 @@ impl GpuEngine {
             self.queue.write_buffer(params, 0, bytemuck::cast_slice(&p));
 
             let entries = [
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: buf_a,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(in_bytes),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: buf_b,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(in_bytes),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: buf_out,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(out_bytes),
-                    }),
-                },
+                buf_entry(0, buf_a, in_bytes),
+                buf_entry(1, buf_b, in_bytes),
+                buf_entry(2, buf_out, out_bytes),
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: params.as_entire_binding(),
@@ -583,38 +521,10 @@ impl GpuEngine {
                 .write_buffer(lut_u, 0, bytemuck::cast_slice(&u_words));
 
             let entries = [
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: buf_a,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(padded_bytes),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: buf_b,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(padded_bytes),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: buf_c,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(padded_bytes),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: buf_out,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(padded_bytes),
-                    }),
-                },
+                buf_entry(0, buf_a, padded_bytes),
+                buf_entry(1, buf_b, padded_bytes),
+                buf_entry(2, buf_c, padded_bytes),
+                buf_entry(3, buf_out, padded_bytes),
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: lut_u.as_entire_binding(),
@@ -670,22 +580,8 @@ impl GpuEngine {
             self.queue.write_buffer(params, 0, bytemuck::cast_slice(&p));
 
             let entries = [
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: buf_a,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(padded_bytes),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: buf_out,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(padded_bytes),
-                    }),
-                },
+                buf_entry(0, buf_a, padded_bytes),
+                buf_entry(1, buf_out, padded_bytes),
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: params.as_entire_binding(),
@@ -769,30 +665,9 @@ impl GpuEngine {
             self.queue.write_buffer(params, 0, bytemuck::cast_slice(&p));
 
             let entries = [
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: buf_a,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(padded_bytes),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: buf_b,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(padded_bytes),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: buf_out,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(padded_bytes),
-                    }),
-                },
+                buf_entry(0, buf_a, padded_bytes),
+                buf_entry(1, buf_b, padded_bytes),
+                buf_entry(2, buf_out, padded_bytes),
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: params.as_entire_binding(),

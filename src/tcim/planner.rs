@@ -12,6 +12,51 @@ use super::{
     access_layout, compare,
 };
 
+pub(crate) fn next_is_gpu_resident(memory: &mut Memory, cache: &mut DecodeCache, pc: i64) -> bool {
+    if memory.has_writable_exec() {
+        return false;
+    }
+    let epoch = memory.code_epoch();
+    let instruction = if let Some(&cached) = cache.get(pc, epoch) {
+        cached
+    } else {
+        let mut cursor = i128::from(pc);
+        let Ok(decoded) = decode_instruction_into(&mut |buf| {
+            memory.check_range(cursor, buf.len() as i128, AccessKind::Exec)?;
+            memory.read_trits_into_exclusive_unchecked(cursor as i64, buf);
+            cursor += buf.len() as i128;
+            Ok::<(), crate::memory::MemoryError>(())
+        }) else {
+            return false;
+        };
+        cache.insert(pc, epoch, decoded);
+        decoded
+    };
+    if instruction.mode != Int(Width::W27)
+        || !matches!(
+            instruction.opcode,
+            Opcode::ADD | Opcode::SUB | Opcode::MUL | Opcode::SUM | Opcode::DOT | Opcode::TDOT
+        )
+    {
+        return false;
+    }
+    instruction.operands().iter().all(|&op| match op {
+        Operand::Addr(desc) => !matches!(
+            desc,
+            AddrDesc::IndirectFpRelative27(_)
+                | AddrDesc::IndirectFpRelative9(_)
+                | AddrDesc::IndirectAbsolute27(_)
+                | AddrDesc::IndirectAbsolute9(_)
+                | AddrDesc::IndirectPcRelative27(_)
+                | AddrDesc::IndirectPcRelative9(_)
+        ),
+        Operand::Quantity(QtyDesc::Imm9(v)) => v > 1,
+        Operand::Quantity(QtyDesc::Imm27(v)) => v > 1,
+        Operand::Quantity(QtyDesc::Indirect(_)) => false,
+        Operand::Immediate(_) | Operand::Target(_) => false,
+    })
+}
+
 pub(crate) fn plan(
     memory: &mut Memory,
     cache: &mut DecodeCache,

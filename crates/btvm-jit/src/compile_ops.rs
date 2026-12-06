@@ -190,6 +190,15 @@ pub(crate) fn emit_op(lctx: &mut LowerCtx<'_, '_>, bb_idx: usize, op: JitOp) -> 
             lctx.emit_step_inc();
             false
         }
+        JitOpKind::SetFp { frame } => {
+            let new_fp = lctx.resolve_addr(frame, pc);
+            lctx.emit_flush_slots();
+            lctx.builder.def_var(lctx.fp_var, new_fp);
+            lctx.emit_step_inc();
+            let next_v = lctx.iconst64(op.next_pc);
+            lctx.emit_exit(JitExitKind::Branch, next_v, false);
+            true
+        }
         JitOpKind::Fill1 { width, dst, imm } => {
             let val = lctx.iconst64(imm);
             write_dst(lctx, dst, width, val, pc, None);
@@ -486,6 +495,22 @@ pub(crate) fn emit_op(lctx: &mut LowerCtx<'_, '_>, bb_idx: usize, op: JitOp) -> 
                 _ => None,
             };
             lctx.emit_jump_target(target, bb_idx, pc, direct);
+            true
+        }
+        JitOpKind::Jal { dst, target } => {
+            let t = lctx.resolve_addr(target, pc);
+            if !matches!(target, JitAddr::Abs(_)) {
+                lctx.check_address_bounds(t, pc);
+            }
+            let ret_v = lctx.iconst64(op.next_pc);
+            write_dst(lctx, dst, JitWidth::W27, ret_v, pc, None);
+            if let JitAddr::Abs(tpc) = target {
+                lctx.emit_step_inc();
+                lctx.emit_jump_target(target, bb_idx, pc, Some(tpc));
+            } else {
+                lctx.emit_step_inc();
+                lctx.emit_exit(JitExitKind::Branch, t, true);
+            }
             true
         }
         JitOpKind::Br3 { cond, targets } => {

@@ -12,6 +12,9 @@ impl Vm {
         req: [i64; 5],
         next_pc: i64,
     ) {
+        if self.vector_backend.has_any_device_state() {
+            self.vector_backend.invalidate_device_cache(&self.memory);
+        }
         self.syscalls_executed += 1;
         let [nr, a0, a1, a2, a3] = req;
         if nr == 0 {

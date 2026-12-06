@@ -304,6 +304,7 @@ impl Vm {
             jit_state: jit_bridge::VmJitState::new(
                 backend_config.enable_jit,
                 backend_config.jit_threshold,
+                backend_config.jit_max_regions,
             ),
             decode_cache: tcim::DecodeCache::new(),
             block_cache: tcim::BlockCache::new(),
@@ -420,11 +421,17 @@ impl Vm {
     }
 
     pub fn set_backend_config(&mut self, config: BackendConfig) {
+        if self.vector_backend.has_any_device_state() {
+            self.vector_backend.invalidate_device_cache(&self.memory);
+        }
         self.backend_config = config;
         self.vector_backend = build_vector_backend(config);
         #[cfg(feature = "jit")]
-        self.jit_state
-            .reconfigure(config.enable_jit, config.jit_threshold);
+        self.jit_state.reconfigure(
+            config.enable_jit,
+            config.jit_threshold,
+            config.jit_max_regions,
+        );
     }
 
     pub fn backend_caps(&self) -> BackendCaps {
@@ -475,11 +482,21 @@ impl Vm {
         self.controllers[0].fault()
     }
 
+    pub(super) fn sync_device_memory(&self) {
+        if self.vector_backend.has_dirty_device_state() {
+            self.vector_backend.flush_device_to_host(&self.memory);
+        }
+    }
+
     pub fn memory(&self) -> &Memory {
+        self.sync_device_memory();
         &self.memory
     }
 
     pub fn memory_mut(&mut self) -> &mut Memory {
+        if self.vector_backend.has_any_device_state() {
+            self.vector_backend.invalidate_device_cache(&self.memory);
+        }
         let memory = Self::exclusive(&mut self.memory);
         memory.bump_code_epoch();
         memory
@@ -491,6 +508,7 @@ impl Vm {
 
     /// Reads a nonempty mapped interval for the host, independent of guest permissions.
     pub fn inspect_memory(&self, start: i128, len: usize) -> Result<Vec<Trit>, MemoryError> {
+        self.sync_device_memory();
         let limit = i128::from(H);
         if !(-limit..=limit).contains(&start) {
             return Err(MemoryError::AddressOverflow(start));
@@ -522,6 +540,7 @@ impl Vm {
     /// Executes one ready controller's instruction in round-robin order.
     pub fn step(&mut self) -> ExecState {
         self.schedule(ScheduleMode::RoundRobin);
+        self.sync_device_memory();
         self.exec_state()
     }
 
@@ -531,6 +550,12 @@ impl Vm {
                 && self.controllers[0].is_ready()
                 && !self.memory.has_writable_exec()
                 && !self.has_deferred_dyna_close()
+                && !(self.vector_backend.has_any_device_state()
+                    && tcim::next_is_gpu_resident(
+                        Self::exclusive(&mut self.memory),
+                        &mut self.decode_cache,
+                        self.controllers[0].pc,
+                    ))
             {
                 match self.run_fast_loop() {
                     fast::FastExit::Done | fast::FastExit::StepLimit => break,
@@ -549,6 +574,7 @@ impl Vm {
                 break;
             }
         }
+        self.sync_device_memory();
         self.run_dyna_fini_all();
         self.exec_state()
     }

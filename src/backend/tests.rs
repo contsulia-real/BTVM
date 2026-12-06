@@ -337,3 +337,83 @@ fn scalar_backend_kernels_match_reference_semantics() {
         [242 - tbl[0][242], 242 - tbl[121][13], 242 - tbl[242][200]]
     );
 }
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_resident_chain_and_coherence_matches_interpreter() {
+    use crate::tef::TefProgram;
+    use crate::vm::{ExecState, Vm};
+
+    if btvm_gpu::probe().is_none() {
+        return;
+    }
+
+    // Chained W27 pipeline:
+    // 1. ADD.27 -> MUL.27 (aliased dst == a) -> SUB.27 -> MUL.27 -> TDOT.27 -> DOT.27 -> SUM.27
+    // 2. Interleaved CPU scalar writes (FILL.27) into both a synced input [10000..] and
+    //    a device-dirty output [50000..]
+    // 3. Subsequent GPU ADD.27 + SUM.27 observing both scalar mutations cleanly.
+    let src = r#"
+.entry 0
+.segment code, 0, rx
+    ADD.27  [50000], [10000], [30000], 257
+    MUL.27  [50000], [50000], [30000], 257
+    SUB.27  [60000], [50000], [10000], 257
+    MUL.27  [70000], [60000], [50000], 257
+    TDOT.27 [80000], [70000], [90000], 257
+    DOT.27  [80027], [60000], [70000], 257
+    SUM.27  [80054], [70000], 257
+    FILL.27 [10027], 12345, 1
+    FILL.27 [50054], -777, 1
+    ADD.27  [70000], [10000], [50000], 257
+    SUM.27  [80081], [70000], 257
+    HALT
+.segment data, 10000, rw
+    .reserve 90000
+"#;
+    let prog = TefProgram::from_bytes(&tasm::assemble_to_bytes(src).unwrap()).unwrap();
+
+    let setup = |vm: &mut Vm| {
+        let mem = vm.memory_mut();
+        for i in 0..257i64 {
+            let va = if i % 7 == 0 {
+                H - i
+            } else {
+                i * 1_000_003 - 500_000
+            };
+            let vb = if i % 5 == 0 { -H + i } else { -(i * 77_777) };
+            let w = ((i * 11 + 1) % 3 - 1) as Trit;
+            mem.write_int((10_000 + i * 27).into(), Width::W27, va)
+                .unwrap();
+            mem.write_int((30_000 + i * 27).into(), Width::W27, vb)
+                .unwrap();
+            mem.write_trit((90_000 + i).into(), w).unwrap();
+        }
+    };
+
+    let mut ref_vm = Vm::load(&prog).unwrap();
+    ref_vm.set_backend_config(BackendConfig::interp());
+    setup(&mut ref_vm);
+    assert_eq!(ref_vm.run(), ExecState::Halted);
+
+    let mut gpu_vm = Vm::load(&prog).unwrap();
+    let mut cfg = BackendConfig::from_policy(BackendPolicy::Gpu);
+    cfg.gpu_min_elements = 64;
+    gpu_vm.set_backend_config(cfg);
+    setup(&mut gpu_vm);
+    assert_eq!(gpu_vm.run(), ExecState::Halted);
+
+    for (addr, len) in [
+        (10_000i128, 257 * 27),
+        (50_000, 257 * 27),
+        (60_000, 257 * 27),
+        (70_000, 257 * 27),
+        (80_000, 108),
+    ] {
+        assert_eq!(
+            gpu_vm.inspect_memory(addr, len).unwrap(),
+            ref_vm.inspect_memory(addr, len).unwrap(),
+            "GPU resident coherence mismatch at addr={addr}"
+        );
+    }
+}
