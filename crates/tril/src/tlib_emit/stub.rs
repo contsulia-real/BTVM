@@ -20,6 +20,35 @@ fn slice_span(src: &str, span: Span) -> &str {
 }
 
 fn format_type_ref(ty: &TypeRef) -> String {
+    if let Some(elems) = &ty.tuple_elems {
+        let parts: Vec<String> = elems.iter().map(format_type_ref).collect();
+        return if parts.len() == 1 {
+            format!("({},)", parts[0])
+        } else {
+            format!("({})", parts.join(", "))
+        };
+    }
+    if let Some(sig) = &ty.func_sig {
+        let mut out = String::new();
+        if ty.is_var {
+            out.push_str("var ");
+        }
+        out.push_str("func(");
+        for (idx, (mode, pty)) in sig.params.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            match mode {
+                crate::ast::ParamMode::Val => {}
+                crate::ast::ParamMode::Var => out.push_str("var "),
+                crate::ast::ParamMode::Move => out.push_str("move "),
+            }
+            out.push_str(&format_type_ref(pty));
+        }
+        out.push_str(") -> ");
+        out.push_str(&format_type_ref(&sig.ret));
+        return out;
+    }
     let mut out = String::new();
     if ty.is_var {
         out.push_str("var ");
@@ -109,6 +138,19 @@ fn format_extern_suffix(sym: &str, abi_fp: i64, is_dyna: bool) -> String {
 }
 
 fn collect_type_ref_names(ty: &TypeRef, out: &mut Vec<String>) {
+    if let Some(elems) = &ty.tuple_elems {
+        for el in elems {
+            collect_type_ref_names(el, out);
+        }
+        return;
+    }
+    if let Some(sig) = &ty.func_sig {
+        for (_, pty) in &sig.params {
+            collect_type_ref_names(pty, out);
+        }
+        collect_type_ref_names(&sig.ret, out);
+        return;
+    }
     if let Some(name) = ty.single_name() {
         out.push(name.to_string());
     }
@@ -187,6 +229,9 @@ fn collect_iface_type_refs(iface: &InterfaceDecl, out: &mut Vec<String>) {
             }
         }
     }
+    for sup in &iface.supers {
+        collect_type_ref_names(sup, out);
+    }
     for m in &iface.methods {
         for p in &m.params {
             collect_type_ref_names(&p.ty, out);
@@ -208,6 +253,9 @@ fn collect_needed_local_types(lmod: &LoadedModule) -> HashSet<String> {
             TopItem::Interface(i) => {
                 decls.insert(&i.name, item);
             }
+            TopItem::TypeAlias(ta) => {
+                decls.insert(&ta.name, item);
+            }
             _ => {}
         }
     }
@@ -218,6 +266,7 @@ fn collect_needed_local_types(lmod: &LoadedModule) -> HashSet<String> {
             TopItem::Struct(s) if s.is_pub => collect_struct_type_refs(s, &mut queue),
             TopItem::Enum(e) if e.is_pub => collect_enum_type_refs(e, &mut queue),
             TopItem::Interface(i) if i.is_pub => collect_iface_type_refs(i, &mut queue),
+            TopItem::TypeAlias(ta) if ta.is_pub => collect_type_ref_names(&ta.target, &mut queue),
             TopItem::Extend(ext) if ext.is_pub => {
                 collect_type_ref_names(&ext.target, &mut queue);
                 collect_type_ref_names(&ext.iface, &mut queue);
@@ -245,6 +294,7 @@ fn collect_needed_local_types(lmod: &LoadedModule) -> HashSet<String> {
                 TopItem::Struct(s) => collect_struct_type_refs(s, &mut queue),
                 TopItem::Enum(e) => collect_enum_type_refs(e, &mut queue),
                 TopItem::Interface(i) => collect_iface_type_refs(i, &mut queue),
+                TopItem::TypeAlias(ta) => collect_type_ref_names(&ta.target, &mut queue),
                 _ => {}
             }
         }
@@ -581,6 +631,15 @@ pub(super) fn build_stubs_with_mode(
                 }
                 TopItem::Binding(b) => {
                     emit_binding_stub(src, lmod.id, b, global_by_span, is_dyna, &mut decl_headers);
+                }
+                TopItem::TypeAlias(ta) => {
+                    if ta.is_pub || needed_local.contains(&ta.name) {
+                        if !ta.generics.is_empty() {
+                            writeln!(generics, "{}\n", slice_span(src, ta.span)).unwrap();
+                        } else {
+                            writeln!(decl_headers, "{}\n", slice_span(src, ta.span)).unwrap();
+                        }
+                    }
                 }
             }
         }

@@ -42,6 +42,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         let mut reachable_inits: Vec<InitState> = Vec::new();
         let mut result_ty: Option<Type> = None;
         let mut typed_arms = Vec::with_capacity(m.arms.len());
+        let mut arm_diverged = Vec::with_capacity(m.arms.len());
 
         for arm in &m.arms {
             if saw_wildcard {
@@ -363,13 +364,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                             ));
                         }
                         resolve_type(
-                            &TypeRef {
-                                is_var: false,
-                                nullable: false,
-                                path: enum_path.to_vec(),
-                                generics: generics.clone(),
-                                span: *span,
-                            },
+                            &TypeRef::named(enum_path.to_vec(), generics.clone(), *span),
                             ModuleId(self.scope.mod_id),
                             self.all_scopes,
                             self.checker,
@@ -598,24 +593,27 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     self.local_scopes.len(),
                     checked.span,
                 )?;
-                result_ty = Some(match result_ty {
-                    None => checked.ty,
-                    Some(prev) => self
-                        .checker
-                        .types
-                        .unify_branch(prev, checked.ty)
-                        .ok_or_else(|| {
-                            CompileError::new(
-                                arm_span,
-                                format!(
-                                    "match arm type `{}` incompatible with `{}`",
-                                    self.checker.types.type_name(checked.ty),
-                                    self.checker.types.type_name(prev)
-                                ),
-                            )
-                        })?,
-                });
+                if self.reachable {
+                    result_ty = Some(match result_ty {
+                        None => checked.ty,
+                        Some(prev) => self
+                            .checker
+                            .types
+                            .unify_branch(prev, checked.ty)
+                            .ok_or_else(|| {
+                                CompileError::new(
+                                    arm_span,
+                                    format!(
+                                        "match arm type `{}` incompatible with `{}`",
+                                        self.checker.types.type_name(checked.ty),
+                                        self.checker.types.type_name(prev)
+                                    ),
+                                )
+                            })?,
+                    });
+                }
             }
+            arm_diverged.push(!self.reachable);
             if self.reachable {
                 reachable_inits.push(self.init.clone());
             }
@@ -651,13 +649,23 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
             self.reachable = false;
         }
         if as_expr {
-            let final_ty = result_ty.ok_or_else(|| {
-                CompileError::new(m.span, "match expression must contain at least one arm")
-            })?;
-            for arm in &mut typed_arms {
-                if let Some(res) = arm.result.take() {
-                    let span = res.span;
-                    arm.result = Some(self.coerce_to(res, final_ty, span)?);
+            if m.arms.is_empty() {
+                return Err(CompileError::new(
+                    m.span,
+                    "match expression must contain at least one arm",
+                ));
+            }
+            let final_ty = result_ty.unwrap_or_else(|| hint.unwrap_or(Type::Unit));
+            result_ty = Some(final_ty);
+            for (arm, diverged) in typed_arms.iter_mut().zip(arm_diverged) {
+                if let Some(mut res) = arm.result.take() {
+                    if diverged {
+                        res.ty = final_ty;
+                        arm.result = Some(res);
+                    } else {
+                        let span = res.span;
+                        arm.result = Some(self.coerce_to(res, final_ty, span)?);
+                    }
                 }
             }
         }

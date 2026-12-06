@@ -23,27 +23,34 @@ pub fn check_loaded_graph_with_kind(
             ..ModScope::default()
         })
         .collect();
-    let from = builtin_from();
-    let display = builtin_display();
+    let builtin_concrete = builtin_concrete_ifaces();
+    let builtin_generic = builtin_generic_ifaces();
     let mut checker = Checker::new();
     checker.module_sources = graph
         .modules
         .iter()
         .map(|m| (m.file_path.clone(), m.source.clone()))
         .collect();
-    let display_id = checker.new_iface(
-        graph.entry_id,
-        &display,
-        SubstEnv::empty(),
-        display.name.clone(),
-    );
-    debug_assert_eq!(display_id, DISPLAY);
-    checker.generic_ifaces.push((graph.entry_id, &from));
+    for (expected_idx, iface) in builtin_concrete.iter().enumerate() {
+        let id = checker.new_iface(graph.entry_id, iface, SubstEnv::empty(), iface.name.clone());
+        debug_assert_eq!(id.0, expected_idx);
+    }
+    for iface in &builtin_generic {
+        checker.generic_ifaces.push((graph.entry_id, iface));
+    }
 
     for scope in &mut scopes {
         scope.visible_types.insert(
             "Error".into(),
             Binding::Unique(Type::Struct(checker.types.error_struct)),
+        );
+        scope.visible_types.insert(
+            "Range".into(),
+            Binding::Unique(Type::Struct(checker.types.range_struct)),
+        );
+        scope.visible_types.insert(
+            "RangeInclusive".into(),
+            Binding::Unique(Type::Struct(checker.types.range_incl_struct)),
         );
     }
     // Pass 0a: Register composite type names & generic type templates per module in topological order,
@@ -59,7 +66,6 @@ pub fn check_loaded_graph_with_kind(
             &mut checker,
             &mut struct_decls,
             &mut enum_decls,
-            display_id,
         )
         .map_err(|e| checker.attach_mod_err(mid, e))?;
     }
@@ -68,6 +74,8 @@ pub fn check_loaded_graph_with_kind(
         validate_decl_bounds(&module.program, module.id, &scopes, &mut checker)
             .map_err(|e| checker.attach_mod_err(module.id, e))?;
     }
+    validate_super_iface_cycles(&scopes, &checker)?;
+    validate_type_alias_cycles(&scopes, &checker)?;
     for index in 0..checker.iface_decls.len() {
         let iface_mod = checker.iface_decls[index].0;
         checker
@@ -225,16 +233,7 @@ pub fn check_loaded_graph_with_kind(
         let Some(job) = checker.mono_worklist.pop_front() else {
             break;
         };
-        if let Err(e) = checker.check_func_body(
-            &scopes[job.mod_id.0],
-            &scopes,
-            job.id,
-            &job.sig,
-            job.decl,
-            &[],
-            job.subst,
-            job.mono_depth,
-        ) {
+        if let Err(e) = checker.check_pending_mono_body(&scopes[job.mod_id.0], &scopes, job) {
             errors.push(e);
         }
     }

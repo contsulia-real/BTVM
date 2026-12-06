@@ -240,6 +240,7 @@ impl<'a> LowerCtx<'a> {
                 let to_ty = expr.ty;
                 if *from_ty == to_ty
                     || matches!((from_ty, to_ty), (Type::IfaceView(..), Type::IfaceView(..)))
+                    || matches!((from_ty, to_ty), (Type::Func(..), Type::Func(..)))
                 {
                     let inner_dst =
                         if !self.is_temp_place(d) && self.expr_has_control_or_side_effects(inner) {
@@ -324,6 +325,156 @@ impl<'a> LowerCtx<'a> {
                     vtable_id: *vtable_id,
                 });
                 out
+            }
+            TypedExprKind::MakeClosure { func, env, .. } => {
+                let out = self.alloc_dst(dst, expr.ty);
+                if let Some(env_expr) = env {
+                    let env_tmp = self.new_temp(env_expr.ty);
+                    if let PlaceRoot::Local(tid) = env_tmp.root {
+                        self.addr_taken_temps.insert(tid);
+                    }
+                    let val = self.lower_expr(env_expr, Some(env_tmp));
+                    if self.terminated {
+                        return out;
+                    }
+                    if val != env_tmp && self.types.width_trits(env_expr.ty) > 0 {
+                        self.emit(MirStmt::Copy {
+                            dst: env_tmp,
+                            src: val,
+                        });
+                    }
+                    self.emit(MirStmt::AddrOf {
+                        dst: out.project(0, Type::I27),
+                        src: env_tmp,
+                    });
+                } else {
+                    self.emit(MirStmt::ConstInt {
+                        dst: out.project(0, Type::I27),
+                        value: -btvm::core::H,
+                    });
+                }
+                self.emit(MirStmt::FuncAddr {
+                    dst: out.project(27, Type::I27),
+                    func: *func,
+                });
+                out
+            }
+            TypedExprKind::ClosureCall {
+                callee,
+                func_ty,
+                args,
+            } => {
+                let layout = compute_func_call_layout(self.types, *func_ty);
+                let mut callee_p = self.lower_expr(callee, None);
+                if self.terminated {
+                    return self.alloc_dst(dst, expr.ty);
+                }
+                let params = &self.types.func_type_def(*func_ty).params;
+                if !self.is_temp_place(callee_p)
+                    && args.iter().zip(params).any(|(arg, (mode, _))| {
+                        self.argument_may_mutate_place(
+                            arg,
+                            *mode == crate::ast::ParamMode::Var,
+                            callee_p,
+                        )
+                    })
+                {
+                    let snapshot = self.new_temp(callee.ty);
+                    self.emit(MirStmt::Copy {
+                        dst: snapshot,
+                        src: callee_p,
+                    });
+                    callee_p = snapshot;
+                }
+                let pg = self.begin_partial_group();
+                let mut completed = true;
+                let mut arg_entries: Vec<(Place, bool)> = Vec::with_capacity(args.len());
+                for (i, (arg, mp)) in args.iter().zip(&layout.params).enumerate() {
+                    let is_var = params[i].0 == crate::ast::ParamMode::Var;
+                    let is_move = params[i].0 == crate::ast::ParamMode::Move;
+                    let is_indirect = mp.is_indirect;
+                    let mut p = if is_var {
+                        self.lower_expr_addr_place(arg)
+                    } else if is_move && self.types.needs_drop(mp.ty) {
+                        let move_tmp = self.new_temp(mp.ty);
+                        let res = self.lower_expr(arg, Some(move_tmp));
+                        if self.terminated {
+                            completed = false;
+                            break;
+                        }
+                        if res != move_tmp && self.types.width_trits(mp.ty) > 0 {
+                            self.emit(MirStmt::Copy {
+                                dst: move_tmp,
+                                src: res,
+                            });
+                        }
+                        self.arm_partial_drop(pg, move_tmp, mp.ty);
+                        move_tmp
+                    } else {
+                        self.lower_expr(arg, None)
+                    };
+                    if self.terminated {
+                        completed = false;
+                        break;
+                    }
+                    if !is_var
+                        && !is_move
+                        && !self.types.is_move(p.ty)
+                        && args[i + 1..]
+                            .iter()
+                            .any(|later| self.expr_may_mutate_place(later, p))
+                    {
+                        let pinned = self.new_temp(p.ty);
+                        self.emit(MirStmt::Copy {
+                            dst: pinned,
+                            src: p,
+                        });
+                        p = pinned;
+                    }
+                    arg_entries.push((p, is_indirect));
+                }
+                self.disarm_partial_group(pg, completed && !self.terminated);
+                if !completed || self.terminated {
+                    return self.alloc_dst(dst, expr.ty);
+                }
+                let call_args: Vec<CallArg> = arg_entries
+                    .iter()
+                    .map(|&(p, is_ind)| {
+                        if is_ind {
+                            CallArg::ByAddr(p)
+                        } else {
+                            CallArg::ByValue(p)
+                        }
+                    })
+                    .collect();
+                if layout.has_sret {
+                    let sret_dst = self.new_temp(layout.return_type);
+                    self.emit(MirStmt::ClosureCall {
+                        dst: Some(sret_dst),
+                        callee: callee_p,
+                        func_ty: *func_ty,
+                        args: call_args,
+                    });
+                    if dst.is_none() {
+                        self.register_temp_drop(sret_dst, layout.return_type);
+                    }
+                    sret_dst
+                } else {
+                    let call_dst = if layout.return_type == Type::Unit {
+                        None
+                    } else if need_place {
+                        Some(self.alloc_dst(dst, expr.ty))
+                    } else {
+                        None
+                    };
+                    self.emit(MirStmt::ClosureCall {
+                        dst: call_dst,
+                        callee: callee_p,
+                        func_ty: *func_ty,
+                        args: call_args,
+                    });
+                    call_dst.unwrap_or(Place::return_slot(Type::Unit))
+                }
             }
             TypedExprKind::IfaceCall {
                 receiver,

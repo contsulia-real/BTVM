@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use btvm::btf::FloatFormat;
 use btvm::core::{H, Width, h_bound};
 
+mod ext;
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ListId(pub usize);
 
@@ -22,6 +24,7 @@ impl SliceDef {
     pub fn readonly_elem(&self) -> Type {
         match self.elem {
             Type::IfaceView(iface, _) => Type::IfaceView(iface, false),
+            Type::Func(fid, _) => Type::Func(fid, false),
             elem => elem,
         }
     }
@@ -53,6 +56,16 @@ pub struct IfaceId(pub usize);
 pub struct VtableId(pub usize);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct FuncTypeId(pub usize);
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct FuncTypeDef {
+    pub id: FuncTypeId,
+    pub params: Vec<(crate::ast::ParamMode, Type)>,
+    pub return_type: Type,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Type {
     Trit,
     Bool,
@@ -67,6 +80,7 @@ pub enum Type {
     Vec(VecId),
     Ptr(PtrId),
     IfaceView(IfaceId, bool),
+    Func(FuncTypeId, bool),
     String,
     List(ListId),
     Slice(SliceId),
@@ -104,6 +118,7 @@ pub struct StructDef {
     pub id: StructId,
     pub owner_mod: usize,
     pub is_pub: bool,
+    pub is_tuple: bool,
     pub name: String,
     pub fields: Vec<FieldDef>,
     pub width_trits: u32,
@@ -167,6 +182,8 @@ pub struct VtableDef {
 #[derive(Clone, Debug)]
 pub struct TypeRegistry {
     pub error_struct: StructId,
+    pub range_struct: StructId,
+    pub range_incl_struct: StructId,
     pub lists: Vec<ListDef>,
     pub slices: Vec<SliceDef>,
     slice_intern: HashMap<Type, SliceId>,
@@ -182,6 +199,9 @@ pub struct TypeRegistry {
     pub ptrs: Vec<PtrDef>,
     pub ifaces: Vec<IfaceDef>,
     pub vtables: Vec<VtableDef>,
+    pub func_types: Vec<FuncTypeDef>,
+    tuple_intern: HashMap<Vec<Type>, StructId>,
+    func_type_intern: HashMap<(Vec<(crate::ast::ParamMode, Type)>, Type), FuncTypeId>,
     vec_intern: HashMap<(Type, u32), VecId>,
     ptr_intern: HashMap<(Type, bool, bool), PtrId>,
     vtable_intern: HashMap<(Type, IfaceId), VtableId>,
@@ -195,25 +215,11 @@ impl Default for TypeRegistry {
 
 impl TypeRegistry {
     pub fn new() -> Self {
-        let id = StructId(0);
         Self {
-            error_struct: id,
-            structs: vec![StructDef {
-                id,
-                owner_mod: usize::MAX,
-                is_pub: true,
-                name: "Error".into(),
-                fields: vec![FieldDef {
-                    is_pub: true,
-                    name: "code".into(),
-                    ty: Type::I27,
-                    is_var: false,
-                    offset_trits: 0,
-                    width_trits: 27,
-                }],
-                width_trits: 27,
-                drop_fn: None,
-            }],
+            error_struct: StructId(0),
+            range_struct: StructId(1),
+            range_incl_struct: StructId(2),
+            structs: ext::builtin_structs(),
             lists: vec![],
             slices: vec![],
             slice_intern: HashMap::new(),
@@ -222,6 +228,9 @@ impl TypeRegistry {
             ptrs: vec![],
             ifaces: vec![],
             vtables: vec![],
+            func_types: vec![],
+            tuple_intern: HashMap::new(),
+            func_type_intern: HashMap::new(),
             list_intern: HashMap::new(),
             vec_intern: HashMap::new(),
             ptr_intern: HashMap::new(),
@@ -270,7 +279,7 @@ impl TypeRegistry {
                 return false;
             }
             match ty {
-                Type::IfaceView(..) => true,
+                Type::IfaceView(..) | Type::Func(..) => true,
                 Type::Struct(sid) => reg.structs[sid.0]
                     .fields
                     .iter()
@@ -294,7 +303,7 @@ impl TypeRegistry {
                 return false;
             }
             match ty {
-                Type::IfaceView(_, true) => true,
+                Type::IfaceView(_, true) | Type::Func(_, true) => true,
                 Type::Struct(sid) => reg.structs[sid.0]
                     .fields
                     .iter()
@@ -530,6 +539,9 @@ impl TypeRegistry {
         if let (Type::IfaceView(ia, va), Type::IfaceView(ib, vb)) = (from, to) {
             return ia == ib && (va || !vb);
         }
+        if let (Type::Func(fa, va), Type::Func(fb, vb)) = (from, to) {
+            return fa == fb && (!va || vb);
+        }
         from.can_implicit_widen(to)
     }
 
@@ -539,6 +551,9 @@ impl TypeRegistry {
         }
         if let (Type::IfaceView(ia, va), Type::IfaceView(ib, vb)) = (a, b) {
             return (ia == ib).then_some(Type::IfaceView(ia, va && vb));
+        }
+        if let (Type::Func(fa, va), Type::Func(fb, vb)) = (a, b) {
+            return (fa == fb).then_some(Type::Func(fa, va || vb));
         }
         if let (Type::Ptr(pa_id), Type::Ptr(pb_id)) = (a, b) {
             let pa = &self.ptrs[pa_id.0];
@@ -568,7 +583,7 @@ impl TypeRegistry {
             Type::Enum(id) => self.enums[id.0].width_trits,
             Type::Vec(id) => self.vecs[id.0].width_trits,
             Type::Ptr(_) => 27,
-            Type::IfaceView(..) => 54,
+            Type::IfaceView(..) | Type::Func(..) => 54,
             _ => ty.width_trits(),
         }
     }
@@ -586,6 +601,7 @@ impl TypeRegistry {
                     self.ifaces[id.0].name.clone()
                 }
             }
+            Type::Func(id, is_var) => self.format_func_type_name(id, is_var),
             Type::Vec(id) => {
                 let v = &self.vecs[id.0];
                 format!("vec<{}, {}>", self.type_name(v.elem), v.len)
@@ -664,6 +680,7 @@ impl Type {
             Self::Vec(_) => "<vec>",
             Self::Ptr(_) => "<ptr>",
             Self::IfaceView(..) => "<interface>",
+            Self::Func(..) => "<func>",
         }
     }
 
@@ -681,7 +698,7 @@ impl Type {
             Self::I3 => 3,
             Self::I9 => 9,
             Self::I27 | Self::F27 | Self::Ptr(_) => 27,
-            Self::F54 | Self::IfaceView(..) | Self::Slice(_) => 54,
+            Self::F54 | Self::IfaceView(..) | Self::Func(..) | Self::Slice(_) => 54,
             Self::String | Self::List(_) => 81,
             Self::Unit => 0,
             Self::Struct(_) | Self::Enum(_) | Self::Vec(_) => 0,

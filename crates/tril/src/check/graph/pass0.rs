@@ -8,7 +8,6 @@ pub(super) fn pass0a_step<'a>(
     checker: &mut Checker<'a>,
     struct_decls: &mut Vec<(StructId, ModuleId, &'a StructDecl)>,
     enum_decls: &mut Vec<(EnumId, ModuleId, &'a EnumDecl)>,
-    display_id: IfaceId,
 ) -> Result<(), CompileError> {
     let lmod = &graph.modules[mid.0];
     for item in &lmod.program.items {
@@ -47,6 +46,7 @@ pub(super) fn pass0a_step<'a>(
                         id: sid,
                         owner_mod: mid.0,
                         is_pub: decl.is_pub,
+                        is_tuple: false,
                         name: decl.name.clone(),
                         fields: Vec::new(),
                         width_trits: 0,
@@ -222,6 +222,34 @@ pub(super) fn pass0a_step<'a>(
             TopItem::Interface(decl) => {
                 checker.register_iface(mid, &mut scopes[mid.0], decl)?;
             }
+            TopItem::TypeAlias(decl) => {
+                if scopes[mid.0].own_types.contains_key(&decl.name)
+                    || scopes[mid.0].own_generic_types.contains_key(&decl.name)
+                    || is_reserved_type_name(&decl.name)
+                {
+                    return Err(CompileError::new(
+                        decl.span,
+                        format!("duplicate or reserved type name '{}'", decl.name),
+                    ));
+                }
+                if !decl.generics.is_empty() {
+                    validate_generic_params(&decl.generics, &[], mid, scopes, checker)?;
+                }
+                let taid = TypeAliasId(checker.type_aliases.len());
+                checker.type_aliases.push((mid, decl));
+                let tpl = GenericTypeTemplate::TypeAlias(taid);
+                scopes[mid.0]
+                    .own_generic_types
+                    .insert(decl.name.clone(), (tpl, decl.is_pub));
+                scopes[mid.0]
+                    .visible_generic_types
+                    .insert(decl.name.clone(), Binding::Unique(tpl));
+                if decl.is_pub {
+                    scopes[mid.0]
+                        .export_generic_types
+                        .insert(decl.name.clone(), Binding::Unique(tpl));
+                }
+            }
             TopItem::Extend(_) | TopItem::Use(_) | TopItem::Func(_) | TopItem::Binding(_) => {}
         }
     }
@@ -333,19 +361,23 @@ pub(super) fn pass0a_step<'a>(
             }
         }
     }
-    if !my_scope.visible_types.contains_key("From") {
-        my_scope
-            .visible_generic_types
-            .entry("From".into())
-            .or_insert(Binding::Unique(GenericTypeTemplate::Interface(
-                GenericIfaceId(0),
-            )));
+    for (idx, name) in BUILTIN_GENERIC_IFACE_NAMES.iter().enumerate() {
+        if !my_scope.visible_types.contains_key(*name) {
+            my_scope
+                .visible_generic_types
+                .entry((*name).to_string())
+                .or_insert(Binding::Unique(GenericTypeTemplate::Interface(
+                    GenericIfaceId(idx),
+                )));
+        }
     }
-    if !my_scope.visible_generic_types.contains_key("Display") {
-        my_scope
-            .visible_types
-            .entry("Display".into())
-            .or_insert(Binding::Unique(Type::IfaceView(display_id, false)));
+    for (idx, name) in BUILTIN_CONCRETE_IFACE_NAMES.iter().enumerate() {
+        if !my_scope.visible_generic_types.contains_key(*name) {
+            my_scope
+                .visible_types
+                .entry((*name).to_string())
+                .or_insert(Binding::Unique(Type::IfaceView(IfaceId(idx), false)));
+        }
     }
     scopes[mid.0] = my_scope;
     Ok(())

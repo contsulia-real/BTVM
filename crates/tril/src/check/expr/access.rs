@@ -80,6 +80,11 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         span: expr.span,
                     });
                 }
+                if self.lookup_global(name, expr.span)?.is_none()
+                    && let Some(sig) = self.lookup_func(name, expr.span)?
+                {
+                    return self.make_func_value_thunk(&sig, expr.span);
+                }
                 let entry = self.lookup_global(name, expr.span)?.ok_or_else(|| {
                     CompileError::new(expr.span, format!("unknown identifier '{name}'"))
                 })?;
@@ -259,13 +264,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     && !self.has_value(&tpath[0])
                 {
                     let recv_ty = resolve_type(
-                        &TypeRef {
-                            is_var: false,
-                            nullable: false,
-                            path: tpath.clone(),
-                            generics: gen_args.clone(),
-                            span: target.span,
-                        },
+                        &TypeRef::named(tpath.clone(), gen_args.clone(), target.span),
                         ModuleId(self.scope.mod_id),
                         self.all_scopes,
                         self.checker,
@@ -373,6 +372,10 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                                 span: expr.span,
                             });
                         }
+                        if let Some(fb) = tscope.export_funcs.get(member) {
+                            let sig = fb.resolve(expr.span)?;
+                            return self.make_func_value_thunk(&sig, expr.span);
+                        }
                         let msg = if tscope.own_globals.contains_key(member) {
                             format!(
                                 "global '{member}' in module '{}' is private (requires `pub`)",
@@ -452,107 +455,186 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
             }
             ExprKind::Index { target, index } => {
                 let tgt = self.check_expr_base(target, None)?;
-                let guard_path =
-                    if matches!(tgt.ty, Type::List(_)) || self.checker.types.is_move(tgt.ty) {
-                        self.extract_path_from_typed_expr(&tgt)
-                    } else {
-                        None
+                if matches!(tgt.ty, Type::Vec(_) | Type::Slice(_) | Type::List(_)) {
+                    let guard_path =
+                        if matches!(tgt.ty, Type::List(_)) || self.checker.types.is_move(tgt.ty) {
+                            self.extract_path_from_typed_expr(&tgt)
+                        } else {
+                            None
+                        };
+                    let idx = self.with_borrow_guard(
+                        guard_path,
+                        false,
+                        "index target",
+                        index.span,
+                        |this| this.check_expr(index, Some(Type::I27)),
+                    )?;
+                    if !idx.ty.is_int() {
+                        return Err(CompileError::new(
+                            index.span,
+                            format!(
+                                "index must be a balanced integer, found `{}`",
+                                self.checker.types.type_name(idx.ty)
+                            ),
+                        ));
+                    }
+                    let idx_i27 = self.coerce_to(idx, Type::I27, index.span)?;
+                    let out = match tgt.ty {
+                        Type::Vec(vid) => {
+                            let vdef = self.checker.types.vecs[vid.0].clone();
+                            if consume && self.checker.types.is_move(vdef.elem) {
+                                return Err(CompileError::new(
+                                    expr.span,
+                                    format!(
+                                        "cannot move non-Copy element `{}` out of fixed vector",
+                                        self.checker.types.type_name(vdef.elem)
+                                    ),
+                                ));
+                            }
+                            let const_index = extract_const_vec_index(&idx_i27, vdef.len);
+                            TypedExpr {
+                                kind: TypedExprKind::Index {
+                                    target: Box::new(tgt),
+                                    index: Box::new(idx_i27),
+                                    len: vdef.len,
+                                    elem_width_trits: vdef.elem_width_trits,
+                                    const_index,
+                                },
+                                ty: vdef.elem,
+                                span: expr.span,
+                            }
+                        }
+                        Type::Slice(id) => {
+                            let def = self.checker.types.slice_def(id);
+                            if consume && self.checker.types.is_move(def.elem) {
+                                return Err(CompileError::new(
+                                    expr.span,
+                                    "cannot move an element out of a borrowed variadic slice",
+                                ));
+                            }
+                            TypedExpr {
+                                kind: TypedExprKind::SliceIndex {
+                                    slice: Box::new(tgt),
+                                    index: Box::new(idx_i27),
+                                    elem_width_trits: def.elem_width_trits,
+                                },
+                                ty: def.readonly_elem(),
+                                span: expr.span,
+                            }
+                        }
+                        Type::List(lid) => {
+                            let ldef = self.checker.types.lists[lid.0].clone();
+                            if consume && self.checker.types.is_move(ldef.elem) {
+                                return Err(CompileError::new(
+                                    expr.span,
+                                    format!(
+                                        "cannot move non-Copy element `{}` out of `list`",
+                                        self.checker.types.type_name(ldef.elem)
+                                    ),
+                                ));
+                            }
+                            TypedExpr {
+                                kind: TypedExprKind::ListIndex {
+                                    target: Box::new(tgt),
+                                    index: Box::new(idx_i27),
+                                    elem_width_trits: ldef.elem_width_trits,
+                                },
+                                ty: ldef.elem,
+                                span: expr.span,
+                            }
+                        }
+                        _ => unreachable!(),
                     };
-                let idx = self.with_borrow_guard(
+                    if check_borrow && let Some(path) = self.extract_path_from_typed_expr(&out) {
+                        self.check_shared_borrow(&path, expr.span)?;
+                    }
+                    return Ok(out);
+                }
+
+                if check_borrow
+                    && !matches!(unwrap_parens(target).kind, ExprKind::Move(_))
+                    && let Some(path) = self.extract_path_from_typed_expr(&tgt)
+                {
+                    self.check_shared_borrow(&path, target.span)?;
+                }
+                self.checker
+                    .ensure_impls(tgt.ty, self.all_scopes, self.mono_depth, expr.span)?;
+                let mid = ModuleId(self.scope.mod_id);
+                let mut candidates: Vec<(FuncSig, Type)> = Vec::new();
+                for ((target_ty, iface_id), (owner, public, sigs)) in &self.checker.impls.resolved {
+                    if *target_ty == tgt.ty
+                        && (*public || *owner == mid)
+                        && let Some((origin_id, mono_args)) =
+                            self.checker.types.iface_origin(*iface_id)
+                        && origin_id == INDEX_GENERIC.0
+                        && let Some(MonoArg::Type(key_ty)) = mono_args.first()
+                    {
+                        candidates.push((sigs[0].clone(), *key_ty));
+                    }
+                }
+                if candidates.is_empty() {
+                    return Err(CompileError::new(
+                        expr.span,
+                        format!(
+                            "cannot index into non-vector/non-list type `{}`",
+                            self.checker.types.type_name(tgt.ty)
+                        ),
+                    ));
+                }
+                if self.in_global_init {
+                    return Err(CompileError::new(
+                        expr.span,
+                        "function calls are not allowed in global initializers",
+                    ));
+                }
+                if candidates.len() == 1 {
+                    let (sig, _) = candidates.into_iter().next().unwrap();
+                    return self.check_call_with_args(
+                        &sig,
+                        "index",
+                        &[target, index],
+                        Some(tgt),
+                        expr.span,
+                    );
+                }
+                let guard_path = self.extract_path_from_typed_expr(&tgt);
+                let idx_checked = self.with_borrow_guard(
                     guard_path,
                     false,
                     "index target",
                     index.span,
-                    |this| this.check_expr(index, Some(Type::I27)),
+                    |this| this.check_expr(index, None),
                 )?;
-                if !idx.ty.is_int() {
-                    return Err(CompileError::new(
-                        index.span,
-                        format!(
-                            "index must be a balanced integer, found `{}`",
-                            self.checker.types.type_name(idx.ty)
-                        ),
-                    ));
-                }
-                let idx_i27 = self.coerce_to(idx, Type::I27, index.span)?;
-                let out = match tgt.ty {
-                    Type::Vec(vid) => {
-                        let vdef = self.checker.types.vecs[vid.0].clone();
-                        if consume && self.checker.types.is_move(vdef.elem) {
-                            return Err(CompileError::new(
-                                expr.span,
-                                format!(
-                                    "cannot move non-Copy element `{}` out of fixed vector",
-                                    self.checker.types.type_name(vdef.elem)
-                                ),
-                            ));
-                        }
-                        let const_index = extract_const_vec_index(&idx_i27, vdef.len);
-                        TypedExpr {
-                            kind: TypedExprKind::Index {
-                                target: Box::new(tgt),
-                                index: Box::new(idx_i27),
-                                len: vdef.len,
-                                elem_width_trits: vdef.elem_width_trits,
-                                const_index,
-                            },
-                            ty: vdef.elem,
-                            span: expr.span,
-                        }
-                    }
-                    Type::Slice(id) => {
-                        let def = self.checker.types.slice_def(id);
-                        if consume && self.checker.types.is_move(def.elem) {
-                            return Err(CompileError::new(
-                                expr.span,
-                                "cannot move an element out of a borrowed variadic slice",
-                            ));
-                        }
-                        TypedExpr {
-                            kind: TypedExprKind::SliceIndex {
-                                slice: Box::new(tgt),
-                                index: Box::new(idx_i27),
-                                elem_width_trits: def.elem_width_trits,
-                            },
-                            ty: def.readonly_elem(),
-                            span: expr.span,
-                        }
-                    }
-                    Type::List(lid) => {
-                        let ldef = self.checker.types.lists[lid.0].clone();
-                        if consume && self.checker.types.is_move(ldef.elem) {
-                            return Err(CompileError::new(
-                                expr.span,
-                                format!(
-                                    "cannot move non-Copy element `{}` out of `list`",
-                                    self.checker.types.type_name(ldef.elem)
-                                ),
-                            ));
-                        }
-                        TypedExpr {
-                            kind: TypedExprKind::ListIndex {
-                                target: Box::new(tgt),
-                                index: Box::new(idx_i27),
-                                elem_width_trits: ldef.elem_width_trits,
-                            },
-                            ty: ldef.elem,
-                            span: expr.span,
-                        }
-                    }
-                    _ => {
-                        return Err(CompileError::new(
-                            expr.span,
+                let picked = candidates
+                    .iter()
+                    .find(|(_, kty)| *kty == idx_checked.ty)
+                    .or_else(|| {
+                        candidates.iter().find(|(_, kty)| {
+                            self.checker.types.can_implicit_widen(idx_checked.ty, *kty)
+                        })
+                    })
+                    .cloned()
+                    .ok_or_else(|| {
+                        CompileError::new(
+                            index.span,
                             format!(
-                                "cannot index into non-vector/non-list type `{}`",
-                                self.checker.types.type_name(tgt.ty)
+                                "no `Index` implementation on `{}` matches key type `{}`",
+                                self.checker.types.type_name(tgt.ty),
+                                self.checker.types.type_name(idx_checked.ty)
                             ),
-                        ));
-                    }
-                };
-                if check_borrow && let Some(path) = self.extract_path_from_typed_expr(&out) {
-                    self.check_shared_borrow(&path, expr.span)?;
-                }
-                Ok(out)
+                        )
+                    })?;
+                let idx_coerced = self.coerce_to(idx_checked, picked.1, index.span)?;
+                self.hold_expr_borrows(&tgt);
+                self.hold_expr_borrows(&idx_coerced);
+                Ok(TypedExpr {
+                    kind: TypedExprKind::Call {
+                        func: picked.0.id,
+                        args: vec![tgt, idx_coerced],
+                    },
+                    ty: picked.0.return_type,
+                    span: expr.span,
+                })
             }
             _ => unreachable!("non-access expr passed to check_access_expr"),
         }

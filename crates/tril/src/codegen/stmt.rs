@@ -68,6 +68,23 @@ impl<'a> Emitter<'a> {
                 writeln!(self.code, "    FILL.27 {a2}, 0, 2").unwrap();
                 writeln!(self.code, "    SYSCALL {sys}, {sys}").unwrap();
             }
+            MirStmt::StderrWriteAndTrap {
+                sys_buf,
+                data_addr,
+                len,
+                trap_code,
+            } => {
+                let [sys, a0, a1, a2, a3] = self.syscall_words(func, *sys_buf);
+                let addr = self.resolve_place_addr(func, *data_addr, 0, 0);
+                let n = self.resolve_place_addr(func, *len, 0, 1);
+                writeln!(self.code, "    FILL.27 {sys}, 10, 1").unwrap();
+                writeln!(self.code, "    FILL.27 {a0}, 2, 1").unwrap();
+                writeln!(self.code, "    COPY {a1}, {addr}, 27").unwrap();
+                writeln!(self.code, "    COPY {a2}, {n}, 27").unwrap();
+                writeln!(self.code, "    FILL.27 {a3}, 0, 1").unwrap();
+                writeln!(self.code, "    SYSCALL {sys}, {sys}").unwrap();
+                writeln!(self.code, "    TRAP {trap_code}").unwrap();
+            }
             MirStmt::CopyDynamic {
                 dst_addr,
                 src_addr,
@@ -344,7 +361,11 @@ impl<'a> Emitter<'a> {
             | MirStmt::VecDot { .. }
             | MirStmt::VecTDot { .. }
             | MirStmt::VecSelect3 { .. } => self.emit_vec_stmt(func, stmt),
-            MirStmt::VtableAddr { .. } | MirStmt::IfaceCall { .. } | MirStmt::Call { .. } => {
+            MirStmt::VtableAddr { .. }
+            | MirStmt::FuncAddr { .. }
+            | MirStmt::IfaceCall { .. }
+            | MirStmt::ClosureCall { .. }
+            | MirStmt::Call { .. } => {
                 self.emit_call_stmt(func, frame_locals, probed_to, stmt);
             }
         }

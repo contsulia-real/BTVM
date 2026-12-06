@@ -316,6 +316,123 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 value,
                 span,
             } => {
+                if *op == AssignOp::Assign
+                    && let Some(AssignStep::Index(key_expr, _)) = target.steps.last()
+                {
+                    let mut prefix_steps = target.steps.clone();
+                    prefix_steps.pop();
+                    let prefix_target = AssignTarget {
+                        root: target.root.clone(),
+                        steps: prefix_steps,
+                        span: target.span,
+                    };
+                    let (prefix_place, _, _, _, _) = self.resolve_assign_place(&prefix_target)?;
+                    if !matches!(prefix_place.ty, Type::Vec(_) | Type::List(_)) {
+                        self.checker.ensure_impls(
+                            prefix_place.ty,
+                            self.all_scopes,
+                            self.mono_depth,
+                            *span,
+                        )?;
+                        let mid = ModuleId(self.scope.mod_id);
+                        let mut candidates: Vec<(FuncSig, Type)> = Vec::new();
+                        for ((target_ty, iface_id), (owner, public, sigs)) in
+                            &self.checker.impls.resolved
+                        {
+                            if *target_ty == prefix_place.ty
+                                && (*public || *owner == mid)
+                                && let Some((origin_id, mono_args)) =
+                                    self.checker.types.iface_origin(*iface_id)
+                                && origin_id == INDEX_MUT_GENERIC.0
+                                && let Some(MonoArg::Type(key_ty)) = mono_args.first()
+                            {
+                                candidates.push((sigs[0].clone(), *key_ty));
+                            }
+                        }
+                        if !candidates.is_empty() {
+                            if self.in_global_init {
+                                return Err(CompileError::new(
+                                    *span,
+                                    "function calls are not allowed in global initializers",
+                                ));
+                            }
+                            let prefix_expr = assign_target_to_expr(&prefix_target);
+                            if candidates.len() == 1 {
+                                let (sig, _) = candidates.into_iter().next().unwrap();
+                                let call = self.check_call_with_args(
+                                    &sig,
+                                    "index_set",
+                                    &[&prefix_expr, key_expr, value],
+                                    None,
+                                    *span,
+                                )?;
+                                return Ok(vec![TypedStmt::Expr(call)]);
+                            }
+                            let (recv_path, recv_typed) =
+                                self.check_mutable_lvalue_arg(&prefix_expr)?;
+                            let saved_borrows = self.active_borrows.len();
+                            if let Some(p) = recv_path {
+                                self.active_borrows.push(ActiveBorrow {
+                                    source: ActiveSource::Place(p),
+                                    exclusive: false,
+                                    reason: "mutable call argument",
+                                    span: prefix_expr.span,
+                                });
+                            }
+                            let key_typed_res = self.check_expr(key_expr, None);
+                            let key_typed = match key_typed_res {
+                                Ok(k) => k,
+                                Err(e) => {
+                                    self.active_borrows.truncate(saved_borrows);
+                                    return Err(e);
+                                }
+                            };
+                            let picked = candidates
+                                .iter()
+                                .find(|(_, kty)| *kty == key_typed.ty)
+                                .or_else(|| {
+                                    candidates.iter().find(|(_, kty)| {
+                                        self.checker.types.can_implicit_widen(key_typed.ty, *kty)
+                                    })
+                                })
+                                .cloned()
+                                .ok_or_else(|| {
+                                    self.active_borrows.truncate(saved_borrows);
+                                    CompileError::new(
+                                        key_expr.span,
+                                        format!(
+                                            "no `IndexMut` implementation on `{}` matches key type `{}`",
+                                            self.checker.types.type_name(prefix_place.ty),
+                                            self.checker.types.type_name(key_typed.ty)
+                                        ),
+                                    )
+                                })?;
+                            let key_coerced =
+                                match self.coerce_to(key_typed, picked.1, key_expr.span) {
+                                    Ok(k) => k,
+                                    Err(e) => {
+                                        self.active_borrows.truncate(saved_borrows);
+                                        return Err(e);
+                                    }
+                                };
+                            let val_ty = picked.0.params[2].2;
+                            let val_checked = self.check_expr_consume(value, Some(val_ty));
+                            self.active_borrows.truncate(saved_borrows);
+                            let val_coerced = self.coerce_to(val_checked?, val_ty, value.span)?;
+                            self.hold_expr_borrows(&recv_typed);
+                            self.hold_expr_borrows(&key_coerced);
+                            self.hold_expr_borrows(&val_coerced);
+                            return Ok(vec![TypedStmt::Expr(TypedExpr {
+                                kind: TypedExprKind::Call {
+                                    func: picked.0.id,
+                                    args: vec![recv_typed, key_coerced, val_coerced],
+                                },
+                                ty: Type::Unit,
+                                span: *span,
+                            })]);
+                        }
+                    }
+                }
                 let (place, path_opt, is_fully_var, can_mutate_interior, label_name) =
                     self.resolve_assign_place(target)?;
                 let has_projection = !place.steps.is_empty();
@@ -486,6 +603,69 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         place.ty.is_numeric() && !(bin_op == BinaryOp::Mod && place.ty.is_float())
                     };
                     if !valid_compound {
+                        let op_iface = match op {
+                            AssignOp::AddAssign => ADD,
+                            AssignOp::SubAssign => SUB,
+                            AssignOp::MulAssign => MUL,
+                            AssignOp::DivAssign => DIV,
+                            AssignOp::ModAssign => MOD,
+                            AssignOp::Assign => unreachable!(),
+                        };
+                        if let Some(sigs) = self.checker.lookup_operator_impl(
+                            place.ty,
+                            op_iface,
+                            ModuleId(self.scope.mod_id),
+                            self.all_scopes,
+                            self.mono_depth,
+                            *span,
+                        )? {
+                            if self.in_global_init {
+                                return Err(CompileError::new(
+                                    *span,
+                                    "function calls are not allowed in global initializers",
+                                ));
+                            }
+                            let lhs_typed = self.typed_place_to_expr(&place, *span);
+                            let dummy_lhs = Expr {
+                                kind: ExprKind::Ident("_lhs".into()),
+                                span: target.span,
+                            };
+                            let op_name = sigs[0].params[1].1.clone();
+                            let call_res = self.with_borrow_guard(
+                                list_guard_path,
+                                false,
+                                "list element assignment target",
+                                *span,
+                                |this| {
+                                    this.check_call_with_args(
+                                        &sigs[0],
+                                        &op_name,
+                                        &[&dummy_lhs, value],
+                                        Some(lhs_typed),
+                                        *span,
+                                    )
+                                },
+                            )?;
+                            if let TypedPlaceRoot::Var { id, is_global } = &place.root
+                                && self.reachable
+                                && !*is_global
+                                && !self.init.must_live.contains(id)
+                            {
+                                return Err(CompileError::new(
+                                    *span,
+                                    format!(
+                                        "variable '{label_name}' was moved while evaluating compound assignment right-hand side"
+                                    ),
+                                ));
+                            }
+                            if self.checker.types.contains_iface_view(place.ty) {
+                                self.store_value(path_opt, &call_res)?;
+                            }
+                            return Ok(vec![TypedStmt::Assign {
+                                target: place,
+                                value: call_res,
+                            }]);
+                        }
                         return Err(CompileError::new(
                             *span,
                             format!(
@@ -524,4 +704,39 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
             _ => unreachable!("non-assign/binding stmt"),
         }
     }
+}
+
+fn assign_target_to_expr(target: &AssignTarget) -> Expr {
+    let mut expr = match &target.root {
+        AssignRoot::Ident(name) => Expr {
+            kind: ExprKind::Ident(name.clone()),
+            span: target.span,
+        },
+        AssignRoot::Deref(ptr) => Expr {
+            kind: ExprKind::Unary {
+                op: UnaryOp::Deref,
+                expr: ptr.clone(),
+            },
+            span: target.span,
+        },
+    };
+    for step in &target.steps {
+        expr = match step {
+            AssignStep::Field(name, sp) => Expr {
+                kind: ExprKind::MemberAccess {
+                    target: Box::new(expr),
+                    member: name.clone(),
+                },
+                span: *sp,
+            },
+            AssignStep::Index(idx, sp) => Expr {
+                kind: ExprKind::Index {
+                    target: Box::new(expr),
+                    index: idx.clone(),
+                },
+                span: *sp,
+            },
+        };
+    }
+    expr
 }

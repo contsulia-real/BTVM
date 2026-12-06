@@ -109,6 +109,18 @@ impl Parser {
             _ => Err(CompileError::new(self.peek().span, msg)),
         }
     }
+
+    fn expect_method_name(&mut self, msg: &str) -> Result<(String, Span), CompileError> {
+        match &self.peek().kind {
+            TokenKind::Ident(_) => self.expect_ident(msg),
+            TokenKind::Kw(Kw::Add) => Ok(("add".into(), self.advance().span)),
+            TokenKind::Kw(Kw::Sub) => Ok(("sub".into(), self.advance().span)),
+            TokenKind::Kw(Kw::Mul) => Ok(("mul".into(), self.advance().span)),
+            TokenKind::Kw(Kw::Div) => Ok(("div".into(), self.advance().span)),
+            TokenKind::Kw(Kw::Mod) => Ok(("mod".into(), self.advance().span)),
+            _ => Err(CompileError::new(self.peek().span, msg)),
+        }
+    }
 }
 
 #[cfg(test)]

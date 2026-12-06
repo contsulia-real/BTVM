@@ -60,6 +60,28 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     let ok = inner_typed.ty.is_numeric()
                         || matches!(inner_typed.ty, Type::Vec(vid) if self.checker.types.vecs[vid.0].elem.is_numeric());
                     if !ok {
+                        if let Some(sigs) = self.checker.lookup_operator_impl(
+                            inner_typed.ty,
+                            NEG,
+                            ModuleId(self.scope.mod_id),
+                            self.all_scopes,
+                            self.mono_depth,
+                            expr.span,
+                        )? {
+                            if self.in_global_init {
+                                return Err(CompileError::new(
+                                    expr.span,
+                                    "function calls are not allowed in global initializers",
+                                ));
+                            }
+                            return self.check_call_with_args(
+                                &sigs[0],
+                                "neg",
+                                &[inner.as_ref()],
+                                Some(inner_typed),
+                                expr.span,
+                            );
+                        }
                         return Err(CompileError::new(
                             expr.span,
                             format!(
@@ -364,16 +386,51 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         span,
                     });
                 }
-                let common = lt.ty.unify_numeric(rt.ty).ok_or_else(|| {
-                    CompileError::new(
+                let Some(common) = lt.ty.unify_numeric(rt.ty) else {
+                    if lt.ty == rt.ty {
+                        let iface = match op {
+                            BinaryOp::Add => ADD,
+                            BinaryOp::Sub => SUB,
+                            BinaryOp::Mul => MUL,
+                            BinaryOp::Div => DIV,
+                            BinaryOp::Mod => MOD,
+                            _ => unreachable!(),
+                        };
+                        if let Some(sigs) = self.checker.lookup_operator_impl(
+                            lt.ty,
+                            iface,
+                            ModuleId(self.scope.mod_id),
+                            self.all_scopes,
+                            self.mono_depth,
+                            span,
+                        )? {
+                            if self.in_global_init {
+                                return Err(CompileError::new(
+                                    span,
+                                    "function calls are not allowed in global initializers",
+                                ));
+                            }
+                            self.hold_expr_borrows(&lt);
+                            self.hold_expr_borrows(&rt);
+                            return Ok(TypedExpr {
+                                kind: TypedExprKind::Call {
+                                    func: sigs[0].id,
+                                    args: vec![lt, rt],
+                                },
+                                ty: sigs[0].return_type,
+                                span,
+                            });
+                        }
+                    }
+                    return Err(CompileError::new(
                         span,
                         format!(
                             "incompatible operand types `{}` and `{}`",
                             self.checker.types.type_name(lt.ty),
                             self.checker.types.type_name(rt.ty)
                         ),
-                    )
-                })?;
+                    ));
+                };
                 if op == BinaryOp::Mod && common.is_float() {
                     return Err(CompileError::new(
                         span,
@@ -393,16 +450,50 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 })
             }
             BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
-                let common = lt.ty.unify_numeric(rt.ty).ok_or_else(|| {
-                    CompileError::new(
+                let Some(common) = lt.ty.unify_numeric(rt.ty) else {
+                    if lt.ty == rt.ty
+                        && let Some(sigs) = self.checker.lookup_operator_impl(
+                            lt.ty,
+                            ORD,
+                            ModuleId(self.scope.mod_id),
+                            self.all_scopes,
+                            self.mono_depth,
+                            span,
+                        )?
+                    {
+                        if self.in_global_init {
+                            return Err(CompileError::new(
+                                span,
+                                "function calls are not allowed in global initializers",
+                            ));
+                        }
+                        let idx = match op {
+                            BinaryOp::Lt => 1,
+                            BinaryOp::Le => 2,
+                            BinaryOp::Gt => 3,
+                            BinaryOp::Ge => 4,
+                            _ => unreachable!(),
+                        };
+                        self.hold_expr_borrows(&lt);
+                        self.hold_expr_borrows(&rt);
+                        return Ok(TypedExpr {
+                            kind: TypedExprKind::Call {
+                                func: sigs[idx].id,
+                                args: vec![lt, rt],
+                            },
+                            ty: Type::Bool,
+                            span,
+                        });
+                    }
+                    return Err(CompileError::new(
                         span,
                         format!(
                             "cannot order `{}` and `{}`",
                             self.checker.types.type_name(lt.ty),
                             self.checker.types.type_name(rt.ty)
                         ),
-                    )
-                })?;
+                    ));
+                };
                 let l = self.coerce_to(lt, common, lhs.span)?;
                 let r = self.coerce_to(rt, common, rhs.span)?;
                 Ok(TypedExpr {
@@ -462,6 +553,34 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                             span,
                         });
                     }
+                    if e1 == e2
+                        && let Some(sigs) = self.checker.lookup_operator_impl(
+                            lt.ty,
+                            EQ,
+                            ModuleId(self.scope.mod_id),
+                            self.all_scopes,
+                            self.mono_depth,
+                            span,
+                        )?
+                    {
+                        if self.in_global_init {
+                            return Err(CompileError::new(
+                                span,
+                                "function calls are not allowed in global initializers",
+                            ));
+                        }
+                        let idx = usize::from(op == BinaryOp::Ne);
+                        self.hold_expr_borrows(&lt);
+                        self.hold_expr_borrows(&rt);
+                        return Ok(TypedExpr {
+                            kind: TypedExprKind::Call {
+                                func: sigs[idx].id,
+                                args: vec![lt, rt],
+                            },
+                            ty: Type::Bool,
+                            span,
+                        });
+                    }
                     return Err(CompileError::new(
                         span,
                         format!(
@@ -484,16 +603,44 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         ),
                     ));
                 }
-                let common = lt.ty.unify_numeric(rt.ty).ok_or_else(|| {
-                    CompileError::new(
+                let Some(common) = lt.ty.unify_numeric(rt.ty) else {
+                    if lt.ty == rt.ty
+                        && let Some(sigs) = self.checker.lookup_operator_impl(
+                            lt.ty,
+                            EQ,
+                            ModuleId(self.scope.mod_id),
+                            self.all_scopes,
+                            self.mono_depth,
+                            span,
+                        )?
+                    {
+                        if self.in_global_init {
+                            return Err(CompileError::new(
+                                span,
+                                "function calls are not allowed in global initializers",
+                            ));
+                        }
+                        let idx = usize::from(op == BinaryOp::Ne);
+                        self.hold_expr_borrows(&lt);
+                        self.hold_expr_borrows(&rt);
+                        return Ok(TypedExpr {
+                            kind: TypedExprKind::Call {
+                                func: sigs[idx].id,
+                                args: vec![lt, rt],
+                            },
+                            ty: Type::Bool,
+                            span,
+                        });
+                    }
+                    return Err(CompileError::new(
                         span,
                         format!(
                             "cannot compare `{}` and `{}`",
                             self.checker.types.type_name(lt.ty),
                             self.checker.types.type_name(rt.ty)
                         ),
-                    )
-                })?;
+                    ));
+                };
                 let l = self.coerce_to(lt, common, lhs.span)?;
                 let r = self.coerce_to(rt, common, rhs.span)?;
                 Ok(TypedExpr {

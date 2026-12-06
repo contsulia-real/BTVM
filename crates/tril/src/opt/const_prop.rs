@@ -64,7 +64,8 @@ pub(super) fn collect_addr_taken(func: &MirFunc, ranges: &[(i64, i64)]) -> HashS
                     mark_place(*dst_addr, &mut out);
                     mark_place(*dst_status, &mut out);
                 }
-                MirStmt::SysMemUnmap { sys_buf, .. } => mark_place(*sys_buf, &mut out),
+                MirStmt::SysMemUnmap { sys_buf, .. }
+                | MirStmt::StderrWriteAndTrap { sys_buf, .. } => mark_place(*sys_buf, &mut out),
                 MirStmt::AsmBlock {
                     parts,
                     touched_places,
@@ -78,7 +79,12 @@ pub(super) fn collect_addr_taken(func: &MirFunc, ranges: &[(i64, i64)]) -> HashS
                         mark_place(p, &mut out);
                     }
                 }
-                MirStmt::IfaceCall { receiver, args, .. } => {
+                MirStmt::IfaceCall { receiver, args, .. }
+                | MirStmt::ClosureCall {
+                    callee: receiver,
+                    args,
+                    ..
+                } => {
                     mark_place(*receiver, &mut out);
                     for arg in args {
                         if let CallArg::ByAddr(p) = arg {
@@ -520,6 +526,11 @@ pub(super) fn optimize_block(
             }
             MirStmt::Binary { lhs, rhs, .. }
             | MirStmt::Cmp3 { lhs, rhs, .. }
+            | MirStmt::StderrWriteAndTrap {
+                data_addr: lhs,
+                len: rhs,
+                ..
+            }
             | MirStmt::DynamicBoundsCheck {
                 index: lhs,
                 len: rhs,
@@ -543,7 +554,7 @@ pub(super) fn optimize_block(
                     }
                 }
             }
-            MirStmt::IfaceCall { args, .. } => {
+            MirStmt::IfaceCall { args, .. } | MirStmt::ClosureCall { args, .. } => {
                 for arg in args {
                     if let CallArg::ByValue(p) = arg {
                         let np = resolve_place(*p, &copies, addr_taken);

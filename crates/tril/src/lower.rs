@@ -476,6 +476,13 @@ fn lower_func(
         }
     }
 
+    for &(cap_vid, field_off) in &f.closure_captures {
+        let ptr_lid = ctx.borrowed_ptr_locals[&cap_vid];
+        let dst = Place::local(ptr_lid, Type::I27);
+        let src = Place::indirect_param(0, Type::I27).project(i64::from(field_off), Type::I27);
+        ctx.emit(MirStmt::Copy { dst, src });
+    }
+
     ctx.push_lexical_scope(&entry_owned_params);
     ctx.lower_block(&f.body);
     ctx.pop_and_drop_cleanup_frame();

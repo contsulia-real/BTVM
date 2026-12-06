@@ -16,7 +16,45 @@ impl Parser {
                 }
                 TokenKind::Dot => {
                     self.advance();
-                    let (member, mspan) = self.expect_ident("expected member name after '.'")?;
+                    if let TokenKind::IntLit(idx_str) = self.peek().kind.clone() {
+                        let mtok = self.advance();
+                        let span = expr.span.merge(mtok.span);
+                        expr = Expr {
+                            kind: ExprKind::MemberAccess {
+                                target: Box::new(expr),
+                                member: idx_str,
+                            },
+                            span,
+                        };
+                        continue;
+                    }
+                    if let TokenKind::FloatLit(raw) = self.peek().kind.clone()
+                        && let Some((a, b)) = raw.split_once('.')
+                        && !a.is_empty()
+                        && !b.is_empty()
+                        && a.bytes().all(|c| c.is_ascii_digit())
+                        && b.bytes().all(|c| c.is_ascii_digit())
+                    {
+                        let mtok = self.advance();
+                        let span = expr.span.merge(mtok.span);
+                        let first = Expr {
+                            kind: ExprKind::MemberAccess {
+                                target: Box::new(expr),
+                                member: a.to_string(),
+                            },
+                            span,
+                        };
+                        expr = Expr {
+                            kind: ExprKind::MemberAccess {
+                                target: Box::new(first),
+                                member: b.to_string(),
+                            },
+                            span,
+                        };
+                        continue;
+                    }
+                    let (member, mspan) =
+                        self.expect_method_name("expected member name after '.'")?;
                     let generics = self.try_parse_generic_args(!in_header);
                     if self.peek().kind == TokenKind::LParen {
                         let (args, end) = self.parse_arg_list()?;
@@ -194,7 +232,11 @@ impl Parser {
                 | TokenKind::IntLit(_)
                 | TokenKind::Dot
                 | TokenKind::Comma
-                | TokenKind::Kw(Kw::Var)
+                | TokenKind::LParen
+                | TokenKind::RParen
+                | TokenKind::Colon
+                | TokenKind::Arrow
+                | TokenKind::Kw(Kw::Var | Kw::Val | Kw::Move | Kw::Func)
                 | TokenKind::Question => {}
                 _ => return false,
             }
@@ -224,7 +266,11 @@ impl Parser {
                 | TokenKind::IntLit(_)
                 | TokenKind::Dot
                 | TokenKind::Comma
-                | TokenKind::Kw(Kw::Var)
+                | TokenKind::LParen
+                | TokenKind::RParen
+                | TokenKind::Colon
+                | TokenKind::Arrow
+                | TokenKind::Kw(Kw::Var | Kw::Val | Kw::Move | Kw::Func)
                 | TokenKind::Question => {}
                 _ => return false,
             }
@@ -372,7 +418,7 @@ pub(in crate::parser) fn expr_to_assign_target(expr: Expr) -> Option<AssignTarge
                 cur = *target;
             }
             ExprKind::Index { target, index } => {
-                steps.push(AssignStep::Index(*index, cur_span));
+                steps.push(AssignStep::Index(index, cur_span));
                 cur = *target;
             }
             _ => return None,
@@ -406,6 +452,7 @@ pub(in crate::parser) fn pattern_span(p: &Pattern) -> Span {
 pub(in crate::parser) fn stmt_span(s: &Stmt) -> Span {
     match s {
         Stmt::Binding(b) => b.span,
+        Stmt::TupleDestruct { span, .. } => *span,
         Stmt::LocalFunc(f) => f.span,
         Stmt::Assign { span, .. }
         | Stmt::If { span, .. }

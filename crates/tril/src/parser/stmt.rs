@@ -45,6 +45,9 @@ impl Parser {
 
     pub(super) fn parse_stmt(&mut self) -> Result<Stmt, CompileError> {
         match self.peek().kind {
+            TokenKind::Kw(Kw::Val | Kw::Var) if self.peek_at(1).kind == TokenKind::LParen => {
+                self.parse_tuple_destruct()
+            }
             TokenKind::Kw(Kw::Val | Kw::Var) => Ok(Stmt::Binding(self.parse_binding(false, None)?)),
             TokenKind::Ident(_) if self.peek_at(1).kind == TokenKind::Colon => {
                 Ok(Stmt::Binding(self.parse_binding(false, None)?))
@@ -64,7 +67,13 @@ impl Parser {
                     }
                     _ => false,
                 };
-                let (var_name, _) = self.expect_ident("expected loop variable")?;
+                let (var_name, tuple_names) = if self.peek().kind == TokenKind::LParen {
+                    let names = self.parse_tuple_binding_names()?;
+                    (String::new(), names)
+                } else {
+                    let (name, _) = self.expect_ident("expected loop variable")?;
+                    (name, Vec::new())
+                };
                 self.expect(TokenKind::Kw(Kw::In), "expected 'in'")?;
                 let iter = self.parse_expr(true)?;
                 self.skip_newlines();
@@ -73,6 +82,7 @@ impl Parser {
                 Ok(Stmt::For {
                     is_var,
                     var_name,
+                    tuple_names,
                     iter,
                     body,
                     span,
@@ -412,5 +422,51 @@ impl Parser {
             }
             _ => Err(CompileError::new(tok.span, "invalid match pattern")),
         }
+    }
+
+    pub(super) fn parse_tuple_binding_names(
+        &mut self,
+    ) -> Result<Vec<Option<String>>, CompileError> {
+        let open = self.expect(TokenKind::LParen, "expected '(' for tuple destructuring")?;
+        let mut names = Vec::new();
+        while self.peek().kind != TokenKind::RParen {
+            let (ident, _) = self.expect_ident("expected binding name or '_' in tuple pattern")?;
+            if ident == "_" {
+                names.push(None);
+            } else {
+                names.push(Some(ident));
+            }
+            if self.peek().kind == TokenKind::Comma {
+                self.advance();
+                continue;
+            }
+            break;
+        }
+        let close = self.expect(TokenKind::RParen, "expected ')' closing tuple pattern")?;
+        if names.is_empty() {
+            return Err(CompileError::new(
+                open.span.merge(close.span),
+                "empty tuple destructuring pattern is not allowed",
+            ));
+        }
+        Ok(names)
+    }
+
+    pub(super) fn parse_tuple_destruct(&mut self) -> Result<Stmt, CompileError> {
+        let kw_tok = self.advance();
+        let mutability = match kw_tok.kind {
+            TokenKind::Kw(Kw::Var) => Mutability::Var,
+            _ => Mutability::Val,
+        };
+        let names = self.parse_tuple_binding_names()?;
+        self.expect(TokenKind::Eq, "expected '=' in tuple destructuring binding")?;
+        let init = self.parse_expr(false)?;
+        let span = kw_tok.span.merge(init.span);
+        Ok(Stmt::TupleDestruct {
+            mutability,
+            names,
+            init,
+            span,
+        })
     }
 }

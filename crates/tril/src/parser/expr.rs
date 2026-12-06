@@ -13,7 +13,7 @@ impl Parser {
 
     pub(super) fn parse_expr(&mut self, in_header: bool) -> Result<Expr, CompileError> {
         if !self.starts_atom() {
-            return self.parse_pratt(13, in_header);
+            return self.parse_pratt(14, in_header);
         }
         let first = self.parse_atom(in_header)?;
         match &self.peek().kind {
@@ -104,7 +104,7 @@ impl Parser {
                 self.ensure_no_paren_call_terminated()?;
                 Ok(expr)
             }
-            _ => self.parse_pratt_from(first, 13, in_header),
+            _ => self.parse_pratt_from(first, 14, in_header),
         }
     }
 
@@ -150,7 +150,10 @@ impl Parser {
     pub(super) fn ensure_no_paren_call_terminated(&self) -> Result<(), CompileError> {
         // §2.5: PrefixCall and InfixCall cannot be nested or mixed unparenthesized with binary ops.
         if self.peek_binary_op_level().is_some()
-            || matches!(self.peek().kind, TokenKind::Kw(Kw::As | Kw::To))
+            || matches!(
+                self.peek().kind,
+                TokenKind::Kw(Kw::As | Kw::To) | TokenKind::DotDot | TokenKind::DotDotEq
+            )
             || self.starts_atom()
         {
             return Err(CompileError::new(
@@ -203,6 +206,24 @@ impl Parser {
                 };
                 last_cmp = false;
                 continue;
+            }
+
+            // Level 14 (non-associative): range `a..b` / `a..=b`
+            if max_prec >= 14 && matches!(self.peek().kind, TokenKind::DotDot | TokenKind::DotDotEq)
+            {
+                let inclusive = self.advance().kind == TokenKind::DotDotEq;
+                self.skip_newlines();
+                let rhs = self.parse_pratt(13, in_header)?;
+                let span = lhs.span.merge(rhs.span);
+                lhs = Expr {
+                    kind: ExprKind::Range {
+                        start: Box::new(lhs),
+                        end: Box::new(rhs),
+                        inclusive,
+                    },
+                    span,
+                };
+                break;
             }
 
             let Some((prec, op)) = self.peek_binary_op_level() else {
@@ -431,12 +452,128 @@ impl Parser {
                 });
             }
             TokenKind::LParen => {
-                let inner = self.parse_expr(false)?;
-                let close = self.expect(TokenKind::RParen, "expected ')'")?;
-                Expr {
-                    kind: inner.kind,
-                    span: tok.span.merge(close.span),
+                if self.peek().kind == TokenKind::RParen {
+                    let close = self.advance();
+                    Expr {
+                        kind: ExprKind::TupleLit(Vec::new()),
+                        span: tok.span.merge(close.span),
+                    }
+                } else {
+                    let first = self.parse_expr(false)?;
+                    if self.peek().kind == TokenKind::Comma {
+                        self.advance();
+                        let mut elems = vec![first];
+                        while self.peek().kind != TokenKind::RParen {
+                            elems.push(self.parse_expr(false)?);
+                            if self.peek().kind == TokenKind::Comma {
+                                self.advance();
+                                continue;
+                            }
+                            break;
+                        }
+                        let close = self.expect(TokenKind::RParen, "expected ')'")?;
+                        Expr {
+                            kind: ExprKind::TupleLit(elems),
+                            span: tok.span.merge(close.span),
+                        }
+                    } else {
+                        let close = self.expect(TokenKind::RParen, "expected ')'")?;
+                        Expr {
+                            kind: first.kind,
+                            span: tok.span.merge(close.span),
+                        }
+                    }
                 }
+            }
+            TokenKind::PipePipe => {
+                let return_type = if self.peek().kind == TokenKind::Arrow {
+                    self.advance();
+                    Some(self.parse_type()?)
+                } else {
+                    None
+                };
+                let (body, end_span) = if self.peek().kind == TokenKind::LBrace {
+                    let b = self.parse_block()?;
+                    let s = b.span;
+                    (ClosureBody::Block(b), s)
+                } else {
+                    let e = self.parse_expr(in_header)?;
+                    let s = e.span;
+                    (ClosureBody::Expr(Box::new(e)), s)
+                };
+                return Ok(Expr {
+                    kind: ExprKind::Closure {
+                        params: Vec::new(),
+                        return_type,
+                        body,
+                    },
+                    span: tok.span.merge(end_span),
+                });
+            }
+            TokenKind::Pipe => {
+                let mut params = Vec::new();
+                while self.peek().kind != TokenKind::Pipe {
+                    let p_start = self.peek().span;
+                    let mode = match self.peek().kind {
+                        TokenKind::Kw(Kw::Var) => {
+                            self.advance();
+                            ParamMode::Var
+                        }
+                        TokenKind::Kw(Kw::Move) => {
+                            self.advance();
+                            ParamMode::Move
+                        }
+                        TokenKind::Kw(Kw::Val) => {
+                            self.advance();
+                            ParamMode::Val
+                        }
+                        _ => ParamMode::Val,
+                    };
+                    let (pname, pspan) = self.expect_ident("expected closure parameter name")?;
+                    let (pty, pend) = if self.peek().kind == TokenKind::Colon {
+                        self.advance();
+                        let t = self.parse_type()?;
+                        let ts = t.span;
+                        (Some(t), ts)
+                    } else {
+                        (None, pspan)
+                    };
+                    params.push(ClosureParam {
+                        mode,
+                        name: pname,
+                        ty: pty,
+                        span: p_start.merge(pend),
+                    });
+                    if self.peek().kind == TokenKind::Comma {
+                        self.advance();
+                        continue;
+                    }
+                    break;
+                }
+                self.expect(TokenKind::Pipe, "expected '|' closing closure parameters")?;
+                let return_type = if self.peek().kind == TokenKind::Arrow {
+                    self.advance();
+                    Some(self.parse_type()?)
+                } else {
+                    None
+                };
+                let (body, end_span) = if self.peek().kind == TokenKind::LBrace {
+                    let b = self.parse_block()?;
+                    let s = b.span;
+                    (ClosureBody::Block(b), s)
+                } else {
+                    let e = self.parse_expr(in_header)?;
+                    let s = e.span;
+                    (ClosureBody::Expr(Box::new(e)), s)
+                };
+                return Ok(Expr {
+                    kind: ExprKind::Closure {
+                        params,
+                        return_type,
+                        body,
+                    },
+                    span: tok.span.merge(end_span),
+                });
             }
             TokenKind::LBracket => self.parse_vec_literal_or_repeat(tok.span)?,
             _ => {

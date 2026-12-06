@@ -39,7 +39,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     cur = target;
                 }
                 ExprKind::Index { target, index } => {
-                    ast_steps.push(AssignStep::Index((**index).clone(), cur_span));
+                    ast_steps.push(AssignStep::Index(index.clone(), cur_span));
                     cur = target;
                 }
                 _ => {
@@ -61,42 +61,15 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         if let Some(ref p) = path_opt {
             self.check_exclusive_borrow(p, expr.span, "mutably borrow")?;
         }
-        let mut typed = match &place.root {
-            TypedPlaceRoot::Var { id, is_global } => {
-                if !*is_global && !self.init.must_live.contains(id) {
-                    return Err(CompileError::new(
-                        expr.span,
-                        format!("variable '{label_name}' used before initialization or after move"),
-                    ));
-                }
-                let base_ty = if *is_global {
-                    self.checker.globals[id.0].ty
-                } else {
-                    self.locals[id.0].ty
-                };
-                TypedExpr {
-                    kind: TypedExprKind::Var {
-                        id: *id,
-                        is_global: *is_global,
-                    },
-                    ty: base_ty,
-                    span: expr.span,
-                }
-            }
-            TypedPlaceRoot::Deref(ptr_typed) => {
-                let Type::Ptr(pid) = ptr_typed.ty else {
-                    unreachable!("checked ptr deref")
-                };
-                let elem_ty = self.checker.types.ptrs[pid.0].elem;
-                TypedExpr {
-                    kind: TypedExprKind::Deref {
-                        ptr: ptr_typed.clone(),
-                    },
-                    ty: elem_ty,
-                    span: expr.span,
-                }
-            }
-        };
+        if let TypedPlaceRoot::Var { id, is_global } = &place.root
+            && !*is_global
+            && !self.init.must_live.contains(id)
+        {
+            return Err(CompileError::new(
+                expr.span,
+                format!("variable '{label_name}' used before initialization or after move"),
+            ));
+        }
         let allowed = if place.steps.is_empty() {
             is_fully_var
         } else {
@@ -109,23 +82,46 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
             ));
         }
 
-        let dummy_steps: Vec<PathStep> =
-            path_opt
-                .as_ref()
-                .map(|p| p.steps.clone())
-                .unwrap_or_else(|| {
-                    place
-                        .steps
-                        .iter()
-                        .enumerate()
-                        .map(|(i, s)| match s {
-                            TypedPlaceStep::StaticOffset(_) => PathStep::Field(i),
-                            TypedPlaceStep::DynamicIndex { .. }
-                            | TypedPlaceStep::ListDynamicIndex { .. } => PathStep::DynIndex,
-                        })
-                        .collect()
-                });
-        for (step, _ps) in place.steps.iter().zip(dummy_steps) {
+        let typed = self.typed_place_to_expr(&place, expr.span);
+        Ok((path_opt, typed))
+    }
+
+    pub(in crate::check) fn typed_place_to_expr(
+        &self,
+        place: &TypedPlace,
+        span: Span,
+    ) -> TypedExpr {
+        let mut typed = match &place.root {
+            TypedPlaceRoot::Var { id, is_global } => {
+                let base_ty = if *is_global {
+                    self.checker.globals[id.0].ty
+                } else {
+                    self.locals[id.0].ty
+                };
+                TypedExpr {
+                    kind: TypedExprKind::Var {
+                        id: *id,
+                        is_global: *is_global,
+                    },
+                    ty: base_ty,
+                    span,
+                }
+            }
+            TypedPlaceRoot::Deref(ptr_typed) => {
+                let Type::Ptr(pid) = ptr_typed.ty else {
+                    unreachable!("checked ptr deref")
+                };
+                let elem_ty = self.checker.types.ptrs[pid.0].elem;
+                TypedExpr {
+                    kind: TypedExprKind::Deref {
+                        ptr: ptr_typed.clone(),
+                    },
+                    ty: elem_ty,
+                    span,
+                }
+            }
+        };
+        for step in &place.steps {
             match step {
                 TypedPlaceStep::StaticOffset(off) => {
                     if let Type::Struct(sid) = typed.ty {
@@ -142,7 +138,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                                 offset_trits: *off,
                             },
                             ty: fdef.ty,
-                            span: expr.span,
+                            span,
                         };
                     } else if let Type::Vec(vid) = typed.ty {
                         let vdef = self.checker.types.vecs[vid.0].clone();
@@ -153,14 +149,14 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                                 index: Box::new(TypedExpr {
                                     kind: TypedExprKind::IntConst(i64::from(k)),
                                     ty: Type::I27,
-                                    span: expr.span,
+                                    span,
                                 }),
                                 len: vdef.len,
                                 elem_width_trits: vdef.elem_width_trits,
                                 const_index: Some(k),
                             },
                             ty: vdef.elem,
-                            span: expr.span,
+                            span,
                         };
                     }
                 }
@@ -182,7 +178,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                             const_index: None,
                         },
                         ty: elem_ty,
-                        span: expr.span,
+                        span,
                     };
                 }
                 TypedPlaceStep::ListDynamicIndex {
@@ -200,12 +196,12 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                             elem_width_trits: *elem_width_trits,
                         },
                         ty: elem_ty,
-                        span: expr.span,
+                        span,
                     };
                 }
             }
         }
-        Ok((path_opt, typed))
+        typed
     }
 
     pub(in crate::check) fn extract_path_from_typed_expr(

@@ -46,6 +46,12 @@ impl Parser {
                     items.push(TopItem::Binding(self.parse_binding(is_pub, pub_span)?));
                     self.consume_stmt_sep()?;
                 }
+                TokenKind::Ident(ref kw)
+                    if kw == "type" && matches!(self.peek_at(1).kind, TokenKind::Ident(_)) =>
+                {
+                    items.push(TopItem::TypeAlias(self.parse_type_alias(is_pub, pub_span)?));
+                    self.consume_stmt_sep()?;
+                }
                 TokenKind::Ident(_)
                     if matches!(self.peek_at(1).kind, TokenKind::Colon | TokenKind::Eq) =>
                 {
@@ -157,6 +163,31 @@ impl Parser {
         })
     }
 
+    pub(super) fn parse_type_alias(
+        &mut self,
+        is_pub: bool,
+        pub_span: Option<Span>,
+    ) -> Result<TypeAliasDecl, CompileError> {
+        let kw_tok = self.advance();
+        let start = pub_span.map_or(kw_tok.span, |s| s.merge(kw_tok.span));
+        let (name, _) = self.expect_ident("expected type alias name after `type`")?;
+        let generics = if self.peek().kind == TokenKind::Lt {
+            self.parse_generic_params()?
+        } else {
+            Vec::new()
+        };
+        self.expect(TokenKind::Eq, "expected '=' in type alias declaration")?;
+        let target = self.parse_type()?;
+        let span = start.merge(target.span);
+        Ok(TypeAliasDecl {
+            is_pub,
+            name,
+            generics,
+            target,
+            span,
+        })
+    }
+
     pub(super) fn parse_type(&mut self) -> Result<TypeRef, CompileError> {
         let mut start_span_opt: Option<Span> = None;
         let is_var = if self.peek().kind == TokenKind::Kw(Kw::Var) {
@@ -166,6 +197,106 @@ impl Parser {
         } else {
             false
         };
+        if self.peek().kind == TokenKind::LParen {
+            if is_var {
+                return Err(CompileError::new(
+                    start_span_opt.unwrap_or(self.peek().span),
+                    "`var` view qualifier is not allowed on tuple types",
+                ));
+            }
+            let open = self.advance();
+            if self.peek().kind == TokenKind::RParen {
+                let close = self.advance();
+                return Ok(TypeRef::simple("unit", open.span.merge(close.span)));
+            }
+            let first = self.parse_type()?;
+            if self.peek().kind == TokenKind::RParen {
+                let close = self.advance();
+                let mut grouped = first;
+                grouped.span = open.span.merge(close.span);
+                return Ok(grouped);
+            }
+            self.expect(TokenKind::Comma, "expected ',' or ')' in tuple type")?;
+            let mut elems = vec![first];
+            while self.peek().kind != TokenKind::RParen {
+                elems.push(self.parse_type()?);
+                if self.peek().kind == TokenKind::Comma {
+                    self.advance();
+                    continue;
+                }
+                break;
+            }
+            let close = self.expect(TokenKind::RParen, "expected ')' closing tuple type")?;
+            return Ok(TypeRef {
+                is_var: false,
+                path: Vec::new(),
+                generics: Vec::new(),
+                nullable: false,
+                span: open.span.merge(close.span),
+                tuple_elems: Some(elems),
+                func_sig: None,
+            });
+        }
+        if self.peek().kind == TokenKind::Kw(Kw::Func) {
+            let ftok = self.advance();
+            let start = start_span_opt.map_or(ftok.span, |s| s.merge(ftok.span));
+            self.expect(
+                TokenKind::LParen,
+                "expected '(' after `func` in function type",
+            )?;
+            let mut params = Vec::new();
+            while self.peek().kind != TokenKind::RParen {
+                let mode = match self.peek().kind {
+                    TokenKind::Kw(Kw::Var) => {
+                        self.advance();
+                        ParamMode::Var
+                    }
+                    TokenKind::Kw(Kw::Move) => {
+                        self.advance();
+                        ParamMode::Move
+                    }
+                    TokenKind::Kw(Kw::Val) => {
+                        self.advance();
+                        ParamMode::Val
+                    }
+                    _ => ParamMode::Val,
+                };
+                // Optional parameter name `name: Type` inside function type.
+                if matches!(self.peek().kind, TokenKind::Ident(_))
+                    && self.peek_at(1).kind == TokenKind::Colon
+                {
+                    self.advance();
+                    self.advance();
+                }
+                let pty = self.parse_type()?;
+                params.push((mode, pty));
+                if self.peek().kind == TokenKind::Comma {
+                    self.advance();
+                    continue;
+                }
+                break;
+            }
+            let close = self.expect(
+                TokenKind::RParen,
+                "expected ')' closing function type parameters",
+            )?;
+            let ret = if self.peek().kind == TokenKind::Arrow {
+                self.advance();
+                self.parse_type()?
+            } else {
+                TypeRef::simple("unit", close.span)
+            };
+            let span = start.merge(ret.span);
+            return Ok(TypeRef {
+                is_var,
+                path: Vec::new(),
+                generics: Vec::new(),
+                nullable: false,
+                span,
+                tuple_elems: None,
+                func_sig: Some(Box::new(FuncTypeRef { params, ret })),
+            });
+        }
         let (first, first_span) = self.expect_ident("expected type name")?;
         let start_span = start_span_opt.map_or(first_span, |s| s.merge(first_span));
         let mut path = vec![first];
@@ -208,6 +339,8 @@ impl Parser {
             generics,
             nullable,
             span: start_span.merge(end_span),
+            tuple_elems: None,
+            func_sig: None,
         })
     }
 
@@ -448,22 +581,10 @@ impl Parser {
                                 GenericParam::Type { name, span, .. }
                                 | GenericParam::Const { name, span, .. } => (name, *span),
                             };
-                            TypeArg::Type(TypeRef {
-                                is_var: false,
-                                path: vec![name.clone()],
-                                generics: Vec::new(),
-                                nullable: false,
-                                span,
-                            })
+                            TypeArg::Type(TypeRef::simple(name.clone(), span))
                         })
                         .collect();
-                    method.receiver = Some(TypeRef {
-                        is_var: false,
-                        path: vec![name.clone()],
-                        generics: args,
-                        nullable: false,
-                        span: start,
-                    });
+                    method.receiver = Some(TypeRef::named(vec![name.clone()], args, start));
                     method.generics.splice(..0, generics.iter().cloned());
                     methods.push(method);
                 }

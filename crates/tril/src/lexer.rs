@@ -74,6 +74,8 @@ pub enum TokenKind {
     Colon,
     Semi,
     Dot,
+    DotDot,
+    DotDotEq,
     Ellipsis,
     Arrow,
     Question,
@@ -605,12 +607,8 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
             (b':', _) => (TokenKind::Colon, 1),
             (b';', _) => (TokenKind::Semi, 1),
             (b'.', Some(b'.')) if bytes.get(i + 2) == Some(&b'.') => (TokenKind::Ellipsis, 3),
-            (b'.', Some(b'.')) => {
-                return Err(CompileError::new(
-                    Span::new(start, start + 2, start_line, start_col),
-                    "expected '...' or a single '.'",
-                ));
-            }
+            (b'.', Some(b'.')) if bytes.get(i + 2) == Some(&b'=') => (TokenKind::DotDotEq, 3),
+            (b'.', Some(b'.')) => (TokenKind::DotDot, 2),
             (b'.', _) => (TokenKind::Dot, 1),
             (b'?', _) => (TokenKind::Question, 1),
             (b'+', _) => (TokenKind::Plus, 1),

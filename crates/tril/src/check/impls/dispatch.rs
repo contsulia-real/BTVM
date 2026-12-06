@@ -199,7 +199,7 @@ impl<'ast> Checker<'ast> {
             ));
         }
         let mut env = method.env;
-        for (p, a) in method.decl.generics.iter().zip(args) {
+        for (p, a) in method.decl.generics().iter().zip(args) {
             match (p, a) {
                 (GenericParam::Type { name, .. }, MonoArg::Type(ty)) => {
                     env.types.insert(name.clone(), ty);
@@ -211,14 +211,22 @@ impl<'ast> Checker<'ast> {
                 _ => unreachable!("generic argument kinds checked by inference"),
             }
         }
-        self.queue_bounds(&method.decl.generics, method.owner, &env);
+        self.queue_bounds(method.decl.generics(), method.owner, &env);
         let recv = sanitize_symbol(&self.types.type_name(method.target));
-        let sig = self.register_method_sig(
+        let is_pub = match method.decl {
+            PendingBodyKind::Func(d) => d.is_pub,
+            PendingBodyKind::IfaceDefault(_) => true,
+        };
+        let sig = self.register_method_sig_parts(
             method.owner,
             scopes,
             method.target,
             &recv,
-            method.decl,
+            method.decl.name(),
+            is_pub,
+            method.decl.self_param(),
+            method.decl.params(),
+            method.decl.return_type(),
             "__impl",
             &env,
             depth + 1,
@@ -228,7 +236,7 @@ impl<'ast> Checker<'ast> {
             mod_id: method.owner,
             id: sig.id,
             sig: sig.clone(),
-            decl: method.decl,
+            kind: method.decl,
             subst: env,
             mono_depth: depth + 1,
         });
@@ -254,8 +262,8 @@ impl<'ast> FnChecker<'_, 'ast> {
         self.checker.ensure_impls(ty, scopes, depth, span)?;
         let mut candidates = self.checker.impls.generic_methods.values().filter(|m| {
             m.target == ty
-                && m.decl.name == name
-                && m.decl.self_param.is_some() == recv.is_some()
+                && m.decl.name() == name
+                && m.decl.self_param().is_some() == recv.is_some()
                 && (m.owner.0 == self.scope.mod_id || self.checker.impls.resolved[&(ty, m.iface)].1)
         });
         let Some(method) = candidates.next().cloned() else {
@@ -268,21 +276,15 @@ impl<'ast> FnChecker<'_, 'ast> {
             ));
         }
         let decl = method.decl;
-        let self_tr = TypeRef {
-            path: vec!["Self".into()],
-            is_var: false,
-            nullable: false,
-            generics: Vec::new(),
-            span,
-        };
+        let self_tr = TypeRef::simple("Self", span);
         let arg_refs = args.iter().collect::<Vec<_>>();
         self.check_generic_call_inferred(
             name,
             method.owner,
-            &decl.generics,
-            decl.self_param.map(|sp| (sp, &self_tr)),
-            &decl.params,
-            &decl.return_type,
+            decl.generics(),
+            decl.self_param().map(|sp| (sp, &self_tr)),
+            decl.params(),
+            decl.return_type(),
             method.env.clone(),
             generics,
             &arg_refs,

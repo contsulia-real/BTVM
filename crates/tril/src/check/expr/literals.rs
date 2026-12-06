@@ -520,13 +520,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         }
 
         let st_ty = resolve_type(
-            &TypeRef {
-                is_var: false,
-                nullable: false,
-                path: type_path.to_vec(),
-                generics: generics.to_vec(),
-                span,
-            },
+            &TypeRef::named(type_path.to_vec(), generics.to_vec(), span),
             ModuleId(self.scope.mod_id),
             self.all_scopes,
             self.checker,

@@ -4,6 +4,7 @@ use super::*;
 
 mod args;
 mod builtins;
+mod diag;
 mod dispatch;
 mod member;
 mod methods;
@@ -56,6 +57,24 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     checker.instantiate_top_func(gfid, mono_args, all_scopes, mono_depth, sp)
                 },
             );
+        }
+        if name == "panic" {
+            if !generics.is_empty() {
+                return Err(CompileError::new(span, "`panic` is not generic"));
+            }
+            return self.check_panic_builtin(args, hint, span);
+        }
+        if name == "assert" {
+            if !generics.is_empty() {
+                return Err(CompileError::new(span, "`assert` is not generic"));
+            }
+            return self.check_assert_builtin(args, span);
+        }
+        if name == "assert_eq" {
+            if !generics.is_empty() {
+                return Err(CompileError::new(span, "`assert_eq` is not generic"));
+            }
+            return self.check_assert_eq_builtin(args, span);
         }
         if name == "select3" {
             if !generics.is_empty() {
@@ -112,7 +131,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     cur = target;
                 }
                 ExprKind::Index { target, index } => {
-                    ast_steps.push(AssignStep::Index((**index).clone(), cur_span));
+                    ast_steps.push(AssignStep::Index(index.clone(), cur_span));
                     cur = target;
                 }
                 _ => {

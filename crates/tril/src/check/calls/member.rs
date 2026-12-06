@@ -27,13 +27,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     ));
                 }
                 let list_ty = resolve_type(
-                    &TypeRef {
-                        is_var: false,
-                        nullable: false,
-                        path: vec!["list".into()],
-                        generics: gen_args.clone(),
-                        span: target.span,
-                    },
+                    &TypeRef::named(vec!["list".into()], gen_args.clone(), target.span),
                     ModuleId(self.scope.mod_id),
                     self.all_scopes,
                     self.checker,
@@ -94,13 +88,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 && !self.has_value(&tpath[0])
             {
                 let recv_ty = resolve_type(
-                    &TypeRef {
-                        is_var: false,
-                        nullable: false,
-                        path: tpath.clone(),
-                        generics: gen_args.clone(),
-                        span: target.span,
-                    },
+                    &TypeRef::named(tpath.clone(), gen_args.clone(), target.span),
                     ModuleId(self.scope.mod_id),
                     self.all_scopes,
                     self.checker,
@@ -626,6 +614,35 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                             ty: Type::Enum(eid),
                             span,
                         });
+                    }
+                    GenericTypeTemplate::TypeAlias(taid) => {
+                        let (def_mod, decl) = self.checker.type_aliases[taid.0];
+                        if decl.generics.is_empty() {
+                            let target_ty = resolve_type(
+                                &decl.target,
+                                def_mod,
+                                self.all_scopes,
+                                self.checker,
+                                &SubstEnv::empty(),
+                                true,
+                                self.mono_depth + 1,
+                            )?;
+                            if let Some(sig) = self
+                                .checker
+                                .static_methods
+                                .get(&(target_ty, member.to_string()))
+                                .cloned()
+                            {
+                                let arg_refs: Vec<&Expr> = args.iter().collect();
+                                return self.check_call_with_args(
+                                    &sig,
+                                    &format!("{}.{member}", tpath.join(".")),
+                                    &arg_refs,
+                                    None,
+                                    span,
+                                );
+                            }
+                        }
                     }
                 }
             }

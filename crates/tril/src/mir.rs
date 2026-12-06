@@ -6,7 +6,7 @@ use btvm::btf::DecodedFloat;
 
 use crate::ast::{BinaryOp, ParamMode, UnaryOp};
 use crate::hir::FuncId;
-use crate::types::{IfaceId, Type, TypeRegistry, VtableId};
+use crate::types::{FuncTypeId, IfaceId, Type, TypeRegistry, VtableId};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct BlockId(pub usize);
@@ -156,6 +156,42 @@ pub fn compute_iface_call_layout(
     }
 }
 
+pub fn compute_func_call_layout(types: &TypeRegistry, func_ty: FuncTypeId) -> IfaceCallLayout {
+    let fdef = types.func_type_def(func_ty);
+    let has_sret = fdef.return_type.is_composite();
+    let mut off = if has_sret {
+        81
+    } else {
+        54 + i64::from(types.width_trits(fdef.return_type))
+    };
+    let self_fp_offset = off;
+    off += 27;
+    let mut params = Vec::with_capacity(fdef.params.len());
+    for &(pmode, pty) in &fdef.params {
+        let is_indirect = pmode == ParamMode::Var || pty.is_composite();
+        let slot_w = if is_indirect {
+            27
+        } else {
+            i64::from(types.width_trits(pty))
+        };
+        params.push(MirParam {
+            ty: pty,
+            is_indirect,
+            fp_offset: off,
+        });
+        off += slot_w;
+    }
+    let target_offset = off;
+    IfaceCallLayout {
+        has_sret,
+        return_type: fdef.return_type,
+        self_fp_offset,
+        params,
+        target_offset,
+        total_io_size: target_offset + 27,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct MirProgram {
     pub types: TypeRegistry,
@@ -240,6 +276,12 @@ pub enum MirStmt {
         sys_buf: Place,
         addr: Place,
         len_trits: Place,
+    },
+    StderrWriteAndTrap {
+        sys_buf: Place,
+        data_addr: Place,
+        len: Place,
+        trap_code: i64,
     },
     CopyDynamic {
         dst_addr: Place,
@@ -423,11 +465,21 @@ pub enum MirStmt {
         dst: Place,
         vtable_id: VtableId,
     },
+    FuncAddr {
+        dst: Place,
+        func: FuncId,
+    },
     IfaceCall {
         dst: Option<Place>,
         receiver: Place,
         iface_id: IfaceId,
         method_idx: usize,
+        args: Vec<CallArg>,
+    },
+    ClosureCall {
+        dst: Option<Place>,
+        callee: Place,
+        func_ty: FuncTypeId,
         args: Vec<CallArg>,
     },
     Call {

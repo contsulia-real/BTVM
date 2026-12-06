@@ -626,7 +626,34 @@ impl FnChecker<'_, '_> {
                     }],
                 );
             }
-            IfaceCall { receiver, args, .. } => {
+            MakeClosure { captures, .. } => {
+                for (place, cap_is_var) in captures {
+                    if let TypedPlaceRoot::Var { id, is_global } = place.root {
+                        let p = PlacePath {
+                            root: (id, is_global),
+                            steps: Vec::new(),
+                        };
+                        let min_depth = self.root_depth(p.root);
+                        union_into(
+                            &mut origins,
+                            [BorrowOrigin {
+                                path: Some(p),
+                                from_call: None,
+                                incoming_param: None,
+                                min_depth,
+                                exclusive: *cap_is_var,
+                                from_readonly_slice: false,
+                            }],
+                        );
+                    }
+                }
+            }
+            IfaceCall { receiver, args, .. }
+            | ClosureCall {
+                callee: receiver,
+                args,
+                ..
+            } => {
                 add(receiver);
                 args.iter().for_each(add);
             }

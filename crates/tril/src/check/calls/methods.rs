@@ -63,6 +63,44 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 })
             };
         }
+        if let Some(inclusive) = self.checker.types.is_range_type(recv_typed.ty) {
+            let builtin = match method {
+                "contains" => Some((RangeOp::Contains, Type::Bool, true)),
+                "is_empty" => Some((RangeOp::IsEmpty, Type::Bool, false)),
+                "len" => Some((RangeOp::Len, Type::I27, false)),
+                _ => None,
+            };
+            if let Some((op, ty, takes_val)) = builtin {
+                if !generics.is_empty() {
+                    return Err(CompileError::new(
+                        span,
+                        format!(
+                            "built-in range method `.{method}` does not take generic parameters"
+                        ),
+                    ));
+                }
+                if (is_infix && !takes_val) || explicit_args.len() != usize::from(takes_val) {
+                    return Err(CompileError::new(
+                        span,
+                        format!("invalid arguments to range method `.{method}`"),
+                    ));
+                }
+                let mut args = vec![recv_typed];
+                if takes_val {
+                    let v0 = self.check_expr(&explicit_args[0], Some(Type::I27))?;
+                    args.push(self.coerce_to(v0, Type::I27, explicit_args[0].span)?);
+                }
+                return Ok(TypedExpr {
+                    kind: TypedExprKind::RangeOp {
+                        op,
+                        inclusive,
+                        args,
+                    },
+                    ty,
+                    span,
+                });
+            }
+        }
         if recv_typed.ty == Type::String {
             let builtin = match method {
                 "len" => Some((StringOp::Len, Type::I27, None)),
@@ -288,13 +326,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     let all_scopes = self.all_scopes;
                     let mono_depth = self.mono_depth;
                     let arg_refs: Vec<&Expr> = explicit_args.iter().collect();
-                    let dummy_recv_tr = TypeRef {
-                        is_var: false,
-                        nullable: false,
-                        path: vec![st_decl.name.clone()],
-                        generics: Vec::new(),
-                        span: mdecl.span,
-                    };
+                    let dummy_recv_tr = TypeRef::simple(st_decl.name.clone(), mdecl.span);
                     return self.check_generic_call_inferred(
                         method,
                         def_mod,
@@ -365,26 +397,18 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     let all_scopes = self.all_scopes;
                     let mono_depth = self.mono_depth;
                     let arg_refs: Vec<&Expr> = explicit_args.iter().collect();
-                    let dummy_recv_tr = TypeRef {
-                        is_var: false,
-                        nullable: false,
-                        path: vec![st_decl.name.clone()],
-                        generics: st_decl
+                    let dummy_recv_tr = TypeRef::named(
+                        vec![st_decl.name.clone()],
+                        st_decl
                             .generics
                             .iter()
                             .map(|gp| {
                                 let (gn, gs) = generic_param_name(gp);
-                                TypeArg::Type(TypeRef {
-                                    is_var: false,
-                                    nullable: false,
-                                    path: vec![gn.to_string()],
-                                    generics: Vec::new(),
-                                    span: gs,
-                                })
+                                TypeArg::Type(TypeRef::simple(gn.to_string(), gs))
                             })
                             .collect(),
-                        span: mdecl.span,
-                    };
+                        mdecl.span,
+                    );
                     return self.check_generic_call_inferred(
                         method,
                         def_mod,
@@ -531,6 +555,44 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     self.checker.types.type_name(recv_typed.ty)
                 ),
             ));
+        }
+
+        if generics.is_empty()
+            && !is_infix
+            && let Type::Struct(sid) = recv_typed.ty
+        {
+            let sdef = &self.checker.types.structs[sid.0];
+            if let Some((fidx, fdef)) = sdef
+                .fields
+                .iter()
+                .enumerate()
+                .find(|(_, f)| f.name == method)
+                .map(|(i, f)| (i, f.clone()))
+                && let Type::Func(ftid, is_var) = fdef.ty
+            {
+                if !fdef.is_pub && sdef.owner_mod != self.scope.mod_id {
+                    return Err(CompileError::new(
+                        span,
+                        format!("field '{method}' of struct '{}' is private", sdef.name),
+                    ));
+                }
+                let field_expr = TypedExpr {
+                    kind: TypedExprKind::FieldAccess {
+                        base: Box::new(recv_typed),
+                        field_idx: fidx,
+                        offset_trits: fdef.offset_trits,
+                    },
+                    ty: fdef.ty,
+                    span,
+                };
+                return self.check_closure_call_on_typed(
+                    field_expr,
+                    ftid,
+                    is_var,
+                    explicit_args,
+                    span,
+                );
+            }
         }
 
         Err(CompileError::new(

@@ -128,6 +128,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     local_func_cache: HashMap::new(),
                     var_decl_spans: HashMap::new(),
                     move_spans: HashMap::new(),
+                    mutated_locals: std::cell::RefCell::new(HashSet::new()),
                 };
                 let mut param_ids = Vec::new();
                 for (pmode, pname, pty) in &sig.params {
@@ -199,6 +200,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         .module_sources
                         .get(self.scope.mod_id)
                         .map(|(p, _)| p.clone()),
+                    closure_captures: Vec::new(),
                 });
             }
         }
@@ -235,11 +237,12 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
     pub(super) fn root_allows_interior_mut(&self, id: VarId, is_global: bool) -> bool {
         if is_global {
             let g = &self.checker.globals[id.0];
-            g.is_var || Self::type_has_interior_mut(g.ty)
+            g.is_var || (!self.checker.types.is_tuple(g.ty) && Self::type_has_interior_mut(g.ty))
         } else {
             let local = &self.locals[id.0];
             local.is_var
                 || ((!local.is_param || local.is_move_param)
+                    && !self.checker.types.is_tuple(local.ty)
                     && Self::type_has_interior_mut(local.ty))
         }
     }
@@ -272,6 +275,12 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 Ok(vec![TypedStmt::Asm { parts }])
             }
             Stmt::Binding(_) | Stmt::Assign { .. } => self.check_assign_or_binding_stmt(stmt),
+            Stmt::TupleDestruct {
+                mutability,
+                names,
+                init,
+                span,
+            } => self.check_tuple_destruct(*mutability, names, init, *span),
             Stmt::If { .. }
             | Stmt::For { .. }
             | Stmt::While { .. }
@@ -374,5 +383,71 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         );
         self.init.mark_init(id);
         Ok(id)
+    }
+
+    pub(super) fn check_tuple_destruct(
+        &mut self,
+        mutability: Mutability,
+        names: &[Option<String>],
+        init: &Expr,
+        span: Span,
+    ) -> Result<Vec<TypedStmt>, CompileError> {
+        let init_typed = self.check_expr_consume(init, None)?;
+        let Some(elem_tys) = self.checker.types.tuple_elems(init_typed.ty) else {
+            return Err(CompileError::new(
+                init.span,
+                format!(
+                    "cannot destructure non-tuple type `{}`",
+                    self.checker.types.type_name(init_typed.ty)
+                ),
+            ));
+        };
+        if elem_tys.len() != names.len() {
+            return Err(CompileError::new(
+                span,
+                format!(
+                    "tuple destructuring expects {} element(s), found {}",
+                    elem_tys.len(),
+                    names.len()
+                ),
+            ));
+        }
+        let origins = self.expr_origins(&init_typed);
+        let is_var = mutability == Mutability::Var;
+        let mut bindings = Vec::with_capacity(names.len());
+        for (name_opt, elem_ty) in names.iter().zip(elem_tys) {
+            let Some(name) = name_opt else {
+                bindings.push(None);
+                continue;
+            };
+            if self.name_in_current_scope(name) {
+                return Err(CompileError::new(
+                    span,
+                    format!("duplicate variable '{name}' in tuple destructuring"),
+                ));
+            }
+            let bind = BindingStmt {
+                is_pub: false,
+                mutability,
+                name: name.clone(),
+                ty: None,
+                init: None,
+                extern_link: None,
+                span,
+            };
+            let id = self.alloc_local(&bind, elem_ty);
+            self.init.mark_init(id);
+            if self.checker.types.contains_iface_view(elem_ty) {
+                Rc::make_mut(&mut self.init.borrows)
+                    .var_borrows
+                    .insert((id, false).into(), origins.clone());
+            }
+            let _ = is_var;
+            bindings.push(Some(id));
+        }
+        Ok(vec![TypedStmt::TupleDestruct {
+            init: init_typed,
+            bindings,
+        }])
     }
 }

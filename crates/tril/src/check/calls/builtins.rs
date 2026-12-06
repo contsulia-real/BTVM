@@ -499,13 +499,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         let ty = match receiver.map(|e| &e.kind) {
             Some(ExprKind::GenericInst { target, generics }) if matches!(&target.kind,ExprKind::Ident(n) if n=="Result") => {
                 resolve_type(
-                    &TypeRef {
-                        is_var: false,
-                        nullable: false,
-                        path: vec!["Result".into()],
-                        generics: generics.clone(),
-                        span: expr.span,
-                    },
+                    &TypeRef::named(vec!["Result".into()], generics.clone(), expr.span),
                     ModuleId(self.scope.mod_id),
                     self.all_scopes,
                     self.checker,

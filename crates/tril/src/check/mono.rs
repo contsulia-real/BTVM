@@ -28,6 +28,8 @@ impl<'ast> Checker<'ast> {
             generic_enums: Vec::new(),
             generic_funcs: Vec::new(),
             generic_exts: Vec::new(),
+            type_aliases: Vec::new(),
+            func_thunks: HashMap::new(),
             struct_mono_cache: HashMap::new(),
             enum_mono_cache: HashMap::new(),
             func_mono_cache: HashMap::new(),
@@ -184,6 +186,18 @@ impl<'ast> Checker<'ast> {
             for (sid, sp) in structs_todo {
                 visit((false, sid.0), sp, &mut self.types, &mut self.layout_state)?;
             }
+            for idx in 0..self.types.structs.len() {
+                if self.types.structs[idx].is_tuple
+                    && !self.layout_state.contains_key(&(false, idx))
+                {
+                    visit(
+                        (false, idx),
+                        Span::default(),
+                        &mut self.types,
+                        &mut self.layout_state,
+                    )?;
+                }
+            }
             for (eid, sp) in enums_todo {
                 visit((true, eid.0), sp, &mut self.types, &mut self.layout_state)?;
             }
@@ -249,6 +263,7 @@ impl<'ast> Checker<'ast> {
             id: sid,
             owner_mod: def_mod.0,
             is_pub: decl.is_pub,
+            is_tuple: false,
             name: mono_name,
             fields: Vec::new(),
             width_trits: 0,
@@ -315,7 +330,7 @@ impl<'ast> Checker<'ast> {
                     mod_id: def_mod,
                     id: sig.id,
                     sig,
-                    decl: m,
+                    kind: PendingBodyKind::Func(m),
                     subst: child_subst,
                     mono_depth: depth + 1,
                 });

@@ -350,7 +350,7 @@ pub(super) fn prune_unreachable_funcs(mir: &mut MirProgram, extra_roots: &[crate
         for bb in &mir.funcs[fidx].blocks {
             for stmt in &bb.stmts {
                 match stmt {
-                    MirStmt::Call { func, .. } => {
+                    MirStmt::Call { func, .. } | MirStmt::FuncAddr { func, .. } => {
                         if func.0 < num_funcs && !reachable_funcs[func.0] {
                             reachable_funcs[func.0] = true;
                             queue.push_back(func.0);
@@ -422,7 +422,7 @@ pub(super) fn prune_unreachable_funcs(mir: &mut MirProgram, extra_roots: &[crate
         for bb in &mut f.blocks {
             for stmt in &mut bb.stmts {
                 match stmt {
-                    MirStmt::Call { func, .. } => {
+                    MirStmt::Call { func, .. } | MirStmt::FuncAddr { func, .. } => {
                         *func = func_remap[func.0].expect("reachable call target remapped");
                     }
                     MirStmt::VtableAddr { vtable_id, .. } => {

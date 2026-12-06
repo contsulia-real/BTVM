@@ -211,14 +211,60 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 generics,
                 args,
             } => {
-                let ExprKind::Ident(name) = &callee.kind else {
+                if let ExprKind::Ident(name) = &callee.kind {
+                    let is_func_val_var = self
+                        .lookup_local_only(name)
+                        .is_some_and(|e| matches!(e.ty, Type::Func(..)))
+                        || (self.lookup_local_only(name).is_none()
+                            && self
+                                .lookup_global(name, callee.span)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|e| matches!(e.ty, Type::Func(..))));
+                    if is_func_val_var {
+                        if !generics.is_empty() {
+                            return Err(CompileError::new(
+                                callee.span,
+                                "function values cannot take explicit generic arguments",
+                            ));
+                        }
+                        let callee_typed = self.check_expr(callee, None)?;
+                        let Type::Func(ftid, is_var) = callee_typed.ty else {
+                            unreachable!();
+                        };
+                        return self.check_closure_call_on_typed(
+                            callee_typed,
+                            ftid,
+                            is_var,
+                            args,
+                            expr.span,
+                        );
+                    }
+                    return self.check_call(name, generics, args, hint, expr.span);
+                }
+                if !generics.is_empty() {
                     return Err(CompileError::new(
                         callee.span,
-                        "indirect function values are not supported",
+                        "indirect function calls cannot take explicit generic arguments",
+                    ));
+                }
+                let callee_typed = self.check_expr(callee, None)?;
+                let Type::Func(ftid, is_var) = callee_typed.ty else {
+                    return Err(CompileError::new(
+                        callee.span,
+                        format!(
+                            "expected callable function value, found `{}`",
+                            self.checker.types.type_name(callee_typed.ty)
+                        ),
                     ));
                 };
-                self.check_call(name, generics, args, hint, expr.span)
+                self.check_closure_call_on_typed(callee_typed, ftid, is_var, args, expr.span)
             }
+            ExprKind::Closure {
+                params,
+                return_type,
+                body,
+            } => self.check_closure_expr(params, return_type.as_ref(), body, hint, expr.span),
             ExprKind::Spread(_) => Err(CompileError::new(
                 expr.span,
                 "spread requires a trailing variadic argument position",
@@ -232,6 +278,85 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
             ),
             ExprKind::VecLit(_) | ExprKind::VecRepeat { .. } | ExprKind::StringInterp(_) => {
                 self.check_literal_compound_expr(expr, hint)
+            }
+            ExprKind::TupleLit(elems) => {
+                if elems.is_empty() {
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::UnsafeBlock {
+                            block: TypedBlock {
+                                owned_locals: Vec::new(),
+                                stmts: Vec::new(),
+                            },
+                            val: None,
+                        },
+                        ty: Type::Unit,
+                        span: expr.span,
+                    });
+                }
+                let hint_elems = hint.and_then(|h| self.checker.types.tuple_elems(h));
+                let mut typed_elems = Vec::with_capacity(elems.len());
+                let mut elem_tys = Vec::with_capacity(elems.len());
+                for (i, el) in elems.iter().enumerate() {
+                    let ehint = hint_elems
+                        .as_ref()
+                        .filter(|he| he.len() == elems.len())
+                        .map(|he| he[i]);
+                    let te = self.check_expr_consume(el, ehint)?;
+                    let te = if let Some(expected) = ehint {
+                        self.coerce_to(te, expected, el.span)?
+                    } else {
+                        te
+                    };
+                    if te.ty == Type::Unit {
+                        return Err(CompileError::new(
+                            el.span,
+                            "tuple element cannot have `unit` type",
+                        ));
+                    }
+                    elem_tys.push(te.ty);
+                    typed_elems.push(te);
+                }
+                let tup_ty = self.checker.types.intern_tuple(elem_tys);
+                let Type::Struct(sid) = tup_ty else {
+                    unreachable!("non-empty tuple is always a struct");
+                };
+                let fields: Vec<(u32, TypedExpr)> = self.checker.types.structs[sid.0]
+                    .fields
+                    .iter()
+                    .map(|f| f.offset_trits)
+                    .zip(typed_elems)
+                    .collect();
+                Ok(TypedExpr {
+                    kind: TypedExprKind::StructLit {
+                        struct_id: sid,
+                        fields,
+                    },
+                    ty: tup_ty,
+                    span: expr.span,
+                })
+            }
+            ExprKind::Range {
+                start,
+                end,
+                inclusive,
+            } => {
+                let s0 = self.check_expr(start, Some(Type::I27))?;
+                let s = self.coerce_to(s0, Type::I27, start.span)?;
+                let e0 = self.check_expr(end, Some(Type::I27))?;
+                let e = self.coerce_to(e0, Type::I27, end.span)?;
+                let sid = if *inclusive {
+                    self.checker.types.range_incl_struct
+                } else {
+                    self.checker.types.range_struct
+                };
+                Ok(TypedExpr {
+                    kind: TypedExprKind::StructLit {
+                        struct_id: sid,
+                        fields: vec![(0, s), (27, e)],
+                    },
+                    ty: Type::Struct(sid),
+                    span: expr.span,
+                })
             }
             ExprKind::StringLit(s) => Ok(TypedExpr {
                 kind: TypedExprKind::StringLit(s.as_bytes().to_vec()),
@@ -283,22 +408,47 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         self.reachable = false;
                     }
                 }
-                let ty = self
-                    .checker
-                    .types
-                    .unify_branch(then_val.ty, else_val.ty)
-                    .ok_or_else(|| {
-                        CompileError::new(
-                            expr.span,
-                            format!(
-                                "`if` branch types `{}` and `{}` do not match",
-                                self.checker.types.type_name(then_val.ty),
-                                self.checker.types.type_name(else_val.ty)
-                            ),
-                        )
-                    })?;
-                let tv = self.coerce_to(then_val, ty, tb_span(&mut tb, expr.span))?;
-                let ev = self.coerce_to(else_val, ty, tb_span(&mut eb, expr.span))?;
+                let (ty, tv, ev) = match (then_reach, else_reach) {
+                    (false, true) => {
+                        let ty = else_val.ty;
+                        let mut tv = then_val;
+                        tv.ty = ty;
+                        (ty, tv, else_val)
+                    }
+                    (true, false) => {
+                        let ty = then_val.ty;
+                        let mut ev = else_val;
+                        ev.ty = ty;
+                        (ty, then_val, ev)
+                    }
+                    (false, false) => {
+                        let ty = hint.unwrap_or(Type::Unit);
+                        let mut tv = then_val;
+                        let mut ev = else_val;
+                        tv.ty = ty;
+                        ev.ty = ty;
+                        (ty, tv, ev)
+                    }
+                    (true, true) => {
+                        let ty = self
+                            .checker
+                            .types
+                            .unify_branch(then_val.ty, else_val.ty)
+                            .ok_or_else(|| {
+                                CompileError::new(
+                                    expr.span,
+                                    format!(
+                                        "`if` branch types `{}` and `{}` do not match",
+                                        self.checker.types.type_name(then_val.ty),
+                                        self.checker.types.type_name(else_val.ty)
+                                    ),
+                                )
+                            })?;
+                        let tv = self.coerce_to(then_val, ty, tb_span(&mut tb, expr.span))?;
+                        let ev = self.coerce_to(else_val, ty, tb_span(&mut eb, expr.span))?;
+                        (ty, tv, ev)
+                    }
+                };
                 Ok(TypedExpr {
                     kind: TypedExprKind::IfExpr {
                         cond: Box::new(c),
@@ -572,6 +722,7 @@ pub(super) fn extract_ast_path(expr: &Expr) -> Option<Vec<String>> {
 pub(super) fn stmt_span(stmt: &Stmt) -> Span {
     match stmt {
         Stmt::Binding(b) => b.span,
+        Stmt::TupleDestruct { span, .. } => *span,
         Stmt::LocalFunc(f) => f.span,
         Stmt::Assign { span, .. }
         | Stmt::If { span, .. }

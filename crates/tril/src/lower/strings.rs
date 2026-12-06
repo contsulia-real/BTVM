@@ -166,7 +166,13 @@ impl LowerCtx<'_> {
         self.switch_to(done);
     }
 
-    fn compare_strings(&mut self, a: Place, b: Place, out: Place, invert: bool) {
+    pub(in crate::lower) fn compare_strings(
+        &mut self,
+        a: Place,
+        b: Place,
+        out: Place,
+        invert: bool,
+    ) {
         let index = self.word(0);
         let one = self.word(1);
         let lengths_match = self.binary(BinaryOp::Eq, len(a), len(b), Type::Bool);
@@ -196,6 +202,182 @@ impl LowerCtx<'_> {
             self.set_term(MirTerm::Goto(done));
         }
         self.switch_to(done);
+    }
+
+    fn compare_strings_ord(&mut self, a: Place, b: Place, out: Place) {
+        let min_len = self.new_temp(Type::I27);
+        let a_shorter = self.binary(BinaryOp::Lt, len(a), len(b), Type::Bool);
+        let pick_a = self.new_block();
+        let pick_b = self.new_block();
+        let start_loop = self.new_block();
+        self.branch(a_shorter, pick_a, pick_b);
+        self.switch_to(pick_a);
+        self.emit(MirStmt::Copy {
+            dst: min_len,
+            src: len(a),
+        });
+        self.set_term(MirTerm::Goto(start_loop));
+        self.switch_to(pick_b);
+        self.emit(MirStmt::Copy {
+            dst: min_len,
+            src: len(b),
+        });
+        self.set_term(MirTerm::Goto(start_loop));
+
+        self.switch_to(start_loop);
+        let index = self.word(0);
+        let one = self.word(1);
+        let head = self.new_block();
+        let check = self.new_block();
+        let ret_cmp_len = self.new_block();
+        let ret_neg = self.new_block();
+        let ret_pos = self.new_block();
+        let done = self.new_block();
+        self.set_term(MirTerm::Goto(head));
+
+        self.switch_to(head);
+        let more = self.binary(BinaryOp::Lt, index, min_len, Type::Bool);
+        self.branch(more, check, ret_cmp_len);
+
+        self.switch_to(check);
+        let lhs = self.byte_place(addr(a), index);
+        let rhs = self.byte_place(addr(b), index);
+        let rel = self.new_temp(Type::Trit);
+        self.emit(MirStmt::Cmp3 { dst: rel, lhs, rhs });
+        let next_iter = self.new_block();
+        self.set_term(MirTerm::BranchTrit {
+            scrutinee: rel,
+            neg_bb: ret_neg,
+            zero_bb: next_iter,
+            pos_bb: ret_pos,
+        });
+
+        self.switch_to(next_iter);
+        self.emit(MirStmt::Binary {
+            dst: index,
+            op: BinaryOp::Add,
+            lhs: index,
+            rhs: one,
+        });
+        self.set_term(MirTerm::Goto(head));
+
+        self.switch_to(ret_cmp_len);
+        self.emit(MirStmt::Cmp3 {
+            dst: out,
+            lhs: len(a),
+            rhs: len(b),
+        });
+        self.set_term(MirTerm::Goto(done));
+
+        for (bb, value) in [(ret_neg, -1i8), (ret_pos, 1i8)] {
+            self.switch_to(bb);
+            self.emit(MirStmt::ConstTrit { dst: out, value });
+            self.set_term(MirTerm::Goto(done));
+        }
+        self.switch_to(done);
+    }
+
+    fn hash_string(&mut self, s: Place, out: Place) {
+        const HASH_MOD: i64 = 28_000_000_000;
+        let h = self.word(0);
+        let index = self.word(0);
+        let one = self.word(1);
+        let prime = self.word(131);
+        let modulus = self.word(HASH_MOD);
+        let head = self.new_block();
+        let body = self.new_block();
+        let done = self.new_block();
+        self.set_term(MirTerm::Goto(head));
+
+        self.switch_to(head);
+        let more = self.binary(BinaryOp::Lt, index, len(s), Type::Bool);
+        self.branch(more, body, done);
+
+        self.switch_to(body);
+        let byte_i9 = self.byte_place(addr(s), index);
+        let byte = self.coerce_temp(byte_i9, Type::I27);
+        let h_mod = self.binary(BinaryOp::Mod, h, modulus, Type::I27);
+        let mul = self.binary(BinaryOp::Mul, h_mod, prime, Type::I27);
+        self.emit(MirStmt::Binary {
+            dst: h,
+            op: BinaryOp::Add,
+            lhs: mul,
+            rhs: byte,
+        });
+        self.emit(MirStmt::Binary {
+            dst: index,
+            op: BinaryOp::Add,
+            lhs: index,
+            rhs: one,
+        });
+        self.set_term(MirTerm::Goto(head));
+
+        self.switch_to(done);
+        let h_mod = self.binary(BinaryOp::Mod, h, modulus, Type::I27);
+        let len_mod = self.binary(BinaryOp::Mod, len(s), modulus, Type::I27);
+        let mul = self.binary(BinaryOp::Mul, h_mod, prime, Type::I27);
+        self.emit(MirStmt::Binary {
+            dst: out,
+            op: BinaryOp::Add,
+            lhs: mul,
+            rhs: len_mod,
+        });
+    }
+
+    pub(in crate::lower) fn lower_raw_hash(
+        &mut self,
+        inner: &TypedExpr,
+        dst: Option<Place>,
+    ) -> Place {
+        const HASH_MOD: i64 = 28_000_000_000;
+        let p = self.lower_expr(inner, None);
+        let out = self.alloc_dst(dst, Type::I27);
+        if self.terminated {
+            return out;
+        }
+        match inner.ty {
+            Type::F27 => {
+                self.emit(MirStmt::Copy {
+                    dst: out,
+                    src: p.project(0, Type::I27),
+                });
+            }
+            Type::F54 => {
+                let modulus = self.word(HASH_MOD);
+                let prime = self.word(131);
+                let lo = self.binary(BinaryOp::Mod, p.project(0, Type::I27), modulus, Type::I27);
+                let hi = self.binary(BinaryOp::Mod, p.project(27, Type::I27), modulus, Type::I27);
+                let mul = self.binary(BinaryOp::Mul, hi, prime, Type::I27);
+                self.emit(MirStmt::Binary {
+                    dst: out,
+                    op: BinaryOp::Add,
+                    lhs: mul,
+                    rhs: lo,
+                });
+            }
+            _ => {
+                let wide = self.coerce_temp(p, Type::I27);
+                self.emit(MirStmt::Copy {
+                    dst: out,
+                    src: wide,
+                });
+            }
+        }
+        out
+    }
+
+    pub(in crate::lower) fn concat_two_strings(&mut self, first: Place, second: Place, out: Place) {
+        let count = self.binary(BinaryOp::Add, len(first), len(second), Type::I27);
+        self.alloc_string(out, count);
+        self.copy_bytes(addr(out), first);
+        let dst_addr = self.new_temp(Type::I27);
+        self.emit(MirStmt::DynamicIndexAddr {
+            dst_ptr: dst_addr,
+            data_addr: addr(out),
+            index: len(first),
+            stride_trits: 9,
+        });
+        self.copy_bytes(dst_addr, second);
     }
 
     pub(in crate::lower) fn lower_string_op(
@@ -267,23 +449,12 @@ impl LowerCtx<'_> {
                 });
             }
             StringOp::Clone => self.clone_string(first, out),
-            StringOp::Concat => {
-                let second = operands[1];
-                let count = self.binary(BinaryOp::Add, len(first), len(second), Type::I27);
-                self.alloc_string(out, count);
-                self.copy_bytes(addr(out), first);
-                let dst_addr = self.new_temp(Type::I27);
-                self.emit(MirStmt::DynamicIndexAddr {
-                    dst_ptr: dst_addr,
-                    data_addr: addr(out),
-                    index: len(first),
-                    stride_trits: 9,
-                });
-                self.copy_bytes(dst_addr, second);
-            }
+            StringOp::Concat => self.concat_two_strings(first, operands[1], out),
             StringOp::Eq | StringOp::Ne => {
                 self.compare_strings(first, operands[1], out, matches!(op, StringOp::Ne))
             }
+            StringOp::Cmp => self.compare_strings_ord(first, operands[1], out),
+            StringOp::Hash => self.hash_string(first, out),
             StringOp::FromRawParts => {
                 for (dest, src) in [addr(out), len(out), cap(out)].into_iter().zip(operands) {
                     self.emit(MirStmt::Copy { dst: dest, src });

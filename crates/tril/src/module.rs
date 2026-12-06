@@ -111,7 +111,7 @@ fn stamp_dyna_dep(prog: &mut Program, dep_ref: &crate::ast::DynaDepRef) {
                     stamp(&mut m.extern_link);
                 }
             }
-            TopItem::Use(_) | TopItem::Enum(_) | TopItem::Interface(_) => {}
+            TopItem::Use(_) | TopItem::Enum(_) | TopItem::Interface(_) | TopItem::TypeAlias(_) => {}
         }
     }
 }
@@ -348,6 +348,7 @@ impl<'a> Loader<'a> {
             TopItem::Struct(d) => d.is_pub && d.name == sym,
             TopItem::Enum(d) => d.is_pub && d.name == sym,
             TopItem::Interface(d) => d.is_pub && d.name == sym,
+            TopItem::TypeAlias(d) => d.is_pub && d.name == sym,
             TopItem::Extend(_) => false,
             TopItem::Func(d) => d.is_pub && d.receiver.is_none() && d.name == sym,
             TopItem::Binding(d) => d.is_pub && d.name == sym,

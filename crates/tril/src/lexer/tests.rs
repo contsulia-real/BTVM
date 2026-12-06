@@ -5,7 +5,9 @@ fn ellipsis_and_member_dot() {
     let tokens = tokenize("...x.y").unwrap();
     assert_eq!(tokens[0].kind, TokenKind::Ellipsis);
     assert_eq!(tokens[2].kind, TokenKind::Dot);
-    assert!(tokenize("..").is_err());
+    let range_tokens = tokenize("0..10..=20").unwrap();
+    assert_eq!(range_tokens[1].kind, TokenKind::DotDot);
+    assert_eq!(range_tokens[3].kind, TokenKind::DotDotEq);
 }
 
 #[test]

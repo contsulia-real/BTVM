@@ -148,8 +148,20 @@ pub(super) fn collect_expr_globals(
             }
             collect_expr_globals(base, funcs, out);
         }
+        TypedExprKind::MakeClosure { env, .. } => {
+            if let Some(e) = env {
+                collect_expr_globals(e, funcs, out);
+            }
+        }
+        TypedExprKind::ClosureCall { callee, args, .. } => {
+            collect_expr_globals(callee, funcs, out);
+            for arg in args {
+                collect_expr_globals(arg, funcs, out);
+            }
+        }
         TypedExprKind::FieldAccess { base, .. }
         | TypedExprKind::Unary { expr: base, .. }
+        | TypedExprKind::RawHash(base)
         | TypedExprKind::Cast { expr: base, .. }
         | TypedExprKind::VecRepeat { value: base, .. }
         | TypedExprKind::VecSum { vec: base, .. }
@@ -169,6 +181,7 @@ pub(super) fn collect_expr_globals(
         }
         TypedExprKind::MakeSlice { elems, .. }
         | TypedExprKind::StringOp { args: elems, .. }
+        | TypedExprKind::RangeOp { args: elems, .. }
         | TypedExprKind::VecLit { elems, .. } => {
             for e in elems {
                 collect_expr_globals(e, funcs, out);
@@ -212,6 +225,23 @@ pub(super) fn collect_expr_globals(
             collect_expr_globals(neg, funcs, out);
             collect_expr_globals(zero, funcs, out);
             collect_expr_globals(pos, funcs, out);
+        }
+        TypedExprKind::Panic { msg, .. } => {
+            collect_expr_globals(msg, funcs, out);
+        }
+        TypedExprKind::Assert { cond, fail_msg, .. } => {
+            collect_expr_globals(cond, funcs, out);
+            collect_expr_globals(fail_msg, funcs, out);
+        }
+        TypedExprKind::AssertEq(spec) => {
+            collect_expr_globals(&spec.lhs, funcs, out);
+            collect_expr_globals(&spec.rhs, funcs, out);
+            if let Some(m) = &spec.msg {
+                collect_expr_globals(m, funcs, out);
+            }
+            for fid in [spec.cmp_func, spec.display_func].into_iter().flatten() {
+                out.direct_callees.insert(fid);
+            }
         }
         TypedExprKind::Call {
             func: callee_id,
@@ -334,6 +364,9 @@ pub(super) fn collect_block_globals(
             TypedStmt::For { iter, body, .. } => {
                 collect_expr_globals(iter, funcs, out);
                 collect_block_globals(body, funcs, out);
+            }
+            TypedStmt::TupleDestruct { init, .. } => {
+                collect_expr_globals(init, funcs, out);
             }
             TypedStmt::Asm { parts } => {
                 for p in parts {

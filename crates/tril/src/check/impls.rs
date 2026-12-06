@@ -7,7 +7,7 @@ pub(super) struct MethodTemplate<'ast> {
     pub(super) target: Type,
     pub(super) iface: IfaceId,
     pub(super) index: usize,
-    pub(super) decl: &'ast FuncDecl,
+    pub(super) decl: PendingBodyKind<'ast>,
     pub(super) env: SubstEnv,
 }
 
@@ -18,14 +18,18 @@ pub(super) struct ImplTable<'ast> {
     pub(super) extensions: Vec<(ModuleId, &'ast ExtendDecl)>,
     pub(super) resolved: HashMap<(Type, IfaceId), (ModuleId, bool, Vec<FuncSig>)>,
     pub(super) builtin_display: HashSet<Type>,
+    pub(super) builtin_ops: HashSet<(Type, IfaceId)>,
     pub(super) generic_methods: HashMap<(Type, IfaceId, usize), MethodTemplate<'ast>>,
     pub(super) resolving: HashSet<Type>,
     pub(super) checked: HashSet<Type>,
     pub(super) applied_extensions: HashSet<(Type, usize)>,
     pub(super) pending_types: Vec<(Type, Span)>,
     pub(super) bounds: Vec<(Type, TypeRef, ModuleId, SubstEnv)>,
+    pub(super) super_bounds: Vec<(Type, IfaceId, ModuleId, Span)>,
 }
 
+mod builtin_hash;
+mod builtins;
 mod dispatch;
 
 impl<'ast> Checker<'ast> {
@@ -91,6 +95,7 @@ impl<'ast> Checker<'ast> {
             mod_id: None,
             span,
             source_file: None,
+            closure_captures: Vec::new(),
         }));
         self.method_targets.insert(id, ty);
         self.impls.builtin_display.insert(ty);
@@ -154,6 +159,10 @@ impl<'ast> Checker<'ast> {
             while let Some((ty, span)) = self.impls.pending_types.pop() {
                 self.ensure_impls(ty, scopes, 0, span)?;
             }
+            if let Some((ty, sup_id, mid, span)) = self.impls.super_bounds.pop() {
+                self.require_iface_impl(ty, sup_id, mid, scopes, 0, span)?;
+                continue;
+            }
             let Some((ty, bound, mid, env)) = self.impls.bounds.pop() else {
                 break;
             };
@@ -172,10 +181,10 @@ impl<'ast> Checker<'ast> {
         depth: usize,
         span: Span,
     ) -> Result<Vec<FuncSig>, CompileError> {
-        if iface == DISPLAY {
-            self.ensure_display_method(ty);
-        }
         self.ensure_impls(ty, scopes, depth, span)?;
+        if matches!(iface, DISPLAY | EQ | ORD | HASH) {
+            self.ensure_builtin_iface_impl(ty, iface, mid, scopes, depth, span)?;
+        }
         if let Some((owner, public, methods)) = self.impls.resolved.get(&(ty, iface))
             && (*public || *owner == mid)
         {
@@ -203,8 +212,11 @@ impl<'ast> Checker<'ast> {
         depth: usize,
         span: Span,
     ) -> Result<Option<FuncSig>, CompileError> {
-        let display_visible = matches!(scopes[mid.0].visible_types.get("Display"),
-            Some(Binding::Unique(Type::IfaceView(id, false))) if *id == DISPLAY);
+        let iface_visible = |iface: IfaceId, iname: &str| {
+            matches!(scopes[mid.0].visible_types.get(iname),
+                Some(Binding::Unique(Type::IfaceView(id, false))) if *id == iface)
+        };
+        let display_visible = iface_visible(DISPLAY, "Display");
         self.ensure_impls(ty, scopes, depth, span)?;
         let mut found: Option<&FuncSig> = None;
         for ((target, iface), (owner, public, methods)) in &self.impls.resolved {
@@ -212,6 +224,7 @@ impl<'ast> Checker<'ast> {
                 || (!*public && *owner != mid)
                 || (*iface == DISPLAY
                     && (!display_visible || self.impls.builtin_display.contains(&ty)))
+                || self.impls.builtin_ops.contains(&(*target, *iface))
             {
                 continue;
             }
@@ -244,6 +257,32 @@ impl<'ast> Checker<'ast> {
             self.ensure_display_method(ty);
             if self.impls.builtin_display.contains(&ty) {
                 return Ok(Some(self.impls.resolved[&(ty, DISPLAY)].2[0].clone()));
+            }
+        }
+        let has_custom = self.methods.contains_key(&(ty, name.to_string()))
+            || scopes[mid.0]
+                .visible_ext_methods
+                .contains_key(&(ty, name.to_string()));
+        if !is_static && !has_custom {
+            let cand = match name {
+                "eq" if arg_count == 2 && iface_visible(EQ, "Eq") => Some((EQ, 0)),
+                "ne" if arg_count == 2 && iface_visible(EQ, "Eq") => Some((EQ, 1)),
+                "cmp" if arg_count == 2 && iface_visible(ORD, "Ord") => Some((ORD, 0)),
+                "lt" if arg_count == 2 && iface_visible(ORD, "Ord") => Some((ORD, 1)),
+                "le" if arg_count == 2 && iface_visible(ORD, "Ord") => Some((ORD, 2)),
+                "gt" if arg_count == 2 && iface_visible(ORD, "Ord") => Some((ORD, 3)),
+                "ge" if arg_count == 2 && iface_visible(ORD, "Ord") => Some((ORD, 4)),
+                "hash" if arg_count == 1 && iface_visible(HASH, "Hash") => Some((HASH, 0)),
+                _ => None,
+            };
+            if let Some((bi, idx)) = cand {
+                self.ensure_builtin_iface_impl(ty, bi, mid, scopes, depth, span)?;
+                if self.impls.builtin_ops.contains(&(ty, bi))
+                    && let Some((owner, public, methods)) = self.impls.resolved.get(&(ty, bi))
+                    && (*public || *owner == mid)
+                {
+                    return Ok(Some(methods[idx].clone()));
+                }
             }
         }
         Ok(None)
@@ -402,6 +441,10 @@ impl<'ast> Checker<'ast> {
         let iface_name = self.types.ifaces[iface.0].name.clone();
         if iface == DISPLAY {
             self.ensure_display_method(ty);
+        } else if matches!(iface, EQ | ORD | HASH)
+            && (ty.is_numeric() || matches!(ty, Type::Bool | Type::String))
+        {
+            self.ensure_builtin_iface_impl(ty, iface, mid, scopes, depth, span)?;
         }
         if self.impls.resolved.contains_key(&(ty, iface)) {
             return Err(CompileError::new(
@@ -438,7 +481,7 @@ impl<'ast> Checker<'ast> {
         let mut signatures = Vec::new();
         for (index, requirement) in expected.iter().enumerate() {
             if !requirement.generics.is_empty() {
-                let decl = body
+                let explicit = body
                     .and_then(|ms| ms.iter().find(|m| m.name == requirement.name))
                     .or_else(|| match ty {
                         Type::Struct(id) if body.is_none() => {
@@ -455,104 +498,154 @@ impl<'ast> Checker<'ast> {
                                 .and_then(|d| d.methods.iter().find(|m| m.name == requirement.name))
                         }
                         _ => None,
-                    })
-                    .ok_or_else(|| {
-                        CompileError::new(
+                    });
+                if let Some(decl) = explicit {
+                    validate_generic_params(&decl.generics, &[], mid, scopes, self)?;
+                    let actual_shape = self.method_shape(
+                        decl.self_param,
+                        &decl.generics,
+                        &decl.params,
+                        &decl.return_type,
+                        mid,
+                        scopes,
+                        env,
+                    )?;
+                    let expected_shape = self.method_shape(
+                        requirement.self_param,
+                        &requirement.generics,
+                        &requirement.params,
+                        &requirement.return_type,
+                        iface_mod,
+                        scopes,
+                        &iface_env,
+                    )?;
+                    if actual_shape != expected_shape {
+                        return Err(CompileError::new(
                             span,
                             format!(
-                                "missing generic method '{}' required by interface '{iface_name}'",
+                                "signature mismatch for interface method '{iface_name}.{}'",
                                 requirement.name
                             ),
-                        )
-                    })?;
-                validate_generic_params(&decl.generics, &[], mid, scopes, self)?;
-                let actual_shape = self.method_shape(
-                    decl.self_param,
-                    &decl.generics,
-                    &decl.params,
-                    &decl.return_type,
-                    mid,
-                    scopes,
-                    env,
-                )?;
-                let expected_shape = self.method_shape(
-                    requirement.self_param,
-                    &requirement.generics,
-                    &requirement.params,
-                    &requirement.return_type,
-                    iface_mod,
-                    scopes,
-                    &iface_env,
-                )?;
-                if actual_shape != expected_shape {
+                        ));
+                    }
+                    self.impls.generic_methods.insert(
+                        (ty, iface, index),
+                        MethodTemplate {
+                            owner: mid,
+                            target: ty,
+                            iface,
+                            index,
+                            decl: PendingBodyKind::Func(decl),
+                            env: env.clone(),
+                        },
+                    );
+                } else if requirement.body.is_some() {
+                    self.impls.generic_methods.insert(
+                        (ty, iface, index),
+                        MethodTemplate {
+                            owner: iface_mod,
+                            target: ty,
+                            iface,
+                            index,
+                            decl: PendingBodyKind::IfaceDefault(requirement),
+                            env: iface_env.clone(),
+                        },
+                    );
+                } else {
                     return Err(CompileError::new(
                         span,
                         format!(
-                            "signature mismatch for interface method '{iface_name}.{}'",
+                            "missing generic method '{}' required by interface '{iface_name}'",
                             requirement.name
                         ),
                     ));
                 }
-                self.impls.generic_methods.insert(
-                    (ty, iface, index),
-                    MethodTemplate {
-                        owner: mid,
-                        target: ty,
-                        iface,
-                        index,
-                        decl,
-                        env: env.clone(),
-                    },
-                );
                 continue;
             }
             let required = self.iface_method_signature(iface, ty, index, scopes, depth + 1)?;
+            let synthesize_default = |this: &mut Self| -> Result<FuncSig, CompileError> {
+                let recv = sanitize_symbol(&this.types.type_name(ty));
+                let sig = this.register_method_sig_parts(
+                    iface_mod,
+                    scopes,
+                    ty,
+                    &recv,
+                    &required.name,
+                    true,
+                    requirement.self_param,
+                    &requirement.params,
+                    &requirement.return_type,
+                    "__impl",
+                    &iface_env,
+                    depth + 1,
+                )?;
+                this.mono_worklist.push_back(PendingMonoBody {
+                    mod_id: iface_mod,
+                    id: sig.id,
+                    sig: sig.clone(),
+                    kind: PendingBodyKind::IfaceDefault(requirement),
+                    subst: iface_env.clone(),
+                    mono_depth: depth + 1,
+                });
+                Ok(sig)
+            };
 
             let sig = if let Some(methods) = body {
-                let m = methods
-                    .iter()
-                    .find(|m| m.name == required.name)
-                    .ok_or_else(|| {
-                        CompileError::new(
-                            span,
+                if let Some(m) = methods.iter().find(|m| m.name == required.name) {
+                    if !m.generics.is_empty() {
+                        return Err(CompileError::new(
+                            m.span,
                             format!(
-                                "missing method '{}' required by interface '{iface_name}'",
-                                required.name
+                                "unexpected generic parameters on interface method '{}'",
+                                m.name
                             ),
-                        )
-                    })?;
-                if !m.generics.is_empty() {
+                        ));
+                    }
+                    let recv = sanitize_symbol(&self.types.type_name(ty));
+                    let sig = self.register_method_sig(
+                        mid,
+                        scopes,
+                        ty,
+                        &recv,
+                        m,
+                        "__impl",
+                        env,
+                        depth + 1,
+                    )?;
+                    self.mono_worklist.push_back(PendingMonoBody {
+                        mod_id: mid,
+                        id: sig.id,
+                        sig: sig.clone(),
+                        kind: PendingBodyKind::Func(m),
+                        subst: env.clone(),
+                        mono_depth: depth + 1,
+                    });
+                    sig
+                } else if requirement.body.is_some() {
+                    synthesize_default(self)?
+                } else {
                     return Err(CompileError::new(
-                        m.span,
+                        span,
                         format!(
-                            "unexpected generic parameters on interface method '{}'",
-                            m.name
+                            "missing method '{}' required by interface '{iface_name}'",
+                            required.name
                         ),
                     ));
                 }
-                let recv = sanitize_symbol(&self.types.type_name(ty));
-                let sig =
-                    self.register_method_sig(mid, scopes, ty, &recv, m, "__impl", env, depth + 1)?;
-                self.mono_worklist.push_back(PendingMonoBody {
-                    mod_id: mid,
-                    id: sig.id,
-                    sig: sig.clone(),
-                    decl: m,
-                    subst: env.clone(),
-                    mono_depth: depth + 1,
-                });
-                sig
-            } else {
+            } else if let Some(sig) =
                 self.attached_method(ty, &required.name, mid, scopes, depth + 1, span)?
-                    .ok_or_else(|| {
-                        CompileError::new(
-                            span,
-                            format!(
-                                "missing method '{}' required by interface '{iface_name}'",
-                                required.name
-                            ),
-                        )
-                    })?
+            {
+                sig
+            } else if requirement.body.is_some() {
+                synthesize_default(self)?
+            } else {
+                return Err(CompileError::new(
+                    span,
+                    format!(
+                        "missing method '{}' required by interface '{iface_name}'",
+                        required.name
+                    ),
+                ));
             };
             if matches!(ty, Type::Struct(id) if self.types.structs[id.0].drop_fn == Some(sig.id.0))
             {
@@ -589,6 +682,15 @@ impl<'ast> Checker<'ast> {
         self.impls
             .resolved
             .insert((ty, iface), (mid, public, signatures));
+        if iface == ORD {
+            self.impls.super_bounds.push((ty, EQ, mid, span));
+        } else {
+            for sup in &iface_decl.supers {
+                self.impls
+                    .bounds
+                    .push((ty, sup.clone(), iface_mod, iface_env.clone()));
+            }
+        }
         Ok(())
     }
 }

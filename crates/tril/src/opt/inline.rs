@@ -21,7 +21,10 @@ fn callee_uses_valid_roots(callee: &MirFunc, types: &TypeRegistry) -> bool {
         for stmt in &bb.stmts {
             if matches!(
                 stmt,
-                MirStmt::Call { .. } | MirStmt::IfaceCall { .. } | MirStmt::AsmBlock { .. }
+                MirStmt::Call { .. }
+                    | MirStmt::IfaceCall { .. }
+                    | MirStmt::ClosureCall { .. }
+                    | MirStmt::AsmBlock { .. }
             ) {
                 return false;
             }
@@ -139,6 +142,7 @@ fn remap_inlined_stmt(
         | MirStmt::ConstFloat { dst, .. }
         | MirStmt::ZeroRange { dst, .. }
         | MirStmt::VtableAddr { dst, .. }
+        | MirStmt::FuncAddr { dst, .. }
         | MirStmt::VecFillConstInt { dst, .. }
         | MirStmt::VecFillConstTrit { dst, .. }
         | MirStmt::VecFillConstBool { dst, .. } => rp(dst),
@@ -255,6 +259,12 @@ fn remap_inlined_stmt(
             sys_buf,
             addr,
             len_trits,
+        }
+        | MirStmt::StderrWriteAndTrap {
+            sys_buf,
+            data_addr: addr,
+            len: len_trits,
+            ..
         } => {
             rp(sys_buf);
             rp(addr);
@@ -264,7 +274,10 @@ fn remap_inlined_stmt(
             *lid = local_remap[lid.0];
         }
         MirStmt::SourceLine(_) => {}
-        MirStmt::AsmBlock { .. } | MirStmt::IfaceCall { .. } | MirStmt::Call { .. } => {
+        MirStmt::AsmBlock { .. }
+        | MirStmt::IfaceCall { .. }
+        | MirStmt::ClosureCall { .. }
+        | MirStmt::Call { .. } => {
             unreachable!("validated leaf callee without calls or asm")
         }
     }

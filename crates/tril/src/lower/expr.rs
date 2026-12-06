@@ -3,6 +3,7 @@
 use super::*;
 
 mod composites;
+mod diag;
 mod ops_calls;
 
 impl<'a> LowerCtx<'a> {
@@ -121,8 +122,116 @@ impl<'a> LowerCtx<'a> {
                 out
             }
             TypedExprKind::StringOp { op, args } => self.lower_string_op(*op, args, dst, expr.ty),
+            TypedExprKind::RawHash(inner) => self.lower_raw_hash(inner, dst),
+            TypedExprKind::Panic { .. }
+            | TypedExprKind::Assert { .. }
+            | TypedExprKind::AssertEq(_) => self.lower_diag_expr(expr, dst),
             TypedExprKind::ListOp { op, list_id, args } => {
                 self.lower_list_op(*op, *list_id, args, dst, expr.ty)
+            }
+            TypedExprKind::RangeOp {
+                op,
+                inclusive,
+                args,
+            } => {
+                let r_p = self.lower_expr(&args[0], None);
+                if self.terminated {
+                    return self.alloc_dst(dst, expr.ty);
+                }
+                let start = r_p.project(0, Type::I27);
+                let end = r_p.project(27, Type::I27);
+                let out = self.alloc_dst(dst, expr.ty);
+                match op {
+                    RangeOp::Contains => {
+                        let x_p = self.lower_expr(&args[1], None);
+                        if self.terminated {
+                            return out;
+                        }
+                        let ge = self.binary(BinaryOp::Ge, x_p, start, Type::Bool);
+                        let check_upper = self.new_block();
+                        let fail_bb = self.new_block();
+                        let done_bb = self.new_block();
+                        self.set_term(MirTerm::BranchBool {
+                            cond: ge,
+                            true_bb: check_upper,
+                            false_bb: fail_bb,
+                        });
+                        self.switch_to(fail_bb);
+                        self.emit(MirStmt::ConstBool {
+                            dst: out,
+                            value: false,
+                        });
+                        self.set_term(MirTerm::Goto(done_bb));
+                        self.switch_to(check_upper);
+                        let upper = self.binary(
+                            if *inclusive {
+                                BinaryOp::Le
+                            } else {
+                                BinaryOp::Lt
+                            },
+                            x_p,
+                            end,
+                            Type::Bool,
+                        );
+                        self.emit(MirStmt::Copy {
+                            dst: out,
+                            src: upper,
+                        });
+                        self.set_term(MirTerm::Goto(done_bb));
+                        self.switch_to(done_bb);
+                        out
+                    }
+                    RangeOp::IsEmpty => {
+                        let cmp_op = if *inclusive {
+                            BinaryOp::Gt
+                        } else {
+                            BinaryOp::Ge
+                        };
+                        let empty = self.binary(cmp_op, start, end, Type::Bool);
+                        self.emit(MirStmt::Copy {
+                            dst: out,
+                            src: empty,
+                        });
+                        out
+                    }
+                    RangeOp::Len => {
+                        let cmp_op = if *inclusive {
+                            BinaryOp::Gt
+                        } else {
+                            BinaryOp::Ge
+                        };
+                        let empty = self.binary(cmp_op, start, end, Type::Bool);
+                        let empty_bb = self.new_block();
+                        let non_empty_bb = self.new_block();
+                        let join_bb = self.new_block();
+                        self.set_term(MirTerm::BranchBool {
+                            cond: empty,
+                            true_bb: empty_bb,
+                            false_bb: non_empty_bb,
+                        });
+                        self.switch_to(empty_bb);
+                        self.emit(MirStmt::ConstInt { dst: out, value: 0 });
+                        self.set_term(MirTerm::Goto(join_bb));
+                        self.switch_to(non_empty_bb);
+                        let diff = self.binary(BinaryOp::Sub, end, start, Type::I27);
+                        if *inclusive {
+                            let one = self.word(1);
+                            let plus1 = self.binary(BinaryOp::Add, diff, one, Type::I27);
+                            self.emit(MirStmt::Copy {
+                                dst: out,
+                                src: plus1,
+                            });
+                        } else {
+                            self.emit(MirStmt::Copy {
+                                dst: out,
+                                src: diff,
+                            });
+                        }
+                        self.set_term(MirTerm::Goto(join_bb));
+                        self.switch_to(join_bb);
+                        out
+                    }
+                }
             }
             TypedExprKind::MakeSlice { elems, slice_id } => {
                 let out = self.alloc_dst(dst, expr.ty);
@@ -477,6 +586,8 @@ impl<'a> LowerCtx<'a> {
             | TypedExprKind::Cast { .. }
             | TypedExprKind::MakeIfaceView { .. }
             | TypedExprKind::IfaceCall { .. }
+            | TypedExprKind::MakeClosure { .. }
+            | TypedExprKind::ClosureCall { .. }
             | TypedExprKind::Call { .. } => self.lower_ops_call_expr(expr, dst),
             TypedExprKind::IfExpr {
                 cond,

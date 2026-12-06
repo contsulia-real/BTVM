@@ -116,14 +116,20 @@ pub(in crate::lower) fn pack_temp_slots(
                 sys_buf,
                 addr,
                 len_trits,
+            }
+            | MirStmt::StderrWriteAndTrap {
+                sys_buf,
+                data_addr: addr,
+                len: len_trits,
+                ..
             } => {
                 add_read(*addr, &mut uses);
                 add_read(*len_trits, &mut uses);
                 add_write(*sys_buf, false, &mut uses, &mut defs);
             }
-            MirStmt::ConstString { dst, .. } | MirStmt::VtableAddr { dst, .. } => {
-                add_write(*dst, false, &mut uses, &mut defs)
-            }
+            MirStmt::ConstString { dst, .. }
+            | MirStmt::VtableAddr { dst, .. }
+            | MirStmt::FuncAddr { dst, .. } => add_write(*dst, false, &mut uses, &mut defs),
             MirStmt::DynamicIndexAddr {
                 dst_ptr,
                 data_addr,
@@ -211,6 +217,12 @@ pub(in crate::lower) fn pack_temp_slots(
             MirStmt::IfaceCall {
                 dst,
                 receiver,
+                args,
+                ..
+            }
+            | MirStmt::ClosureCall {
+                dst,
+                callee: receiver,
                 args,
                 ..
             } => {

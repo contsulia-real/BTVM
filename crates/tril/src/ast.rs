@@ -16,6 +16,16 @@ pub enum TopItem {
     Enum(EnumDecl),
     Interface(InterfaceDecl),
     Extend(ExtendDecl),
+    TypeAlias(TypeAliasDecl),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypeAliasDecl {
+    pub is_pub: bool,
+    pub name: String,
+    pub generics: Vec<GenericParam>,
+    pub target: TypeRef,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,7 +56,7 @@ pub enum Mutability {
     Var,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ParamMode {
     Val,
     Var,
@@ -80,17 +90,41 @@ pub enum TypeArg {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FuncTypeRef {
+    pub params: Vec<(ParamMode, TypeRef)>,
+    pub ret: TypeRef,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TypeRef {
     pub is_var: bool,
     pub path: Vec<String>,
     pub generics: Vec<TypeArg>,
     pub nullable: bool,
     pub span: Span,
+    pub tuple_elems: Option<Vec<TypeRef>>,
+    pub func_sig: Option<Box<FuncTypeRef>>,
 }
 
 impl TypeRef {
+    pub fn named(path: Vec<String>, generics: Vec<TypeArg>, span: Span) -> Self {
+        Self {
+            is_var: false,
+            path,
+            generics,
+            nullable: false,
+            span,
+            tuple_elems: None,
+            func_sig: None,
+        }
+    }
+
+    pub fn simple(name: impl Into<String>, span: Span) -> Self {
+        Self::named(vec![name.into()], Vec::new(), span)
+    }
+
     pub fn single_name(&self) -> Option<&str> {
-        if self.path.len() == 1 {
+        if self.tuple_elems.is_none() && self.func_sig.is_none() && self.path.len() == 1 {
             Some(self.path[0].as_str())
         } else {
             None
@@ -186,6 +220,7 @@ pub struct InterfaceMethodSig {
     pub self_param: Option<SelfParam>,
     pub params: Vec<Param>,
     pub return_type: TypeRef,
+    pub body: Option<Block>,
     pub span: Span,
 }
 
@@ -194,6 +229,7 @@ pub struct InterfaceDecl {
     pub is_pub: bool,
     pub name: String,
     pub generics: Vec<GenericParam>,
+    pub supers: Vec<TypeRef>,
     pub methods: Vec<InterfaceMethodSig>,
     pub span: Span,
 }
@@ -244,7 +280,7 @@ pub enum AssignOp {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AssignStep {
     Field(String, Span),
-    Index(Expr, Span),
+    Index(Box<Expr>, Span),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -265,11 +301,18 @@ pub enum Stmt {
     For {
         is_var: bool,
         var_name: String,
+        tuple_names: Vec<Option<String>>,
         iter: Expr,
         body: Block,
         span: Span,
     },
     Binding(BindingStmt),
+    TupleDestruct {
+        mutability: Mutability,
+        names: Vec<Option<String>>,
+        init: Expr,
+        span: Span,
+    },
     LocalFunc(FuncDecl),
     Assign {
         target: AssignTarget,
@@ -419,6 +462,20 @@ pub enum StringInterpPart {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClosureParam {
+    pub mode: ParamMode,
+    pub name: String,
+    pub ty: Option<TypeRef>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClosureBody {
+    Expr(Box<Expr>),
+    Block(Block),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExprKind {
     Spread(Box<Expr>),
     Try(Box<Expr>),
@@ -445,6 +502,12 @@ pub enum ExprKind {
     Move(Box<Expr>),
     UnsafeBlock(Block),
     VecLit(Vec<Expr>),
+    TupleLit(Vec<Expr>),
+    Range {
+        start: Box<Expr>,
+        end: Box<Expr>,
+        inclusive: bool,
+    },
     VecRepeat {
         value: Box<Expr>,
         len: ConstLenExpr,
@@ -498,4 +561,9 @@ pub enum ExprKind {
         else_block: Block,
     },
     Match(Box<MatchNode>),
+    Closure {
+        params: Vec<ClosureParam>,
+        return_type: Option<TypeRef>,
+        body: ClosureBody,
+    },
 }

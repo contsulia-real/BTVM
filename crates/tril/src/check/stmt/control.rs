@@ -75,11 +75,13 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
             Stmt::For {
                 is_var,
                 var_name,
+                tuple_names,
                 iter,
                 body,
                 span,
             } => {
                 let iter_typed = self.check_expr(iter, None)?;
+                let is_range = self.checker.types.is_range_type(iter_typed.ty).is_some();
                 let elem_ty = match iter_typed.ty {
                     Type::Vec(vid) => self.checker.types.vecs[vid.0].elem,
                     Type::List(lid) => self.checker.types.lists[lid.0].elem,
@@ -92,20 +94,25 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         }
                         self.checker.types.slice_def(id).readonly_elem()
                     }
+                    _ if is_range => Type::I27,
                     _ => {
                         return Err(CompileError::new(
                             iter.span,
                             format!(
-                                "`for` expects a `vec<T, N>` or `list<T>`, found `{}`",
+                                "`for` expects a `vec<T, N>`, `list<T>`, `Range`, or `RangeInclusive`, found `{}`",
                                 self.checker.types.type_name(iter_typed.ty)
                             ),
                         ));
                     }
                 };
-                if *is_var {
+                if *is_var && !is_range {
                     self.validate_mutable_lvalue_from_typed(&iter_typed)?;
                 }
-                let lock_path = self.extract_path_from_typed_expr(&iter_typed);
+                let lock_path = if is_range {
+                    None
+                } else {
+                    self.extract_path_from_typed_expr(&iter_typed)
+                };
                 if let Some(ref p) = lock_path {
                     if *is_var {
                         self.check_exclusive_borrow(p, *span, "mutably iterate over")?;
@@ -113,7 +120,63 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                         self.check_shared_borrow(p, *span)?;
                     }
                 }
-                if self.name_in_current_scope(var_name) {
+                let base_locals = self.locals.len();
+                let mut tuple_entries: Vec<(u32, String, VarId, Type)> = Vec::new();
+                if !tuple_names.is_empty() {
+                    let Type::Struct(sid) = elem_ty else {
+                        return Err(CompileError::new(
+                            *span,
+                            format!(
+                                "cannot destructure non-tuple loop element `{}`",
+                                self.checker.types.type_name(elem_ty)
+                            ),
+                        ));
+                    };
+                    if !self.checker.types.structs[sid.0].is_tuple {
+                        return Err(CompileError::new(
+                            *span,
+                            format!(
+                                "cannot destructure non-tuple loop element `{}`",
+                                self.checker.types.type_name(elem_ty)
+                            ),
+                        ));
+                    }
+                    let fields = self.checker.types.structs[sid.0].fields.clone();
+                    if fields.len() != tuple_names.len() {
+                        return Err(CompileError::new(
+                            *span,
+                            format!(
+                                "tuple pattern in `for` expects {} element(s), found {}",
+                                fields.len(),
+                                tuple_names.len()
+                            ),
+                        ));
+                    }
+                    let mut seen = HashSet::new();
+                    for (idx, name_opt) in tuple_names.iter().enumerate() {
+                        if let Some(bname) = name_opt {
+                            if !seen.insert(bname.as_str()) {
+                                return Err(CompileError::new(
+                                    *span,
+                                    format!("duplicate tuple pattern binding '{bname}'"),
+                                ));
+                            }
+                            if self.name_in_current_scope(bname) {
+                                return Err(CompileError::new(
+                                    *span,
+                                    format!("duplicate loop variable '{bname}'"),
+                                ));
+                            }
+                            let fdef = &fields[idx];
+                            tuple_entries.push((
+                                fdef.offset_trits,
+                                bname.clone(),
+                                VarId(0),
+                                fdef.ty,
+                            ));
+                        }
+                    }
+                } else if self.name_in_current_scope(var_name) {
                     return Err(CompileError::new(
                         *span,
                         format!("duplicate loop variable '{var_name}'"),
@@ -121,14 +184,19 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 }
 
                 let var_id = VarId(self.locals.len());
+                let loop_var_name = if tuple_names.is_empty() {
+                    var_name.clone()
+                } else {
+                    format!("__for_tup_{}", var_id.0)
+                };
                 self.locals.push(TypedVar {
                     id: var_id,
-                    name: var_name.clone(),
+                    name: loop_var_name.clone(),
                     ty: elem_ty,
                     is_var: *is_var,
-                    is_param: true,
+                    is_param: !is_range,
                     is_move_param: false,
-                    is_borrowed_ptr: true,
+                    is_borrowed_ptr: !is_range,
                 });
 
                 self.expr_borrows
@@ -137,35 +205,85 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 self.var_decl_spans.insert(var_id, *span);
                 let mut entry_init = self.init.clone();
                 let entry_reach = self.reachable;
-                let saved_locals = self.locals.len();
-                entry_init.retain_below(saved_locals);
                 if self.checker.types.contains_iface_view(elem_ty) {
                     let origins = self.expr_origins(&iter_typed);
                     Rc::make_mut(&mut entry_init.borrows)
                         .var_borrows
-                        .insert((var_id, false).into(), origins);
+                        .insert((var_id, false).into(), origins.clone());
                 }
+                for (_, bname, slot_id, fty) in &mut tuple_entries {
+                    let bvid = VarId(self.locals.len());
+                    *slot_id = bvid;
+                    self.locals.push(TypedVar {
+                        id: bvid,
+                        name: bname.clone(),
+                        ty: *fty,
+                        is_var: *is_var,
+                        is_param: true,
+                        is_move_param: false,
+                        is_borrowed_ptr: true,
+                    });
+                    self.expr_borrows
+                        .var_scope_depth
+                        .insert(bvid, self.local_scopes.len() + 1);
+                    self.var_decl_spans.insert(bvid, *span);
+                    if self.checker.types.contains_iface_view(*fty) {
+                        let origins = self.expr_origins(&iter_typed);
+                        Rc::make_mut(&mut entry_init.borrows)
+                            .var_borrows
+                            .insert((bvid, false).into(), origins);
+                    }
+                    if *is_var && let Some(path) = &lock_path {
+                        self.expr_borrows.iter_sources.insert(bvid, path.root);
+                    }
+                }
+                let saved_locals = self.locals.len();
+                entry_init.retain_below(saved_locals);
                 let mut header_init = entry_init.clone();
                 header_init.mark_init(var_id);
+                for &(_, _, bvid, _) in &tuple_entries {
+                    header_init.mark_init(bvid);
+                }
 
                 let mut typed_body = None;
                 let mut final_breaks = Vec::new();
                 if *is_var && let Some(path) = &lock_path {
                     self.expr_borrows.iter_sources.insert(var_id, path.root);
                 }
+                let tuple_bindings: Vec<(u32, VarId)> = tuple_entries
+                    .iter()
+                    .map(|&(off, _, bvid, _)| (off, bvid))
+                    .collect();
                 self.with_borrow_guard(lock_path, *is_var, "for loop", *span, |this| {
                     this.local_scopes.push(HashMap::new());
-                    this.local_scopes.last_mut().unwrap().insert(
-                        var_name.clone(),
-                        VarEntry {
-                            id: var_id,
-                            ty: elem_ty,
-                            is_var: *is_var,
-                            is_global: false,
-                            is_move_param: false,
-                            decl_span: *span,
-                        },
-                    );
+                    let scope_map = this.local_scopes.last_mut().unwrap();
+                    if tuple_entries.is_empty() {
+                        scope_map.insert(
+                            loop_var_name.clone(),
+                            VarEntry {
+                                id: var_id,
+                                ty: elem_ty,
+                                is_var: *is_var,
+                                is_global: false,
+                                is_move_param: false,
+                                decl_span: *span,
+                            },
+                        );
+                    } else {
+                        for &(_, ref bname, bvid, fty) in &tuple_entries {
+                            scope_map.insert(
+                                bname.clone(),
+                                VarEntry {
+                                    id: bvid,
+                                    ty: fty,
+                                    is_var: *is_var,
+                                    is_global: false,
+                                    is_move_param: false,
+                                    decl_span: *span,
+                                },
+                            );
+                        }
+                    }
 
                     let res: Result<(), CompileError> = (|| loop {
                         this.locals.truncate(saved_locals);
@@ -190,6 +308,9 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                             all.extend(back_edges);
                             let mut next_header = InitState::join_all(&all);
                             next_header.mark_init(var_id);
+                            for &(_, _, bvid, _) in &tuple_entries {
+                                next_header.mark_init(bvid);
+                            }
                             if next_header != header_init {
                                 header_init = next_header;
                                 continue;
@@ -205,15 +326,18 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     res
                 })?;
                 self.expr_borrows.iter_sources.remove(&var_id);
+                for &(_, _, bvid, _) in &tuple_entries {
+                    self.expr_borrows.iter_sources.remove(&bvid);
+                }
 
                 let mut exit_states = Vec::new();
                 if entry_reach {
                     let mut s = header_init;
-                    s.retain_below(saved_locals - 1);
+                    s.retain_below(base_locals);
                     exit_states.push(s);
                 }
                 for mut brk in final_breaks {
-                    brk.retain_below(saved_locals - 1);
+                    brk.retain_below(base_locals);
                     exit_states.push(brk);
                 }
                 if exit_states.is_empty() {
@@ -226,6 +350,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                     var_id,
                     is_var: *is_var,
                     iter: iter_typed,
+                    tuple_bindings,
                     body: typed_body.expect("loop body"),
                 }])
             }
@@ -373,6 +498,9 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
             Stmt::Return { value, span } => {
                 let ret_val = match (self.return_type, value) {
                     (Type::Unit, None) => None,
+                    (Type::Unit, Some(e)) if matches!(&e.kind, ExprKind::TupleLit(es) if es.is_empty()) => {
+                        None
+                    }
                     (Type::Unit, Some(_)) => {
                         return Err(CompileError::new(
                             *span,

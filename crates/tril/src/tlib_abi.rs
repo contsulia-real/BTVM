@@ -104,6 +104,7 @@ fn hash_type(h: &mut AbiHasher, types: &TypeRegistry, ty: Type, visiting: &mut V
             visiting.push(ty);
             let s = &types.structs[sid.0];
             h.write_u8(14);
+            h.write_bool(s.is_tuple);
             h.write_str(&s.name);
             h.write_u64(u64::from(s.width_trits));
             h.write_u64(s.fields.len() as u64);
@@ -168,6 +169,23 @@ fn hash_type(h: &mut AbiHasher, types: &TypeRegistry, ty: Type, visiting: &mut V
                 }
                 hash_type(h, types, m.return_type, visiting);
             }
+            visiting.pop();
+        }
+        Type::Func(fid, is_var) => {
+            visiting.push(ty);
+            let fdef = types.func_type_def(fid);
+            h.write_u8(17);
+            h.write_bool(is_var);
+            h.write_u64(fdef.params.len() as u64);
+            for &(pm, pty) in &fdef.params {
+                h.write_u8(match pm {
+                    ParamMode::Val => 0,
+                    ParamMode::Var => 1,
+                    ParamMode::Move => 2,
+                });
+                hash_type(h, types, pty, visiting);
+            }
+            hash_type(h, types, fdef.return_type, visiting);
             visiting.pop();
         }
     }

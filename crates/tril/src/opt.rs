@@ -254,9 +254,11 @@ fn stmt_may_trap_or_call(stmt: &MirStmt) -> bool {
         stmt,
         MirStmt::Call { .. }
             | MirStmt::IfaceCall { .. }
+            | MirStmt::ClosureCall { .. }
             | MirStmt::CopyDynamic { .. }
             | MirStmt::SysMemMap { .. }
             | MirStmt::SysMemUnmap { .. }
+            | MirStmt::StderrWriteAndTrap { .. }
             | MirStmt::BoundsCheck { .. }
             | MirStmt::DynamicBoundsCheck { .. }
             | MirStmt::Binary {
@@ -291,6 +293,7 @@ fn visit_stmt_places(stmt: &MirStmt, mut visit: impl FnMut(Place, bool)) {
         | MirStmt::ConstFloat { dst, .. }
         | MirStmt::ZeroRange { dst, .. }
         | MirStmt::VtableAddr { dst, .. }
+        | MirStmt::FuncAddr { dst, .. }
         | MirStmt::VecFillConstInt { dst, .. }
         | MirStmt::VecFillConstTrit { dst, .. }
         | MirStmt::VecFillConstBool { dst, .. } => visit(*dst, true),
@@ -407,6 +410,12 @@ fn visit_stmt_places(stmt: &MirStmt, mut visit: impl FnMut(Place, bool)) {
             sys_buf,
             addr,
             len_trits,
+        }
+        | MirStmt::StderrWriteAndTrap {
+            sys_buf,
+            data_addr: addr,
+            len: len_trits,
+            ..
         } => {
             visit(*addr, false);
             visit(*len_trits, false);
@@ -428,6 +437,12 @@ fn visit_stmt_places(stmt: &MirStmt, mut visit: impl FnMut(Place, bool)) {
         MirStmt::IfaceCall {
             dst,
             receiver,
+            args,
+            ..
+        }
+        | MirStmt::ClosureCall {
+            dst,
+            callee: receiver,
             args,
             ..
         } => {

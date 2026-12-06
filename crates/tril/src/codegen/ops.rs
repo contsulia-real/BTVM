@@ -312,6 +312,74 @@ impl<'a> Emitter<'a> {
                 let label = &self.mir.vtables[vtable_id.0].label;
                 writeln!(self.code, "    FILL.27 {d}, {label}, 1").unwrap();
             }
+            MirStmt::FuncAddr {
+                dst,
+                func: target_fn,
+            } => {
+                let d = self.resolve_place_addr(func, *dst, 0, 0);
+                let label = self.func_label(*target_fn);
+                writeln!(self.code, "    FILL.27 {d}, {label}, 1").unwrap();
+            }
+            MirStmt::ClosureCall {
+                dst,
+                callee,
+                func_ty,
+                args,
+            } => {
+                let layout = compute_func_call_layout(&self.mir.types, *func_ty);
+                let child_fp_neg = frame_locals + layout.total_io_size;
+                let first_probe = probed_to + GUARD_TRITS;
+                if child_fp_neg >= first_probe {
+                    self.emit_stack_probe_range(first_probe, child_fp_neg);
+                }
+                writeln!(self.code, "    GETFP {}", fp_offset(-(child_fp_neg - 27))).unwrap();
+                if layout.has_sret {
+                    let sret_dst = dst.expect("composite closure call requires sret destination");
+                    let slot_addr = fp_offset(-(child_fp_neg - 54));
+                    self.emit_addr_of(func, &slot_addr, sret_dst);
+                }
+                let fn_ptr = self.resolve_place_addr(func, *callee, 27, 0);
+                let target_slot = fp_offset(-(child_fp_neg - layout.target_offset));
+                writeln!(self.code, "    COPY {target_slot}, {fn_ptr}, 27").unwrap();
+
+                let env_ptr = self.resolve_place_addr(func, *callee, 0, 0);
+                let env_slot = fp_offset(-(child_fp_neg - layout.self_fp_offset));
+                writeln!(self.code, "    COPY {env_slot}, {env_ptr}, 27").unwrap();
+
+                for (arg, param) in args.iter().zip(&layout.params) {
+                    let d_slot = fp_offset(-(child_fp_neg - param.fp_offset));
+                    match arg {
+                        CallArg::ByValue(arg_place) => {
+                            let w = self.mir.types.width_trits(param.ty);
+                            if w > 0 {
+                                let s = self.resolve_place_addr(func, *arg_place, 0, 0);
+                                writeln!(self.code, "    COPY {d_slot}, {s}, {w}").unwrap();
+                            }
+                        }
+                        CallArg::ByAddr(arg_place) => {
+                            self.emit_addr_of(func, &d_slot, *arg_place);
+                        }
+                    }
+                }
+                writeln!(self.code, "    SETFP {}", fp_offset(-child_fp_neg)).unwrap();
+                writeln!(
+                    self.code,
+                    "    JAL [FP+0], {}",
+                    fp_offset(layout.target_offset)
+                )
+                .unwrap();
+                writeln!(self.code, "    SETFP [[FP+27]]").unwrap();
+                if !layout.has_sret
+                    && let Some(d_place) = dst
+                {
+                    let w = self.mir.types.width_trits(layout.return_type);
+                    if w > 0 {
+                        let d = self.resolve_place_addr(func, *d_place, 0, 0);
+                        let s = fp_offset(-(child_fp_neg - 54));
+                        writeln!(self.code, "    COPY {d}, {s}, {w}").unwrap();
+                    }
+                }
+            }
             MirStmt::IfaceCall {
                 dst,
                 receiver,

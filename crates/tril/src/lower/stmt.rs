@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod loops;
+
 fn typed_stmt_line(stmt: &TypedStmt) -> u32 {
     let line = match stmt {
         TypedStmt::Assign { value, .. }
@@ -10,6 +12,7 @@ fn typed_stmt_line(stmt: &TypedStmt) -> u32 {
         | TypedStmt::Return { value: Some(value) } => value.span.line,
         TypedStmt::If { cond, .. } | TypedStmt::While { cond, .. } => cond.span.line,
         TypedStmt::For { iter, .. } => iter.span.line,
+        TypedStmt::TupleDestruct { init, .. } => init.span.line,
         TypedStmt::Match { scrutinee, .. } => scrutinee.span.line,
         TypedStmt::Unsafe(_)
         | TypedStmt::Asm { .. }
@@ -286,88 +289,16 @@ impl<'a> LowerCtx<'a> {
                 self.switch_to(exit_bb);
             }
             TypedStmt::For {
-                var_id, iter, body, ..
+                var_id,
+                iter,
+                tuple_bindings,
+                body,
+                ..
             } => {
-                self.push_temp_scope();
-                let iter_p = self.lower_expr(iter, None);
-                if self.terminated {
-                    self.pop_and_drop_cleanup_frame();
-                    return;
-                }
-                if let PlaceRoot::Local(lid) = iter_p.root
-                    && self.temp_locals.contains(&lid)
-                {
-                    self.addr_taken_temps.insert(lid);
-                }
-                let one = self.word(1);
-                let idx_p = self.word(0);
-                let (len_p, stride) = match iter.ty {
-                    Type::Vec(vid) => {
-                        let def = self.types.vec_def(vid);
-                        (self.word(i64::from(def.len)), def.elem_width_trits)
-                    }
-                    Type::List(lid) => (
-                        iter_p.project(27, Type::I27),
-                        self.types.lists[lid.0].elem_width_trits,
-                    ),
-                    Type::Slice(sid) => (
-                        iter_p.project(27, Type::I27),
-                        self.types.slice_def(sid).elem_width_trits,
-                    ),
-                    _ => unreachable!("checked for iterator"),
-                };
-                let ptr_lid = self.borrowed_ptr_locals[var_id];
-                let ptr_place = Place::local(ptr_lid, Type::I27);
-
-                let cond_bb = self.new_block();
-                let body_bb = self.new_block();
-                let step_bb = self.new_block();
-                let exit_bb = self.new_block();
-                self.set_term(MirTerm::Goto(cond_bb));
-
-                self.switch_to(cond_bb);
-                let cond_p = self.binary(BinaryOp::Lt, idx_p, len_p, Type::Bool);
-                self.set_term(MirTerm::BranchBool {
-                    cond: cond_p,
-                    true_bb: body_bb,
-                    false_bb: exit_bb,
-                });
-
-                self.switch_to(body_bb);
-                if matches!(iter.ty, Type::Vec(_)) {
-                    self.emit(MirStmt::IndexAddr {
-                        dst_ptr: ptr_place,
-                        base: iter_p,
-                        index: idx_p,
-                        stride_trits: stride,
-                    });
-                } else {
-                    self.emit(MirStmt::DynamicIndexAddr {
-                        dst_ptr: ptr_place,
-                        data_addr: iter_p.project(0, Type::I27),
-                        index: idx_p,
-                        stride_trits: stride,
-                    });
-                }
-                let loop_depth = self.cleanup_stack.len();
-                self.loop_stack.push((step_bb, exit_bb, loop_depth));
-                self.lower_block(body);
-                if !self.terminated {
-                    self.set_term(MirTerm::Goto(step_bb));
-                }
-                self.loop_stack.pop();
-
-                self.switch_to(step_bb);
-                self.emit(MirStmt::Binary {
-                    dst: idx_p,
-                    op: BinaryOp::Add,
-                    lhs: idx_p,
-                    rhs: one,
-                });
-                self.set_term(MirTerm::Goto(cond_bb));
-
-                self.switch_to(exit_bb);
-                self.pop_and_drop_cleanup_frame();
+                self.lower_for_stmt(*var_id, iter, tuple_bindings, body);
+            }
+            TypedStmt::TupleDestruct { init, bindings } => {
+                self.lower_tuple_destruct(init, bindings);
             }
             TypedStmt::Break => {
                 let &(_, break_bb, depth) = self.loop_stack.last().expect("checked loop");

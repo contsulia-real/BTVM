@@ -1,72 +1,14 @@
 use super::*;
 use crate::types::{IfaceDef, IfaceMethodDef};
 
+mod builtins;
+pub(super) use builtins::*;
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct GenericIfaceId(pub(super) usize);
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) struct IfaceMonoKey(GenericIfaceId, Vec<MonoArg>);
-
-pub(super) const DISPLAY: IfaceId = IfaceId(0);
-
-pub(super) fn builtin_display() -> InterfaceDecl {
-    let span = Span::default();
-    InterfaceDecl {
-        name: "Display".into(),
-        is_pub: true,
-        generics: vec![],
-        methods: vec![InterfaceMethodSig {
-            name: "fmt".into(),
-            generics: vec![],
-            self_param: Some(SelfParam::Val),
-            params: vec![],
-            return_type: TypeRef {
-                is_var: false,
-                path: vec!["string".into()],
-                generics: vec![],
-                nullable: false,
-                span,
-            },
-            span,
-        }],
-        span,
-    }
-}
-
-pub(super) fn builtin_from() -> InterfaceDecl {
-    let span = Span::default();
-    let named = |name: &str| TypeRef {
-        is_var: false,
-        path: vec![name.to_owned()],
-        generics: Vec::new(),
-        nullable: false,
-        span,
-    };
-    InterfaceDecl {
-        is_pub: true,
-        name: "From".into(),
-        generics: vec![GenericParam::Type {
-            name: "T".into(),
-            bounds: Vec::new(),
-            span,
-        }],
-        methods: vec![InterfaceMethodSig {
-            name: "from".into(),
-            generics: Vec::new(),
-            self_param: None,
-            params: vec![Param {
-                is_variadic: false,
-                mode: ParamMode::Move,
-                name: "value".into(),
-                ty: named("T"),
-                span,
-            }],
-            return_type: named("Self"),
-            span,
-        }],
-        span,
-    }
-}
 
 fn mentions_self(ty: &TypeRef) -> bool {
     ty.single_name() == Some("Self")
@@ -406,10 +348,14 @@ pub(super) fn validate_decl_bounds(
             }
             TopItem::Interface(d) => {
                 params(&d.generics)?;
+                for s in &d.supers {
+                    validate(s)?;
+                }
                 for m in &d.methods {
                     params(&m.generics)?;
                 }
             }
+            TopItem::TypeAlias(d) => params(&d.generics)?,
             _ => {}
         }
     }
@@ -420,6 +366,69 @@ pub(super) fn validate_decl_bounds(
                 validate_generic_params(&method.generics, &d.generics, mid, scopes, checker)?;
             }
         }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_super_iface_cycles(
+    scopes: &[ModScope],
+    checker: &Checker<'_>,
+) -> Result<(), CompileError> {
+    fn dfs(
+        node: (bool, usize),
+        scopes: &[ModScope],
+        checker: &Checker<'_>,
+        state: &mut HashMap<(bool, usize), u8>,
+    ) -> Result<(), CompileError> {
+        match state.get(&node).copied() {
+            Some(2) => return Ok(()),
+            Some(1) => return Ok(()),
+            _ => {}
+        }
+        state.insert(node, 1);
+        let (mid, decl) = if node.0 {
+            checker.generic_ifaces[node.1]
+        } else {
+            let (m, d, _) = &checker.iface_decls[node.1];
+            (*m, *d)
+        };
+        for sup in &decl.supers {
+            let next = if !node.0 && node.1 == ORD.0 {
+                Some((false, EQ.0))
+            } else if let Ok(Type::IfaceView(id, _)) =
+                resolve_type_path(&sup.path, mid, scopes, true, sup.span)
+            {
+                Some((false, id.0))
+            } else if let Ok(GenericTypeTemplate::Interface(gid)) =
+                resolve_generic_type_path(&sup.path, mid, scopes, sup.span)
+            {
+                Some((true, gid.0))
+            } else {
+                None
+            };
+            if let Some(nxt) = next {
+                if state.get(&nxt).copied() == Some(1) {
+                    return Err(checker.attach_mod_err(
+                        mid,
+                        CompileError::new(
+                            sup.span,
+                            format!("cyclic super-interface hierarchy involving '{}'", decl.name),
+                        ),
+                    ));
+                }
+                dfs(nxt, scopes, checker, state)?;
+            }
+        }
+        state.insert(node, 2);
+        Ok(())
+    }
+
+    let mut state = HashMap::new();
+    for i in 0..checker.iface_decls.len() {
+        dfs((false, i), scopes, checker, &mut state)?;
+    }
+    for i in 0..checker.generic_ifaces.len() {
+        dfs((true, i), scopes, checker, &mut state)?;
     }
     Ok(())
 }

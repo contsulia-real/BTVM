@@ -96,7 +96,9 @@ fn visit_rewritable_reads_mut(stmt: &mut MirStmt, mut visit: impl FnMut(&mut Pla
             visit(lhs);
             visit(rhs);
         }
-        MirStmt::Call { args, .. } | MirStmt::IfaceCall { args, .. } => {
+        MirStmt::Call { args, .. }
+        | MirStmt::IfaceCall { args, .. }
+        | MirStmt::ClosureCall { args, .. } => {
             for arg in args {
                 if let CallArg::ByValue(p) = arg {
                     visit(p);
@@ -187,7 +189,9 @@ fn analyze_const_hoist_candidate(
                 index: lhs,
                 len: rhs,
             } => usize::from(*lhs == dst) + usize::from(*rhs == dst),
-            MirStmt::Call { args, .. } | MirStmt::IfaceCall { args, .. } => args
+            MirStmt::Call { args, .. }
+            | MirStmt::IfaceCall { args, .. }
+            | MirStmt::ClosureCall { args, .. } => args
                 .iter()
                 .filter(|arg| matches!(arg, CallArg::ByValue(p) if *p == dst))
                 .count(),
@@ -458,8 +462,10 @@ pub(super) fn rotate_while_loops(func: &mut MirFunc) -> bool {
                 MirStmt::AsmBlock { .. }
                     | MirStmt::Call { .. }
                     | MirStmt::IfaceCall { .. }
+                    | MirStmt::ClosureCall { .. }
                     | MirStmt::SysMemMap { .. }
                     | MirStmt::SysMemUnmap { .. }
+                    | MirStmt::StderrWriteAndTrap { .. }
             )
         });
         if has_forbidden {

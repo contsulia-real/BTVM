@@ -100,6 +100,8 @@ impl<'a> LowerCtx<'a> {
                         | StringOp::Clone
                         | StringOp::Eq
                         | StringOp::Ne
+                        | StringOp::Cmp
+                        | StringOp::Hash
                 ) && matches!(
                     place.root,
                     PlaceRoot::Global(_)
@@ -108,6 +110,9 @@ impl<'a> LowerCtx<'a> {
                         | PlaceRoot::SretPtr
                 );
                 reads_heap || args.iter().any(|a| self.expr_may_read_place(a, place))
+            }
+            TypedExprKind::RangeOp { args, .. } => {
+                args.iter().any(|a| self.expr_may_read_place(a, place))
             }
             TypedExprKind::ListOp { op, args, .. } => {
                 let reads_heap = matches!(
@@ -206,10 +211,15 @@ impl<'a> LowerCtx<'a> {
                     || self.expr_may_read_place(pos, place)
             }
             TypedExprKind::Unary { expr: inner, .. }
+            | TypedExprKind::RawHash(inner)
             | TypedExprKind::Cast { expr: inner, .. }
             | TypedExprKind::MakeIfaceView { expr: inner, .. } => {
                 self.expr_may_read_place(inner, place)
             }
+            TypedExprKind::MakeClosure { env, .. } => env
+                .as_ref()
+                .is_some_and(|e| self.expr_may_read_place(e, place)),
+            TypedExprKind::ClosureCall { .. } => true,
             TypedExprKind::IfaceCall { receiver, args, .. } => {
                 matches!(
                     place.root,
@@ -219,6 +229,24 @@ impl<'a> LowerCtx<'a> {
                         | PlaceRoot::SretPtr
                 ) || self.expr_may_read_place(receiver, place)
                     || args.iter().any(|a| self.expr_may_read_place(a, place))
+            }
+            TypedExprKind::Panic { msg, .. } => self.expr_may_read_place(msg, place),
+            TypedExprKind::Assert { cond, fail_msg, .. } => {
+                self.expr_may_read_place(cond, place) || self.expr_may_read_place(fail_msg, place)
+            }
+            TypedExprKind::AssertEq(spec) => {
+                matches!(
+                    place.root,
+                    PlaceRoot::Global(_)
+                        | PlaceRoot::IndirectParam(_)
+                        | PlaceRoot::IndirectLocal(_)
+                        | PlaceRoot::SretPtr
+                ) || self.expr_may_read_place(&spec.lhs, place)
+                    || self.expr_may_read_place(&spec.rhs, place)
+                    || spec
+                        .msg
+                        .as_ref()
+                        .is_some_and(|m| self.expr_may_read_place(m, place))
             }
             TypedExprKind::Call { args, .. } => {
                 matches!(
@@ -289,7 +317,7 @@ impl<'a> LowerCtx<'a> {
         }
         match &expr.kind {
             TypedExprKind::StringLit(_) => false,
-            TypedExprKind::StringOp { args, .. } => {
+            TypedExprKind::StringOp { args, .. } | TypedExprKind::RangeOp { args, .. } => {
                 args.iter().any(|a| self.expr_may_mutate_place(a, place))
             }
             TypedExprKind::ListOp { op, args, .. } => {
@@ -330,6 +358,7 @@ impl<'a> LowerCtx<'a> {
             }
             TypedExprKind::FieldAccess { base: inner, .. }
             | TypedExprKind::Unary { expr: inner, .. }
+            | TypedExprKind::RawHash(inner)
             | TypedExprKind::Cast { expr: inner, .. }
             | TypedExprKind::MakeIfaceView { expr: inner, .. }
             | TypedExprKind::VecRepeat { value: inner, .. }
@@ -389,6 +418,13 @@ impl<'a> LowerCtx<'a> {
                     self.argument_may_mutate_place(arg, *is_var, place)
                 })
             }
+            TypedExprKind::Panic { .. }
+            | TypedExprKind::Assert { .. }
+            | TypedExprKind::AssertEq(_) => true,
+            TypedExprKind::MakeClosure { env, .. } => env
+                .as_ref()
+                .is_some_and(|e| self.expr_may_mutate_place(e, place)),
+            TypedExprKind::ClosureCall { .. } => true,
             TypedExprKind::IfaceCall {
                 receiver,
                 iface_id,
@@ -452,6 +488,9 @@ impl<'a> LowerCtx<'a> {
             | TypedExprKind::ListOp { .. }
             | TypedExprKind::SliceIndex { .. }
             | TypedExprKind::ListIndex { .. } => true,
+            TypedExprKind::RangeOp { args, .. } => args
+                .iter()
+                .any(|a| self.expr_has_control_or_side_effects(a)),
             TypedExprKind::IntConst(_)
             | TypedExprKind::TritConst(_)
             | TypedExprKind::BoolConst(_)
@@ -477,6 +516,7 @@ impl<'a> LowerCtx<'a> {
             }
             TypedExprKind::FieldAccess { base, .. }
             | TypedExprKind::Unary { expr: base, .. }
+            | TypedExprKind::RawHash(base)
             | TypedExprKind::MakeIfaceView { expr: base, .. }
             | TypedExprKind::VecRepeat { value: base, .. }
             | TypedExprKind::VecSum { vec: base, .. }
@@ -538,7 +578,15 @@ impl<'a> LowerCtx<'a> {
                     || self.expr_has_control_or_side_effects(zero)
                     || self.expr_has_control_or_side_effects(pos)
             }
-            TypedExprKind::Call { .. } | TypedExprKind::IfaceCall { .. } => true,
+            TypedExprKind::Panic { .. }
+            | TypedExprKind::Assert { .. }
+            | TypedExprKind::AssertEq(_) => true,
+            TypedExprKind::MakeClosure { env, .. } => env
+                .as_ref()
+                .is_some_and(|e| self.expr_has_control_or_side_effects(e)),
+            TypedExprKind::Call { .. }
+            | TypedExprKind::IfaceCall { .. }
+            | TypedExprKind::ClosureCall { .. } => true,
             TypedExprKind::IfExpr {
                 cond,
                 then_block,

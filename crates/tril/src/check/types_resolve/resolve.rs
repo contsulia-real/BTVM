@@ -58,6 +58,77 @@ pub(in crate::check) fn resolve_mono_args<'ast>(
     Ok(out)
 }
 
+pub(in crate::check) fn validate_type_alias_cycles(
+    scopes: &[ModScope],
+    checker: &Checker<'_>,
+) -> Result<(), CompileError> {
+    fn walk_tr(
+        tr: &TypeRef,
+        mid: ModuleId,
+        scopes: &[ModScope],
+        checker: &Checker<'_>,
+        state: &mut [u8],
+    ) -> Result<(), CompileError> {
+        if let Some(elems) = &tr.tuple_elems {
+            for el in elems {
+                walk_tr(el, mid, scopes, checker, state)?;
+            }
+            return Ok(());
+        }
+        if let Some(sig) = &tr.func_sig {
+            for (_, pty) in &sig.params {
+                walk_tr(pty, mid, scopes, checker, state)?;
+            }
+            return walk_tr(&sig.ret, mid, scopes, checker, state);
+        }
+        if let Ok(GenericTypeTemplate::TypeAlias(next)) =
+            resolve_generic_type_path(&tr.path, mid, scopes, tr.span)
+        {
+            if state[next.0] == 1 {
+                return Err(checker.attach_mod_err(
+                    mid,
+                    CompileError::new(
+                        tr.span,
+                        format!(
+                            "cyclic type alias definition involving '{}'",
+                            checker.type_aliases[next.0].1.name
+                        ),
+                    ),
+                ));
+            }
+            dfs(next.0, scopes, checker, state)?;
+        }
+        for arg in &tr.generics {
+            if let TypeArg::Type(inner) = arg {
+                walk_tr(inner, mid, scopes, checker, state)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn dfs(
+        id: usize,
+        scopes: &[ModScope],
+        checker: &Checker<'_>,
+        state: &mut [u8],
+    ) -> Result<(), CompileError> {
+        if state[id] == 2 || state[id] == 1 {
+            return Ok(());
+        }
+        state[id] = 1;
+        let (mid, decl) = checker.type_aliases[id];
+        walk_tr(&decl.target, mid, scopes, checker, state)?;
+        state[id] = 2;
+        Ok(())
+    }
+
+    let mut state = vec![0u8; checker.type_aliases.len()];
+    for i in 0..checker.type_aliases.len() {
+        dfs(i, scopes, checker, &mut state)?;
+    }
+    Ok(())
+}
+
 pub(in crate::check) fn param_type(types: &mut TypeRegistry, param: &Param, ty: Type) -> Type {
     if param.is_variadic {
         Type::Slice(types.intern_slice(ty))
@@ -75,6 +146,66 @@ pub(in crate::check) fn resolve_type<'ast>(
     finalize_widths: bool,
     depth: usize,
 ) -> Result<Type, CompileError> {
+    if let Some(elems) = &tr.tuple_elems {
+        if tr.is_var || tr.nullable {
+            return Err(CompileError::new(
+                tr.span,
+                "tuple types cannot have `var` or `?` modifiers",
+            ));
+        }
+        let mut resolved = Vec::with_capacity(elems.len());
+        for el in elems {
+            let ety = resolve_type(
+                el,
+                cur_mod,
+                all_scopes,
+                checker,
+                subst,
+                finalize_widths,
+                depth,
+            )?;
+            if ety == Type::Unit {
+                return Err(CompileError::new(
+                    el.span,
+                    "tuple element cannot have `unit` type",
+                ));
+            }
+            resolved.push(ety);
+        }
+        return Ok(checker.types.intern_tuple(resolved));
+    }
+    if let Some(sig) = &tr.func_sig {
+        if tr.nullable {
+            return Err(CompileError::new(
+                tr.span,
+                "function types do not support `?` nullable suffix",
+            ));
+        }
+        let mut params = Vec::with_capacity(sig.params.len());
+        for (mode, pty_ref) in &sig.params {
+            let pty = resolve_type(
+                pty_ref,
+                cur_mod,
+                all_scopes,
+                checker,
+                subst,
+                finalize_widths,
+                depth,
+            )?;
+            params.push((*mode, pty));
+        }
+        let ret = resolve_type(
+            &sig.ret,
+            cur_mod,
+            all_scopes,
+            checker,
+            subst,
+            finalize_widths,
+            depth,
+        )?;
+        let fid = checker.types.intern_func_type(params, ret);
+        return Ok(Type::Func(fid, tr.is_var));
+    }
     if tr.single_name() == Some("ptr") {
         if tr.generics.len() != 1 {
             return Err(CompileError::new(
@@ -122,10 +253,16 @@ pub(in crate::check) fn resolve_type<'ast>(
             ));
         }
     }
-    if tr.is_var && !is_iface_path(tr, cur_mod, all_scopes) {
+    if tr.is_var
+        && !is_iface_path(tr, cur_mod, all_scopes)
+        && !matches!(
+            resolve_generic_type_path(&tr.path, cur_mod, all_scopes, tr.span),
+            Ok(GenericTypeTemplate::TypeAlias(_))
+        )
+    {
         return Err(CompileError::new(
             tr.span,
-            "`var` modifier requires a pointer or interface view",
+            "`var` modifier requires a pointer, interface view, or function view",
         ));
     }
     if let Some(name @ ("Result" | "list")) = tr.single_name() {
@@ -303,6 +440,60 @@ pub(in crate::check) fn resolve_type<'ast>(
                 tr.span,
             )?;
             Ok(Type::Enum(eid))
+        }
+        GenericTypeTemplate::TypeAlias(taid) => {
+            if depth >= MAX_MONO_DEPTH {
+                return Err(CompileError::new(
+                    tr.span,
+                    "cyclic or overly deep type alias expansion",
+                ));
+            }
+            let (def_mod, decl) = checker.type_aliases[taid.0];
+            let target_ty = if decl.generics.is_empty() {
+                if !tr.generics.is_empty() {
+                    return Err(CompileError::new(
+                        tr.span,
+                        format!(
+                            "type alias `{}` does not accept generic arguments",
+                            decl.name
+                        ),
+                    ));
+                }
+                resolve_type(
+                    &decl.target,
+                    def_mod,
+                    all_scopes,
+                    checker,
+                    &SubstEnv::empty(),
+                    finalize_widths,
+                    depth + 1,
+                )?
+            } else {
+                let args = resolve_mono_args(
+                    &decl.generics,
+                    def_mod,
+                    &tr.generics,
+                    cur_mod,
+                    all_scopes,
+                    checker,
+                    subst,
+                    finalize_widths,
+                    depth + 1,
+                    tr.span,
+                )?;
+                let child_subst =
+                    build_subst_from_mono(&decl.generics, &args, def_mod, all_scopes, checker)?;
+                resolve_type(
+                    &decl.target,
+                    def_mod,
+                    all_scopes,
+                    checker,
+                    &child_subst,
+                    finalize_widths,
+                    depth + 1,
+                )?
+            };
+            view_qualified_type(target_ty, tr, checker)
         }
     }
 }

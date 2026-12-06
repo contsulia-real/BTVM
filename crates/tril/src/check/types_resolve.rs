@@ -228,7 +228,16 @@ pub(super) fn is_reserved_type_name(name: &str) -> bool {
     Type::from_name(name).is_some()
         || matches!(
             name,
-            "Error" | "Result" | "_" | "vec" | "list" | "string" | "ptr" | "self"
+            "Error"
+                | "Range"
+                | "RangeInclusive"
+                | "Result"
+                | "_"
+                | "vec"
+                | "list"
+                | "string"
+                | "ptr"
+                | "self"
         )
 }
 
@@ -467,16 +476,17 @@ pub(super) fn classify_ext_target<'ast>(
         _ => {}
     }
     if let Ok(tpl) = resolve_generic_type_path(&recv_tr.path, mid, all_scopes, recv_tr.span) {
-        return Ok(match tpl {
+        match tpl {
             GenericTypeTemplate::Interface(_) => {
                 return Err(CompileError::new(
                     recv_tr.span,
                     "expected a concrete extension receiver",
                 ));
             }
-            GenericTypeTemplate::Struct(gsid) => ExtTargetKey::GenericStruct(gsid),
-            GenericTypeTemplate::Enum(geid) => ExtTargetKey::GenericEnum(geid),
-        });
+            GenericTypeTemplate::Struct(gsid) => return Ok(ExtTargetKey::GenericStruct(gsid)),
+            GenericTypeTemplate::Enum(geid) => return Ok(ExtTargetKey::GenericEnum(geid)),
+            GenericTypeTemplate::TypeAlias(_) => {}
+        }
     }
     let concrete = resolve_type(
         recv_tr,

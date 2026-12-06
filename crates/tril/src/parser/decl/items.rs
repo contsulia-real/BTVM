@@ -14,7 +14,11 @@ impl Parser {
         } else {
             Vec::new()
         };
-        let (first_name, first_span) = self.expect_ident("expected function name")?;
+        let (first_name, first_span) = if allow_receiver {
+            self.expect_ident("expected function name")?
+        } else {
+            self.expect_method_name("expected function name")?
+        };
         let mut segs = vec![first_name];
         let mut seg_end = first_span;
         while self.peek().kind == TokenKind::Dot {
@@ -26,7 +30,7 @@ impl Parser {
             }
             self.advance();
             let (next_seg, nspan) =
-                self.expect_ident("expected extension method or path segment after '.'")?;
+                self.expect_method_name("expected extension method or path segment after '.'")?;
             segs.push(next_seg);
             seg_end = nspan;
         }
@@ -42,7 +46,7 @@ impl Parser {
             }
             let recv_end = self.tokens[self.pos - 1].span;
             self.expect(TokenKind::Dot, "expected '.' after receiver type arguments")?;
-            let (mname, _) = self.expect_ident("expected extension method name")?;
+            let (mname, _) = self.expect_method_name("expected extension method name")?;
             let trailing = if self.peek().kind == TokenKind::Lt {
                 self.parse_generic_params()?
             } else {
@@ -50,13 +54,7 @@ impl Parser {
             };
             let mut combined = leading_generics;
             combined.extend(trailing);
-            let recv_ty = TypeRef {
-                is_var: false,
-                path: segs,
-                generics: recv_generics,
-                nullable: false,
-                span: first_span.merge(recv_end),
-            };
+            let recv_ty = TypeRef::named(segs, recv_generics, first_span.merge(recv_end));
             (Some(recv_ty), mname, combined)
         } else if segs.len() >= 2 {
             let mname = segs.pop().unwrap();
@@ -67,13 +65,7 @@ impl Parser {
             };
             let mut combined = leading_generics;
             combined.extend(trailing);
-            let recv_ty = TypeRef {
-                is_var: false,
-                path: segs,
-                generics: Vec::new(),
-                nullable: false,
-                span: first_span.merge(seg_end),
-            };
+            let recv_ty = TypeRef::named(segs, Vec::new(), first_span.merge(seg_end));
             (Some(recv_ty), mname, combined)
         } else {
             if let Some(first_gp) = leading_generics.first() {
@@ -316,6 +308,7 @@ impl Parser {
         } else {
             Vec::new()
         };
+        let supers = self.parse_implements_list()?;
         self.skip_newlines();
         let open = self.expect(TokenKind::LBrace, "expected '{' after interface name")?;
         let mut methods = Vec::new();
@@ -327,6 +320,7 @@ impl Parser {
                     is_pub,
                     name,
                     generics,
+                    supers,
                     methods,
                     span: start.merge(close.span),
                 });
@@ -341,20 +335,28 @@ impl Parser {
                 TokenKind::Kw(Kw::Func),
                 "expected method signature (`func`) in interface",
             )?;
-            let (mname, _) = self.expect_ident("expected interface method name")?;
+            let (mname, _) = self.expect_method_name("expected interface method name")?;
             let mgenerics = if self.peek().kind == TokenKind::Lt {
                 self.parse_generic_params()?
             } else {
                 Vec::new()
             };
             let (self_param, params, return_type) = self.parse_signature_tail()?;
-            let mspan = fn_tok.span.merge(return_type.span);
+            let mut mspan = fn_tok.span.merge(return_type.span);
+            let body = if self.peek().kind == TokenKind::LBrace {
+                let block = self.parse_block()?;
+                mspan = mspan.merge(block.span);
+                Some(block)
+            } else {
+                None
+            };
             methods.push(InterfaceMethodSig {
                 name: mname,
                 generics: mgenerics,
                 self_param,
                 params,
                 return_type,
+                body,
                 span: mspan,
             });
             self.consume_braced_sep("interface methods on the same line must be separated by ','")?;

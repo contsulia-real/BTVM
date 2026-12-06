@@ -6,6 +6,8 @@ use std::rc::Rc;
 mod borrows;
 use borrows::{BorrowFacts, ExprBorrows};
 
+mod closure;
+
 mod global_views;
 use global_views::{BorrowCall, GlobalViewChecks};
 
@@ -22,8 +24,8 @@ use crate::hir::*;
 use crate::module::{LoadedGraph, LoadedModule, ModuleId, PackageId, ResolvedUseKind};
 use crate::span::Span;
 use crate::types::{
-    EnumDef, EnumId, EnumVariantDef, FieldDef, IfaceId, ListId, MonoArg, StructDef, StructId, Type,
-    TypeRegistry, VecId,
+    EnumDef, EnumId, EnumVariantDef, FieldDef, FuncTypeId, IfaceId, ListId, MonoArg, StructDef,
+    StructId, Type, TypeRegistry, VecId,
 };
 use interfaces::*;
 mod calls;
@@ -229,10 +231,14 @@ struct GenericFuncId(usize);
 struct GenericExtId(usize);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct TypeAliasId(usize);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum GenericTypeTemplate {
     Interface(GenericIfaceId),
     Struct(GenericStructId),
     Enum(GenericEnumId),
+    TypeAlias(TypeAliasId),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -267,12 +273,18 @@ enum FuncMonoKey {
     IfaceMethod(Type, IfaceId, usize, Vec<MonoArg>),
 }
 
+#[derive(Clone, Copy)]
+enum PendingBodyKind<'a> {
+    Func(&'a FuncDecl),
+    IfaceDefault(&'a InterfaceMethodSig),
+}
+
 #[derive(Clone)]
 struct PendingMonoBody<'a> {
     mod_id: ModuleId,
     id: FuncId,
     sig: FuncSig,
-    decl: &'a FuncDecl,
+    kind: PendingBodyKind<'a>,
     subst: SubstEnv,
     mono_depth: usize,
 }
@@ -449,6 +461,8 @@ struct Checker<'ast> {
     generic_enums: Vec<(ModuleId, &'ast EnumDecl)>,
     generic_funcs: Vec<(ModuleId, &'ast FuncDecl)>,
     generic_exts: Vec<(ModuleId, &'ast FuncDecl)>,
+    type_aliases: Vec<(ModuleId, &'ast TypeAliasDecl)>,
+    func_thunks: HashMap<FuncId, FuncId>,
     struct_mono_cache: HashMap<(GenericStructId, Vec<MonoArg>), StructId>,
     enum_mono_cache: HashMap<(GenericEnumId, Vec<MonoArg>), EnumId>,
     func_mono_cache: HashMap<FuncMonoKey, FuncSig>,
@@ -484,6 +498,7 @@ struct FnChecker<'a, 'ast> {
     local_func_cache: HashMap<(usize, usize), FuncId>,
     var_decl_spans: HashMap<VarId, Span>,
     move_spans: HashMap<VarId, Span>,
+    mutated_locals: std::cell::RefCell<HashSet<VarId>>,
 }
 
 impl<'a, 'ast> FnChecker<'a, 'ast> {
@@ -533,6 +548,9 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         span: Span,
         action: &str,
     ) -> Result<(), CompileError> {
+        if !path.root.1 {
+            self.mutated_locals.borrow_mut().insert(path.root.0);
+        }
         self.check_live_view_borrows(path, true, span, action)?;
         self.record_global_access(path, true, span);
         for b in &self.active_borrows {

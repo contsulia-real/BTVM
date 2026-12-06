@@ -1,6 +1,57 @@
 use super::super::*;
 use super::ResolvedTopFuncSig;
 
+impl<'a> PendingBodyKind<'a> {
+    pub(in crate::check) fn name(self) -> &'a str {
+        match self {
+            Self::Func(d) => &d.name,
+            Self::IfaceDefault(m) => &m.name,
+        }
+    }
+
+    pub(in crate::check) fn generics(self) -> &'a [GenericParam] {
+        match self {
+            Self::Func(d) => &d.generics,
+            Self::IfaceDefault(m) => &m.generics,
+        }
+    }
+
+    pub(in crate::check) fn self_param(self) -> Option<SelfParam> {
+        match self {
+            Self::Func(d) => d.self_param,
+            Self::IfaceDefault(m) => m.self_param,
+        }
+    }
+
+    pub(in crate::check) fn params(self) -> &'a [Param] {
+        match self {
+            Self::Func(d) => &d.params,
+            Self::IfaceDefault(m) => &m.params,
+        }
+    }
+
+    pub(in crate::check) fn return_type(self) -> &'a TypeRef {
+        match self {
+            Self::Func(d) => &d.return_type,
+            Self::IfaceDefault(m) => &m.return_type,
+        }
+    }
+
+    pub(in crate::check) fn body(self) -> &'a Block {
+        match self {
+            Self::Func(d) => &d.body,
+            Self::IfaceDefault(m) => m.body.as_ref().expect("default interface method body"),
+        }
+    }
+
+    pub(in crate::check) fn span(self) -> Span {
+        match self {
+            Self::Func(d) => d.span,
+            Self::IfaceDefault(m) => m.span,
+        }
+    }
+}
+
 impl<'ast> Checker<'ast> {
     #[inline(never)]
     pub(super) fn resolve_generic_top_func_sig(
@@ -73,7 +124,7 @@ impl<'ast> Checker<'ast> {
             mod_id: def_mod,
             id,
             sig: sig.clone(),
-            decl,
+            kind: PendingBodyKind::Func(decl),
             subst,
             mono_depth: depth + 1,
         });
@@ -135,7 +186,7 @@ impl<'ast> Checker<'ast> {
             mod_id: def_mod,
             id: sig.id,
             sig: sig.clone(),
-            decl: mdecl,
+            kind: PendingBodyKind::Func(mdecl),
             subst,
             mono_depth: depth + 1,
         });
@@ -182,7 +233,7 @@ impl<'ast> Checker<'ast> {
             mod_id: def_mod,
             id: sig.id,
             sig: sig.clone(),
-            decl: mdecl,
+            kind: PendingBodyKind::Func(mdecl),
             subst,
             mono_depth: depth + 1,
         });
@@ -234,10 +285,65 @@ impl<'ast> Checker<'ast> {
             mod_id: def_mod,
             id: sig.id,
             sig: sig.clone(),
-            decl,
+            kind: PendingBodyKind::Func(decl),
             subst,
             mono_depth: depth + 1,
         });
+        Ok(sig)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::check) fn register_method_sig_parts(
+        &mut self,
+        cur_mod: ModuleId,
+        all_scopes: &[ModScope],
+        recv_ty: Type,
+        recv_name: &str,
+        name: &str,
+        is_pub: bool,
+        self_param: Option<SelfParam>,
+        decl_params: &[Param],
+        return_type: &TypeRef,
+        prefix: &str,
+        subst: &SubstEnv,
+        depth: usize,
+    ) -> Result<FuncSig, CompileError> {
+        let mut method_env = subst.clone();
+        method_env.types.insert("Self".into(), recv_ty);
+        let subst = &method_env;
+        let mut params = Vec::with_capacity(decl_params.len() + usize::from(self_param.is_some()));
+        if let Some(sp) = self_param {
+            let smode = match sp {
+                SelfParam::Val => ParamMode::Val,
+                SelfParam::Var => ParamMode::Var,
+                SelfParam::Move => ParamMode::Move,
+            };
+            params.push((smode, "self".to_string(), recv_ty));
+        }
+        for p in decl_params {
+            if p.name == "self" {
+                return Err(CompileError::new(
+                    p.span,
+                    "method receiver `self` must be the first parameter",
+                ));
+            }
+            let ty = resolve_type(&p.ty, cur_mod, all_scopes, self, subst, true, depth)?;
+            params.push((p.mode, p.name.clone(), param_type(&mut self.types, p, ty)));
+        }
+        let ret_ty = resolve_type(return_type, cur_mod, all_scopes, self, subst, true, depth)?;
+        let id = FuncId(self.funcs.len());
+        let symbol = format!("m{}_{prefix}_{recv_name}__{name}__{}", cur_mod.0, id.0);
+        let sig = FuncSig {
+            id,
+            owner_mod: cur_mod.0,
+            is_pub,
+            symbol,
+            is_variadic: decl_params.last().is_some_and(|p| p.is_variadic),
+            params,
+            return_type: ret_ty,
+        };
+        self.funcs.push(None);
+        self.method_targets.insert(id, recv_ty);
         Ok(sig)
     }
 
@@ -253,55 +359,20 @@ impl<'ast> Checker<'ast> {
         subst: &SubstEnv,
         depth: usize,
     ) -> Result<FuncSig, CompileError> {
-        let mut method_env = subst.clone();
-        method_env.types.insert("Self".into(), recv_ty);
-        let subst = &method_env;
-        let mut params =
-            Vec::with_capacity(decl.params.len() + usize::from(decl.self_param.is_some()));
-        if let Some(sp) = decl.self_param {
-            let smode = match sp {
-                SelfParam::Val => ParamMode::Val,
-                SelfParam::Var => ParamMode::Var,
-                SelfParam::Move => ParamMode::Move,
-            };
-            params.push((smode, "self".to_string(), recv_ty));
-        }
-        for p in &decl.params {
-            if p.name == "self" {
-                return Err(CompileError::new(
-                    p.span,
-                    "method receiver `self` must be the first parameter",
-                ));
-            }
-            let ty = resolve_type(&p.ty, cur_mod, all_scopes, self, subst, true, depth)?;
-            params.push((p.mode, p.name.clone(), param_type(&mut self.types, p, ty)));
-        }
-        let ret_ty = resolve_type(
-            &decl.return_type,
+        self.register_method_sig_parts(
             cur_mod,
             all_scopes,
-            self,
+            recv_ty,
+            recv_name,
+            &decl.name,
+            decl.is_pub,
+            decl.self_param,
+            &decl.params,
+            &decl.return_type,
+            prefix,
             subst,
-            true,
             depth,
-        )?;
-        let id = FuncId(self.funcs.len());
-        let symbol = format!(
-            "m{}_{prefix}_{recv_name}__{}__{}",
-            cur_mod.0, decl.name, id.0
-        );
-        let sig = FuncSig {
-            id,
-            owner_mod: cur_mod.0,
-            is_pub: decl.is_pub,
-            symbol,
-            is_variadic: decl.params.last().is_some_and(|p| p.is_variadic),
-            params,
-            return_type: ret_ty,
-        };
-        self.funcs.push(None);
-        self.method_targets.insert(id, recv_ty);
-        Ok(sig)
+        )
     }
 
     pub(in crate::check) fn check_global_init(
@@ -333,6 +404,7 @@ impl<'ast> Checker<'ast> {
             local_func_cache: HashMap::new(),
             var_decl_spans: HashMap::new(),
             move_spans: HashMap::new(),
+            mutated_locals: std::cell::RefCell::new(HashSet::new()),
         };
         let checked = fn_ctx
             .check_expr_ctx(expr, Some(target), true)
@@ -353,6 +425,34 @@ impl<'ast> Checker<'ast> {
             .map_err(|e| fn_ctx.checker.attach_mod_err(ModuleId(scope.mod_id), e))
     }
 
+    pub(in crate::check) fn check_pending_mono_body(
+        &mut self,
+        scope: &ModScope,
+        all_scopes: &[ModScope],
+        job: PendingMonoBody<'ast>,
+    ) -> Result<(), CompileError> {
+        let name = job.kind.name();
+        let body = job.kind.body();
+        let span = job.kind.span();
+        let extern_link = match job.kind {
+            PendingBodyKind::Func(d) => d.extern_link.as_ref(),
+            PendingBodyKind::IfaceDefault(_) => None,
+        };
+        self.check_func_body_parts(
+            scope,
+            all_scopes,
+            job.id,
+            &job.sig,
+            name,
+            body,
+            extern_link,
+            span,
+            &[],
+            job.subst,
+            job.mono_depth,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(in crate::check) fn check_func_body(
         &mut self,
@@ -361,6 +461,36 @@ impl<'ast> Checker<'ast> {
         id: FuncId,
         sig: &FuncSig,
         decl: &FuncDecl,
+        outer_funcs: &[HashMap<String, FuncSig>],
+        subst: SubstEnv,
+        mono_depth: usize,
+    ) -> Result<(), CompileError> {
+        self.check_func_body_parts(
+            scope,
+            all_scopes,
+            id,
+            sig,
+            &decl.name,
+            &decl.body,
+            decl.extern_link.as_ref(),
+            decl.span,
+            outer_funcs,
+            subst,
+            mono_depth,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_func_body_parts(
+        &mut self,
+        scope: &ModScope,
+        all_scopes: &[ModScope],
+        id: FuncId,
+        sig: &FuncSig,
+        name: &str,
+        body: &Block,
+        extern_link: Option<&ExternLink>,
+        span: Span,
         outer_funcs: &[HashMap<String, FuncSig>],
         subst: SubstEnv,
         mono_depth: usize,
@@ -394,6 +524,7 @@ impl<'ast> Checker<'ast> {
             local_func_cache: HashMap::new(),
             var_decl_spans: HashMap::new(),
             move_spans: HashMap::new(),
+            mutated_locals: std::cell::RefCell::new(HashSet::new()),
         };
 
         let mut param_ids = Vec::with_capacity(sig.params.len());
@@ -402,13 +533,13 @@ impl<'ast> Checker<'ast> {
             if *pty == Type::Unit {
                 return Err(self.attach_mod_err(
                     mod_id,
-                    CompileError::new(decl.span, "parameters cannot have type `unit`"),
+                    CompileError::new(span, "parameters cannot have type `unit`"),
                 ));
             }
             if fn_ctx.local_scopes[0].contains_key(pname) {
                 return Err(self.attach_mod_err(
                     mod_id,
-                    CompileError::new(decl.span, format!("duplicate parameter '{pname}'")),
+                    CompileError::new(span, format!("duplicate parameter '{pname}'")),
                 ));
             }
             let pid = VarId(fn_ctx.locals.len());
@@ -423,7 +554,7 @@ impl<'ast> Checker<'ast> {
                 is_move_param,
                 is_borrowed_ptr: false,
             });
-            fn_ctx.var_decl_spans.insert(pid, decl.span);
+            fn_ctx.var_decl_spans.insert(pid, span);
             fn_ctx.local_scopes[0].insert(
                 pname.clone(),
                 VarEntry {
@@ -432,7 +563,7 @@ impl<'ast> Checker<'ast> {
                     is_var,
                     is_global: false,
                     is_move_param,
-                    decl_span: decl.span,
+                    decl_span: span,
                 },
             );
             fn_ctx.register_param_borrows(pid, *pty);
@@ -440,24 +571,23 @@ impl<'ast> Checker<'ast> {
             param_ids.push(pid);
         }
 
-        let typed_body = if decl.extern_link.is_some() {
+        let typed_body = if extern_link.is_some() {
             TypedBlock {
                 owned_locals: Vec::new(),
                 stmts: Vec::new(),
             }
         } else {
             let typed_body = fn_ctx
-                .check_block(&decl.body)
+                .check_block(body)
                 .map_err(|e| fn_ctx.checker.attach_mod_err(mod_id, e))?;
             let always_returns = !fn_ctx.reachable;
             if sig.return_type != Type::Unit && !always_returns {
                 return Err(self.attach_mod_err(
                     mod_id,
                     CompileError::new(
-                        decl.span,
+                        span,
                         format!(
-                            "function '{}' must explicitly `return` on all control-flow paths",
-                            decl.name
+                            "function '{name}' must explicitly `return` on all control-flow paths"
                         ),
                     ),
                 ));
@@ -474,13 +604,14 @@ impl<'ast> Checker<'ast> {
             return_type: sig.return_type,
             locals,
             body: typed_body,
-            extern_link: decl.extern_link.clone(),
+            extern_link: extern_link.cloned(),
             mod_id: Some(mod_id),
-            span: decl.span,
+            span,
             source_file: self
                 .module_sources
                 .get(scope.mod_id)
                 .map(|(p, _)| p.clone()),
+            closure_captures: Vec::new(),
         });
         Ok(())
     }

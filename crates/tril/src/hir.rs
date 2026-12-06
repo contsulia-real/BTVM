@@ -5,7 +5,7 @@ use btvm::btf::DecodedFloat;
 use crate::ast::{BinaryOp, CastKind, UnaryOp};
 use crate::span::Span;
 use crate::types::{
-    EnumId, IfaceId, ListId, SliceId, StructId, Type, TypeRegistry, VecId, VtableId,
+    EnumId, FuncTypeId, IfaceId, ListId, SliceId, StructId, Type, TypeRegistry, VecId, VtableId,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -58,6 +58,7 @@ pub struct TypedFunc {
     pub mod_id: Option<crate::module::ModuleId>,
     pub span: Span,
     pub source_file: Option<String>,
+    pub closure_captures: Vec<(VarId, u32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -134,7 +135,12 @@ pub enum TypedStmt {
         var_id: VarId,
         is_var: bool,
         iter: TypedExpr,
+        tuple_bindings: Vec<(u32, VarId)>,
         body: TypedBlock,
+    },
+    TupleDestruct {
+        init: TypedExpr,
+        bindings: Vec<Option<VarId>>,
     },
     Unsafe(TypedBlock),
     Asm {
@@ -204,6 +210,8 @@ pub enum StringOp {
     Format,
     Eq,
     Ne,
+    Cmp,
+    Hash,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -219,6 +227,24 @@ pub enum ListOp {
     Pop,
     Clear,
     Sum,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeOp {
+    Contains,
+    IsEmpty,
+    Len,
+}
+
+#[derive(Clone, Debug)]
+pub struct AssertEqCheck {
+    pub lhs: Box<TypedExpr>,
+    pub rhs: Box<TypedExpr>,
+    pub cmp_func: Option<FuncId>,
+    pub display_func: Option<FuncId>,
+    pub prefix: String,
+    pub msg: Option<Box<TypedExpr>>,
+    pub trap_code: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -254,6 +280,11 @@ pub enum TypedExprKind {
     ListOp {
         op: ListOp,
         list_id: ListId,
+        args: Vec<TypedExpr>,
+    },
+    RangeOp {
+        op: RangeOp,
+        inclusive: bool,
         args: Vec<TypedExpr>,
     },
     ListIndex {
@@ -358,6 +389,7 @@ pub enum TypedExprKind {
         op: UnaryOp,
         expr: Box<TypedExpr>,
     },
+    RawHash(Box<TypedExpr>),
     Binary {
         op: BinaryOp,
         lhs: Box<TypedExpr>,
@@ -379,6 +411,27 @@ pub enum TypedExprKind {
         method_idx: usize,
         args: Vec<TypedExpr>,
     },
+    MakeClosure {
+        func: FuncId,
+        env: Option<Box<TypedExpr>>,
+        captures: Vec<(TypedPlace, bool)>,
+        is_var: bool,
+    },
+    ClosureCall {
+        callee: Box<TypedExpr>,
+        func_ty: FuncTypeId,
+        args: Vec<TypedExpr>,
+    },
+    Panic {
+        msg: Box<TypedExpr>,
+        trap_code: i64,
+    },
+    Assert {
+        cond: Box<TypedExpr>,
+        fail_msg: Box<TypedExpr>,
+        trap_code: i64,
+    },
+    AssertEq(AssertEqCheck),
     Call {
         func: FuncId,
         args: Vec<TypedExpr>,

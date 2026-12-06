@@ -73,6 +73,11 @@ pub(in crate::lower) fn block_may_read_place(
                     return true;
                 }
             }
+            TypedStmt::TupleDestruct { init, .. } => {
+                if ctx.expr_may_read_place(init, place) {
+                    return true;
+                }
+            }
             TypedStmt::Asm { .. } => return true,
             TypedStmt::Match {
                 scrutinee, arms, ..
@@ -224,6 +229,11 @@ pub(in crate::lower) fn block_may_mutate_place(
                     return true;
                 }
             }
+            TypedStmt::TupleDestruct { init, .. } => {
+                if ctx.expr_may_mutate_place(init, place) {
+                    return true;
+                }
+            }
             TypedStmt::Asm { .. } => return true,
             TypedStmt::Match {
                 scrutinee, arms, ..
@@ -298,6 +308,7 @@ pub(in crate::lower) fn block_has_control_or_side_effects(
                     return true;
                 }
             }
+            TypedStmt::TupleDestruct { .. } => return true,
             TypedStmt::Match {
                 scrutinee, arms, ..
             } => {
