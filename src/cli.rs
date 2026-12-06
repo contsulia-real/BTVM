@@ -7,6 +7,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use crate::backend::{BackendConfig, BackendPolicy};
 use crate::host::{MountedDir, MountedDynaDir, StdHost};
 use crate::tef::TefProgram;
 use crate::vm::{ScheduleMode, Vm};
@@ -24,7 +25,7 @@ const DEFAULT_TRACE_LIMIT: usize = 200;
 
 const HELP: &str = "\
 Usage:
-  btvm run <input.tef> [--schedule <round-robin|parallel>] [--profile] [--symbols <file.map>] [--trace] [--trace-limit <N>] [--max-steps <N>] [--dir <path>]... [--ro-dir <path>]... [--dyna-dir <path>]... [--store <path>]... [--no-local-dyna] [--memory <address>:<length>]... [-- <prog_args>...]
+  btvm run <input.tef> [--schedule <round-robin|parallel>] [--backend <auto|interp|simd|jit|gpu>] [--no-simd] [--no-jit] [--no-gpu] [--profile] [--symbols <file.map>] [--trace] [--trace-limit <N>] [--max-steps <N>] [--dir <path>]... [--ro-dir <path>]... [--dyna-dir <path>]... [--store <path>]... [--no-local-dyna] [--memory <address>:<length>]... [-- <prog_args>...]
   btvm --help | -h
   btvm --version | -V
 ";
@@ -43,6 +44,7 @@ struct Options {
     input: PathBuf,
     memory: Vec<(i128, usize)>,
     schedule: ScheduleMode,
+    backend_config: BackendConfig,
     profile: bool,
     symbols: Option<PathBuf>,
     trace_limit: Option<usize>,
@@ -96,6 +98,10 @@ impl Command {
         let mut input = None;
         let mut memory = Vec::new();
         let mut schedule = None;
+        let mut backend_policy = None;
+        let mut no_simd = false;
+        let mut no_jit = false;
+        let mut no_gpu = false;
         let mut profile = false;
         let mut symbols = None;
         let mut trace_enabled = false;
@@ -160,6 +166,24 @@ impl Command {
                         _ => return Err("--schedule requires <round-robin|parallel>".into()),
                     });
                 }
+                Some("--backend") => {
+                    if backend_policy.is_some() {
+                        return Err("--backend can only be specified once".into());
+                    }
+                    backend_policy = Some(match args.next().as_deref().and_then(OsStr::to_str) {
+                        Some("auto") => BackendPolicy::Auto,
+                        Some("interp") => BackendPolicy::Interp,
+                        Some("simd") => BackendPolicy::Simd,
+                        Some("jit") => BackendPolicy::Jit,
+                        Some("gpu") => BackendPolicy::Gpu,
+                        _ => {
+                            return Err("--backend requires <auto|interp|simd|jit|gpu>".into());
+                        }
+                    });
+                }
+                Some("--no-simd") => no_simd = true,
+                Some("--no-jit") => no_jit = true,
+                Some("--no-gpu") => no_gpu = true,
                 Some("--profile") => profile = true,
                 Some("--symbols") => {
                     if symbols.is_some() {
@@ -199,10 +223,21 @@ impl Command {
         }
         let input = input.ok_or("missing input file")?;
         let trace_limit = trace_limit.or(trace_enabled.then_some(DEFAULT_TRACE_LIMIT));
+        let mut backend_config = BackendConfig::from_policy(backend_policy.unwrap_or_default());
+        if no_simd {
+            backend_config.enable_simd = false;
+        }
+        if no_jit {
+            backend_config.enable_jit = false;
+        }
+        if no_gpu {
+            backend_config.enable_gpu = false;
+        }
         Ok(Options {
             input,
             memory,
             schedule: schedule.unwrap_or_default(),
+            backend_config,
             profile,
             symbols,
             trace_limit,
@@ -227,6 +262,7 @@ impl Command {
             input,
             memory,
             schedule,
+            backend_config,
             profile,
             symbols,
             trace_limit,
@@ -300,6 +336,7 @@ impl Command {
                 .with_dyna_stores(mounted_stores);
                 let mut vm = Vm::load_with_host(&program, Box::new(host))?;
                 vm.set_schedule_mode(schedule);
+                vm.set_backend_config(backend_config);
                 if profile {
                     vm.enable_profiling(true);
                 }

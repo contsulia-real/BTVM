@@ -3,6 +3,7 @@
 use std::ops::{Range, RangeInclusive};
 use std::sync::{Arc, Mutex};
 
+use crate::backend::VectorBackend;
 use crate::btf::{self, DecodedFloat, FloatFormat, FloatFormat::*};
 use crate::core::{self, BANK_SIZE, Trit, Width};
 use crate::isa::{InstructionMode, InstructionMode::*, Opcode};
@@ -152,7 +153,12 @@ impl Plan {
                 .any(|&a| other_w.iter().any(|&b| overlap(a, b)))
     }
 
-    pub(crate) fn commit_sharded(&self, memory: &mut Arc<Memory>, pool: &mut WorkerPool) -> bool {
+    pub(crate) fn commit_sharded(
+        &self,
+        memory: &mut Arc<Memory>,
+        pool: &mut WorkerPool,
+        backend: &Arc<dyn VectorBackend>,
+    ) -> bool {
         let Operation::Data(data) = &self.operation else {
             return false;
         };
@@ -175,14 +181,15 @@ impl Plan {
         for i in 0..lanes {
             let shard = data.slice(i * data.count / lanes..(i + 1) * data.count / lanes);
             let memory = Arc::clone(memory);
+            let backend = Arc::clone(backend);
             let partials = partials.clone();
             tasks.push(Box::new(move || {
                 let mut access = MemoryAccess::Shared(&memory);
                 if let Some(partials) = partials {
-                    let sum = shard.partial_sum(&mut access);
+                    let sum = shard.partial_sum(&mut access, &*backend);
                     partials.lock().unwrap().push(sum);
                 } else {
-                    shard.commit_elements(&mut access, table.as_ref());
+                    shard.commit_elements(&mut access, &*backend, table.as_ref());
                 }
             }) as Task);
         }
@@ -208,6 +215,7 @@ impl Plan {
         idx: usize,
         budget: i64,
         memory: &Arc<Memory>,
+        backend: &Arc<dyn VectorBackend>,
         tasks: &mut Vec<Task>,
     ) {
         if budget >= 2
@@ -221,8 +229,9 @@ impl Plan {
                     let shard =
                         data.slice(lane * data.count / lanes..(lane + 1) * data.count / lanes);
                     let memory = Arc::clone(memory);
+                    let backend = Arc::clone(backend);
                     tasks.push(Box::new(move || {
-                        shard.commit_elements(&mut MemoryAccess::Shared(&memory), None);
+                        shard.commit_elements(&mut MemoryAccess::Shared(&memory), &*backend, None);
                     }) as Task);
                 }
                 return;
@@ -230,10 +239,15 @@ impl Plan {
         }
         let batch = Arc::clone(batch);
         let memory = Arc::clone(memory);
-        tasks.push(Box::new(move || batch[idx].1.commit(MemoryAccess::Shared(&memory))) as Task);
+        let backend = Arc::clone(backend);
+        tasks.push(Box::new(move || {
+            batch[idx]
+                .1
+                .commit(MemoryAccess::Shared(&memory), &*backend)
+        }) as Task);
     }
 
-    pub(crate) fn commit(&self, mut memory: MemoryAccess<'_>) {
+    pub(crate) fn commit(&self, mut memory: MemoryAccess<'_>, backend: &dyn VectorBackend) {
         match &self.operation {
             Operation::None => {}
             Operation::Scalars { entries, len } => {
@@ -243,7 +257,7 @@ impl Plan {
                     }
                 }
             }
-            Operation::Data(data) => data.commit(&mut memory),
+            Operation::Data(data) => data.commit(&mut memory, backend),
         }
     }
 }
@@ -308,6 +322,20 @@ impl MemoryAccess<'_> {
             Self::Shared(memory) => memory.write_trits_valid_shared_unchecked(start, trits),
         }
     }
+
+    fn read_w27_batch(&mut self, start: i64, dst: &mut [i64]) {
+        match self {
+            Self::Exclusive(memory) => memory.read_w27_batch_exclusive(start, dst),
+            Self::Shared(memory) => memory.read_w27_batch(start, dst),
+        }
+    }
+
+    fn write_w27_batch(&mut self, start: i64, src: &[i64]) {
+        match self {
+            Self::Exclusive(memory) => memory.write_w27_batch(start, src),
+            Self::Shared(memory) => memory.write_w27_batch_shared(start, src),
+        }
+    }
 }
 
 impl DataPlan {
@@ -369,26 +397,32 @@ impl DataPlan {
         (self.opcode == Opcode::LUT3).then(|| memory.read_array(self.spans[1].start))
     }
 
-    fn partial_sum(&self, memory: &mut MemoryAccess<'_>) -> i64 {
+    fn partial_sum(&self, memory: &mut MemoryAccess<'_>, backend: &dyn VectorBackend) -> i64 {
         reduce(
             memory,
+            backend,
             self.spans[0],
             &self.spans[1..self.span_count],
             self.count,
         )
     }
 
-    fn commit(&self, memory: &mut MemoryAccess<'_>) {
+    fn commit(&self, memory: &mut MemoryAccess<'_>, backend: &dyn VectorBackend) {
         if self.is_reduction() {
-            let sum = self.partial_sum(memory);
+            let sum = self.partial_sum(memory, backend);
             self.spans[0].write(memory, 0, sum);
         } else {
             let table = self.snapshot_table(memory);
-            self.commit_elements(memory, table.as_ref());
+            self.commit_elements(memory, backend, table.as_ref());
         }
     }
 
-    fn commit_elements(&self, memory: &mut MemoryAccess<'_>, table: Option<&[Trit; 27]>) {
+    fn commit_elements(
+        &self,
+        memory: &mut MemoryAccess<'_>,
+        backend: &dyn VectorBackend,
+        table: Option<&[Trit; 27]>,
+    ) {
         use Opcode::*;
 
         let (outputs, inputs) = self.spans[..self.span_count].split_at(self.output_count);
@@ -403,15 +437,15 @@ impl DataPlan {
         // All architectural faults have been checked. Only unchecked memory accesses follow.
         match (opcode, mode) {
             (COPY | NOT | AND | OR | XOR, _) | (FILL, Int(Width::W1)) => {
-                packed_vector(memory, opcode, outputs[0], inputs, immediate)
+                packed_vector(memory, backend, opcode, outputs[0], inputs, immediate)
             }
             (FILL, _) => fill(memory, outputs[0], immediate),
-            (LUT3, _) => apply_lut(memory, outputs[0], inputs, table.unwrap()),
+            (LUT3, _) => apply_lut(memory, backend, outputs[0], inputs, table.unwrap()),
             (ADD | SUB | MUL, Int(width)) => {
-                apply_integer_batch(memory, opcode, width, outputs[0], inputs, count)
+                apply_integer_batch(memory, backend, opcode, width, outputs[0], inputs, count)
             }
             (FADD | FSUB | FMUL | FDIV | FNEG | FABS | FSQRT, Float(format)) => {
-                apply_float_batch(memory, opcode, format, outputs[0], inputs, count)
+                apply_float_batch(memory, backend, opcode, format, outputs[0], inputs, count)
             }
             (ITOF | FTOI | FCVT, Float(format)) if count > 1 => {
                 apply_float_conv_batch(memory, opcode, format, outputs[0], inputs[0], count)

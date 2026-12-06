@@ -377,3 +377,50 @@ fn tril_example_end_to_end_symbolicated_profile_and_trace() {
     assert!(err.contains(".tril:"), "{err}");
     assert!(err.contains("Trace (showing 25 of "), "{err}");
 }
+
+#[test]
+fn backend_flags_validate_and_run_cleanly() {
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/tril/expr_eval.tril");
+    let bytes = tril::compile_file_to_tef_bytes(&example).unwrap();
+    let directory = TempDir::new();
+    let tef_path = directory.0.join("expr_eval.tef");
+    fs::write(&tef_path, bytes).unwrap();
+
+    for flags in [
+        vec!["--backend", "auto"],
+        vec!["--backend", "interp"],
+        vec!["--backend", "auto", "--no-gpu", "--no-jit", "--no-simd"],
+        vec!["--backend", "simd"],
+    ] {
+        let mut args: Vec<&OsStr> = vec!["run".as_ref(), tef_path.as_os_str()];
+        for f in flags {
+            args.push(f.as_ref());
+        }
+        let (status, out, err) = invoke(args);
+        assert_eq!(status, 0, "{err}");
+        assert!(out.contains("a=7(0t+-+)"), "{out}");
+    }
+
+    let (status, _, err) = invoke([
+        "run".as_ref(),
+        tef_path.as_os_str(),
+        "--backend".as_ref(),
+        "bogus".as_ref(),
+    ]);
+    assert_eq!(status, 2);
+    assert!(err.contains("--backend requires"), "{err}");
+
+    let (status, _, err) = invoke([
+        "run".as_ref(),
+        tef_path.as_os_str(),
+        "--backend".as_ref(),
+        "auto".as_ref(),
+        "--backend".as_ref(),
+        "interp".as_ref(),
+    ]);
+    assert_eq!(status, 2);
+    assert!(
+        err.contains("--backend can only be specified once"),
+        "{err}"
+    );
+}

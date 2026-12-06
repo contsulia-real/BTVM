@@ -124,7 +124,10 @@ impl Vm {
         let cid = self.controllers[index].id();
         let control = plan.map(|plan| {
             self.record_execution(cid, plan.pc, plan.opcode);
-            plan.commit(MemoryAccess::Exclusive(Self::exclusive(&mut self.memory)));
+            plan.commit(
+                MemoryAccess::Exclusive(Self::exclusive(&mut self.memory)),
+                &*self.vector_backend,
+            );
             plan.control
         });
         if writes_exec {
@@ -181,7 +184,7 @@ impl Vm {
 
         if batch.len() == 1 {
             let (index, plan) = batch.pop().unwrap();
-            if plan.commit_sharded(&mut self.memory, &mut self.pool) {
+            if plan.commit_sharded(&mut self.memory, &mut self.pool, &self.vector_backend) {
                 let cid = self.controllers[index].id();
                 self.record_execution(cid, plan.pc, plan.opcode);
                 self.single_runs += 1;
@@ -203,7 +206,14 @@ impl Vm {
         let budget = (self.pool.capacity() / batch.len()).max(1) as i64;
         let mut tasks = Vec::with_capacity(batch.len() * (budget as usize));
         for i in 0..batch.len() {
-            tcim::Plan::push_batch_tasks(&batch, i, budget, &self.memory, &mut tasks);
+            tcim::Plan::push_batch_tasks(
+                &batch,
+                i,
+                budget,
+                &self.memory,
+                &self.vector_backend,
+                &mut tasks,
+            );
         }
         self.pool.execute(tasks);
         self.parallel_batches += 1;

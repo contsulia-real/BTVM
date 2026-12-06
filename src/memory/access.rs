@@ -76,6 +76,7 @@ impl Memory {
         }
         let mut map = shard.banks.write().unwrap();
         let bank = map.entry(id).or_insert_with(alloc_bank);
+        bank.mark_host_write();
         Some(write(bank.get_mut().unwrap()))
     }
 
@@ -86,7 +87,36 @@ impl Memory {
         } else {
             banks.get_mut(&id)?
         };
+        if create {
+            bank.mark_host_write();
+        }
         Some(bank.get_mut().unwrap())
+    }
+
+    fn exclusive_bank_write(&mut self, id: i64, create: bool) -> Option<&mut PackedBank> {
+        let banks = self.shard_mut(id).banks.get_mut().unwrap();
+        let bank = if create {
+            banks.entry(id).or_insert_with(alloc_bank)
+        } else {
+            banks.get_mut(&id)?
+        };
+        bank.mark_host_write();
+        Some(bank.get_mut().unwrap())
+    }
+
+    pub fn bank_residency(&self, bank_id: i64) -> super::BankResidency {
+        self.shard(bank_id)
+            .banks
+            .read()
+            .unwrap()
+            .get(&bank_id)
+            .map_or(super::BankResidency::HostOnly, |slot| slot.residency())
+    }
+
+    pub fn set_bank_residency(&self, bank_id: i64, state: super::BankResidency) {
+        if let Some(slot) = self.shard(bank_id).banks.read().unwrap().get(&bank_id) {
+            slot.set_residency(state);
+        }
     }
 
     pub(crate) fn read_blocks(&self, address: i64, dst: &mut [u8]) {
@@ -118,7 +148,7 @@ impl Memory {
     ) {
         let (id, offset) = Self::bank_location(address);
         let range = PackedBank::block_range(offset, n);
-        if let Some(bank) = self.exclusive_bank(id, !zero) {
+        if let Some(bank) = self.exclusive_bank_write(id, !zero) {
             write(&mut bank.bytes[range]);
         }
     }
@@ -132,7 +162,9 @@ impl Memory {
     ) {
         let (id, offset) = Self::bank_location(address);
         let range = PackedBank::block_range(offset, n);
-        self.with_shared_write_bank(id, !zero, |bank| write(&mut bank.bytes[range]));
+        self.with_shared_write_bank(id, !zero, |bank| {
+            write(&mut bank.bytes[range]);
+        });
     }
 
     pub(crate) fn has_bank(&self, address: i64) -> bool {
@@ -180,7 +212,7 @@ impl Memory {
     pub fn write_trit_unchecked(&mut self, address: i64, trit: Trit) {
         let (bank, offset) = Self::bank_location(address);
         assert!(validate_trit(trit).is_ok());
-        if let Some(bank) = self.exclusive_bank(bank, trit != 0) {
+        if let Some(bank) = self.exclusive_bank_write(bank, trit != 0) {
             bank.set(offset, trit);
         }
     }
@@ -257,7 +289,9 @@ impl Memory {
             let len = src.len().min(BANK_SIZE as usize - offset);
             let (chunk, rest) = src.split_at(len);
             let first_nonzero = chunk.iter().copied().find(|&trit| trit != 0);
-            if let Some(bank) = self.exclusive_bank(bank, matches!(first_nonzero, Some(-1 | 1))) {
+            if let Some(bank) =
+                self.exclusive_bank_write(bank, matches!(first_nonzero, Some(-1 | 1)))
+            {
                 bank.write_slice(offset, chunk);
             } else {
                 assert!(first_nonzero.is_none(), "invalid trit in slice");
@@ -293,7 +327,7 @@ impl Memory {
             let len = src.len().min(BANK_SIZE as usize - offset);
             let (chunk, rest) = src.split_at(len);
             let has_nonzero = chunk.iter().any(|&trit| trit != 0);
-            if let Some(bank) = self.exclusive_bank(bank, has_nonzero) {
+            if let Some(bank) = self.exclusive_bank_write(bank, has_nonzero) {
                 bank.write_slice_valid(offset, chunk);
             }
             start += len as i64;
@@ -323,7 +357,7 @@ impl Memory {
         let (bank, offset) = Self::bank_location(start);
         let wt = width.trits() as usize;
         if offset + wt <= BANK_SIZE as usize {
-            if let Some(bank) = self.exclusive_bank(bank, value != 0) {
+            if let Some(bank) = self.exclusive_bank_write(bank, value != 0) {
                 match width {
                     Width::W27 => bank.write_w27(offset, value),
                     Width::W9 => bank.write_w9(offset, value),
@@ -384,7 +418,7 @@ impl Memory {
         let (bank_s, off_s) = Self::bank_location(src);
         if bank_d == bank_s && off_d + 27 <= BANK_SIZE as usize && off_s + 27 <= BANK_SIZE as usize
         {
-            if let Some(bank) = self.exclusive_bank(bank_d, false) {
+            if let Some(bank) = self.exclusive_bank_write(bank_d, false) {
                 let value = bank.read_w27(off_s);
                 bank.write_w27(off_d, value);
             }
@@ -405,7 +439,7 @@ impl Memory {
             && off_a + 27 <= BANK_SIZE as usize
             && off_b + 27 <= BANK_SIZE as usize
         {
-            if let Some(bank) = self.exclusive_bank(bank_d, false) {
+            if let Some(bank) = self.exclusive_bank_write(bank_d, false) {
                 let va = bank.read_w27(off_a);
                 let vb = bank.read_w27(off_b);
                 let res = compute_w27_op(op, va, vb);
@@ -477,6 +511,99 @@ impl Memory {
         Self::read_int_by(width, |trits| {
             self.read_trits_into_exclusive_unchecked(start, trits);
         })
+    }
+
+    pub(crate) fn read_w27_batch(&self, start: i64, dst: &mut [i64]) {
+        let mut cursor = 0;
+        let len = dst.len();
+        while cursor < len {
+            let addr = start + (cursor as i64) * 27;
+            let (bank_id, offset) = Self::bank_location(addr);
+            let count = ((BANK_SIZE as usize - offset) / 27).min(len - cursor);
+            if count > 0 {
+                if let Some(bank) = self.shard(bank_id).banks.read().unwrap().get(&bank_id) {
+                    let guard = bank.read().unwrap();
+                    for k in 0..count {
+                        dst[cursor + k] = guard.read_w27(offset + k * 27);
+                    }
+                } else {
+                    dst[cursor..cursor + count].fill(0);
+                }
+                cursor += count;
+            } else {
+                dst[cursor] = self.read_int_unchecked(addr, Width::W27);
+                cursor += 1;
+            }
+        }
+    }
+
+    pub(crate) fn read_w27_batch_exclusive(&mut self, start: i64, dst: &mut [i64]) {
+        let mut cursor = 0;
+        let len = dst.len();
+        while cursor < len {
+            let addr = start + (cursor as i64) * 27;
+            let (bank_id, offset) = Self::bank_location(addr);
+            let count = ((BANK_SIZE as usize - offset) / 27).min(len - cursor);
+            if count > 0 {
+                if let Some(bank) = self.exclusive_bank(bank_id, false) {
+                    for k in 0..count {
+                        dst[cursor + k] = bank.read_w27(offset + k * 27);
+                    }
+                } else {
+                    dst[cursor..cursor + count].fill(0);
+                }
+                cursor += count;
+            } else {
+                dst[cursor] = self.read_int_exclusive_unchecked(addr, Width::W27);
+                cursor += 1;
+            }
+        }
+    }
+
+    pub(crate) fn write_w27_batch(&mut self, start: i64, src: &[i64]) {
+        let mut cursor = 0;
+        let len = src.len();
+        while cursor < len {
+            let addr = start + (cursor as i64) * 27;
+            let (bank_id, offset) = Self::bank_location(addr);
+            let count = ((BANK_SIZE as usize - offset) / 27).min(len - cursor);
+            if count > 0 {
+                let slice = &src[cursor..cursor + count];
+                let all_zero = slice.iter().all(|&v| v == 0);
+                if let Some(bank) = self.exclusive_bank_write(bank_id, !all_zero) {
+                    for (k, &val) in slice.iter().enumerate() {
+                        bank.write_w27(offset + k * 27, val);
+                    }
+                }
+                cursor += count;
+            } else {
+                self.write_int_valid_unchecked(addr, Width::W27, src[cursor]);
+                cursor += 1;
+            }
+        }
+    }
+
+    pub(crate) fn write_w27_batch_shared(&self, start: i64, src: &[i64]) {
+        let mut cursor = 0;
+        let len = src.len();
+        while cursor < len {
+            let addr = start + (cursor as i64) * 27;
+            let (bank_id, offset) = Self::bank_location(addr);
+            let count = ((BANK_SIZE as usize - offset) / 27).min(len - cursor);
+            if count > 0 {
+                let slice = &src[cursor..cursor + count];
+                let all_zero = slice.iter().all(|&v| v == 0);
+                self.with_shared_write_bank(bank_id, !all_zero, |bank| {
+                    for (k, &val) in slice.iter().enumerate() {
+                        bank.write_w27(offset + k * 27, val);
+                    }
+                });
+                cursor += count;
+            } else {
+                self.write_int_valid_shared_unchecked(addr, Width::W27, src[cursor]);
+                cursor += 1;
+            }
+        }
     }
 
     fn read_int_by(width: Width, read: impl FnOnce(&mut [Trit])) -> i64 {

@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+
+pub mod backend;
 pub mod btf;
 #[cfg(feature = "std-host")]
 pub mod cli;

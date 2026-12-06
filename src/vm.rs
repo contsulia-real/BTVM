@@ -3,6 +3,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::backend::{
+    BackendCaps, BackendConfig, VectorBackend, build_vector_backend, resolve_caps,
+};
 use crate::core::{H, Trit};
 use crate::host::{Host, MemoryHost};
 use crate::isa::{OPCODE_SPECS, Opcode};
@@ -235,6 +238,8 @@ pub struct Vm {
     pub(super) memory: Arc<Memory>,
     pub(super) host: Box<dyn Host>,
     pub(super) pool: WorkerPool,
+    pub(super) backend_config: BackendConfig,
+    pub(super) vector_backend: Arc<dyn VectorBackend>,
     pub(super) decode_cache: tcim::DecodeCache,
     pub(super) block_cache: tcim::BlockCache,
     pub(super) single_runs: u64,
@@ -283,10 +288,13 @@ impl Vm {
     }
 
     pub fn with_host(memory: Memory, entry: i64, mode: ScheduleMode, host: Box<dyn Host>) -> Self {
+        let backend_config = BackendConfig::auto();
         Self {
             memory: Arc::new(memory),
             host,
             pool: WorkerPool::default(),
+            backend_config,
+            vector_backend: build_vector_backend(backend_config),
             decode_cache: tcim::DecodeCache::new(),
             block_cache: tcim::BlockCache::new(),
             single_runs: 0,
@@ -395,6 +403,19 @@ impl Vm {
 
     pub fn set_schedule_mode(&mut self, mode: ScheduleMode) {
         self.mode = mode;
+    }
+
+    pub fn backend_config(&self) -> BackendConfig {
+        self.backend_config
+    }
+
+    pub fn set_backend_config(&mut self, config: BackendConfig) {
+        self.backend_config = config;
+        self.vector_backend = build_vector_backend(config);
+    }
+
+    pub fn backend_caps(&self) -> BackendCaps {
+        resolve_caps(self.backend_config)
     }
 
     pub fn controllers(&self) -> &[Controller] {

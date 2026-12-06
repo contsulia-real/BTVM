@@ -691,3 +691,91 @@ fn direct_packed_word_codecs_match_trit_slices_at_every_phase() {
     assert_eq!(mem.allocated_bank_count(), 0);
     assert_eq!(mem.read_int_exclusive_unchecked(13, Width::W27), 0);
 }
+
+#[test]
+fn bank_residency_and_w27_batch_cover_phases_boundaries_and_sparse_zeros() {
+    use crate::memory::BankResidency;
+
+    // Pure BankResidency transition state machine.
+    let state = BankResidency::default();
+    assert_eq!(state, BankResidency::HostOnly);
+    assert!(state.needs_upload());
+    assert!(!state.needs_download());
+    assert_eq!(state.on_host_write(), BankResidency::HostOnly);
+
+    let synced = state.on_sync_to_device();
+    assert_eq!(synced, BankResidency::Synced);
+    assert!(!synced.needs_upload());
+    assert_eq!(synced.on_host_write(), BankResidency::HostDirty);
+
+    let dev_dirty = synced.on_device_write();
+    assert_eq!(dev_dirty, BankResidency::DeviceDirty);
+    assert!(dev_dirty.needs_download());
+    assert_eq!(dev_dirty.on_sync_to_host(), BankResidency::Synced);
+
+    // Sparse zero batch writes keep allocated_bank_count == 0.
+    let mut mem = Memory::new();
+    mem.add_region(region(-500, 2500, RW)).unwrap();
+    mem.write_w27_batch(-499, &[0; 16]);
+    mem.write_w27_batch_shared(100, &[0; 16]);
+    assert_eq!(mem.allocated_bank_count(), 0);
+
+    // Memory tracks host writes on synced banks without inflating PackedBank size.
+    let (bank_id, _) = Memory::bank_location(0);
+    mem.write_w27_batch(0, &[42]);
+    assert_eq!(mem.bank_residency(bank_id), BankResidency::HostOnly);
+    mem.set_bank_residency(bank_id, BankResidency::Synced);
+    assert_eq!(mem.bank_residency(bank_id), BankResidency::Synced);
+    let mut scratch = [0i64; 1];
+    mem.read_w27_batch_exclusive(0, &mut scratch);
+    assert_eq!(mem.bank_residency(bank_id), BankResidency::Synced);
+    mem.write_w27_batch(0, &[43]);
+    assert_eq!(mem.bank_residency(bank_id), BankResidency::HostDirty);
+
+    // Cross zero/Bank boundary across all 5 byte phases (-H + BANK_SIZE * k is Bank start).
+    let boundary_start = (BANK_SIZE - H) - 10 * 27 - 13;
+    let mut boundary_mem = Memory::new();
+    boundary_mem
+        .add_region(region(boundary_start - 10, 40 * 27, RW))
+        .unwrap();
+
+    let values: Vec<i64> = (0..25)
+        .map(|i| match i % 5 {
+            0 => H,
+            1 => -H,
+            2 => 0,
+            3 => 123_456_789 - i * 17,
+            _ => -(987_654_321 + i * 31),
+        })
+        .collect();
+
+    for phase in 0..5 {
+        let addr = boundary_start + phase;
+        boundary_mem.write_w27_batch(addr, &values);
+
+        let mut got_excl = vec![99; values.len()];
+        boundary_mem.read_w27_batch_exclusive(addr, &mut got_excl);
+        assert_eq!(got_excl, values, "exclusive mismatch at phase {phase}");
+
+        let mut got_shared = vec![99; values.len()];
+        boundary_mem.read_w27_batch(addr, &mut got_shared);
+        assert_eq!(got_shared, values, "shared mismatch at phase {phase}");
+
+        // Verify bit-for-bit parity against read_int.
+        for (i, &expected) in values.iter().enumerate() {
+            assert_eq!(
+                boundary_mem.read_int_unchecked(addr + (i as i64) * 27, Width::W27),
+                expected
+            );
+        }
+
+        // Shared write path matches exclusive write path.
+        let flipped: Vec<i64> = values.iter().map(|&v| -v).collect();
+        boundary_mem.write_w27_batch_shared(addr, &flipped);
+        boundary_mem.read_w27_batch(addr, &mut got_shared);
+        assert_eq!(
+            got_shared, flipped,
+            "shared write mismatch at phase {phase}"
+        );
+    }
+}

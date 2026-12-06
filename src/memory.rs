@@ -7,11 +7,13 @@ use crate::host::SysError;
 
 mod access;
 mod bank;
+mod coherence;
 #[cfg(test)]
 mod tests;
 
 pub use bank::PackedBank;
 use bank::{BANK_SHARDS, BankShard};
+pub use coherence::BankResidency;
 /// Preferred starting address (`+3^18`) for `SYS_MEM_MAP(MAP_ANY)`.
 pub const DYNAMIC_MAP_BASE: i64 = 387_420_489;
 
@@ -376,6 +378,7 @@ impl Memory {
                 }
                 let clear_start = addr.max(bank_start);
                 let clear_end = end.min(bank_end);
+                bank.mark_host_write();
                 bank.get_mut().unwrap().zero_range(
                     (clear_start - bank_start) as usize,
                     (clear_end - clear_start) as usize,

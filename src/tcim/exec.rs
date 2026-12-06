@@ -1,5 +1,4 @@
-use std::sync::OnceLock;
-
+use crate::backend::VectorBackend;
 use crate::btf::{self, FloatFormat};
 use crate::core::{self, BANK_SIZE, Trit, Width};
 use crate::isa::Opcode;
@@ -9,32 +8,6 @@ use super::{FLOAT_ELEMENT_CHUNK, INT_ELEMENT_CHUNK, MemoryAccess, Span, TRIT_CHU
 
 pub(super) fn compare(a: i64, b: i64) -> Trit {
     a.cmp(&b) as Trit
-}
-
-type LogicTable = [[u8; 243]; 243];
-
-pub(super) fn logic_table(opcode: Opcode) -> &'static LogicTable {
-    static AND: OnceLock<Box<LogicTable>> = OnceLock::new();
-    static OR: OnceLock<Box<LogicTable>> = OnceLock::new();
-    static XOR: OnceLock<Box<LogicTable>> = OnceLock::new();
-    let (slot, op): (_, fn(Trit, Trit) -> Trit) = match opcode {
-        Opcode::AND => (&AND, core::trit_and),
-        Opcode::OR => (&OR, core::trit_or),
-        Opcode::XOR => (&XOR, core::trit_xor),
-        _ => unreachable!(),
-    };
-    slot.get_or_init(|| {
-        let mut table: Box<LogicTable> = vec![[0; 243]; 243].into_boxed_slice().try_into().unwrap();
-        table[0][0] = (op(-1, -1) + 1) as u8 * 121;
-        for a in 0..243 {
-            for b in 0..243 {
-                let digit = op((a % 3) as Trit - 1, (b % 3) as Trit - 1) + 1;
-                // The upper four digits are the previously computed smaller pair.
-                table[a][b] = digit as u8 + 3 * (table[a / 3][b / 3] % 81);
-            }
-        }
-        table
-    })
 }
 
 pub(super) fn scalar_logic(op: Opcode, a: Trit, b: Trit) -> Trit {
@@ -51,6 +24,7 @@ pub(super) fn scalar_logic(op: Opcode, a: Trit, b: Trit) -> Trit {
 // A bounded raw-byte snapshot avoids holding any two Bank locks together.
 pub(super) fn packed_vector(
     memory: &mut MemoryAccess<'_>,
+    backend: &dyn VectorBackend,
     op: Opcode,
     dst: Span,
     inputs: &[Span],
@@ -102,12 +76,15 @@ pub(super) fn packed_vector(
         if packed {
             packed_chunk(
                 memory,
-                op,
-                address,
+                backend,
                 inputs,
-                pos,
-                len as usize / 5,
-                value as Trit,
+                PackedChunk {
+                    op,
+                    address,
+                    pos,
+                    n: len as usize / 5,
+                    value: value as Trit,
+                },
             );
         } else {
             scalar_chunk(
@@ -124,15 +101,27 @@ pub(super) fn packed_vector(
     }
 }
 
-pub(super) fn packed_chunk(
-    memory: &mut MemoryAccess<'_>,
+pub(super) struct PackedChunk {
     op: Opcode,
     address: i64,
-    inputs: &[Span],
     pos: i64,
     n: usize,
     value: Trit,
+}
+
+pub(super) fn packed_chunk(
+    memory: &mut MemoryAccess<'_>,
+    backend: &dyn VectorBackend,
+    inputs: &[Span],
+    chunk: PackedChunk,
 ) {
+    let PackedChunk {
+        op,
+        address,
+        pos,
+        n,
+        value,
+    } = chunk;
     let mut bytes = [0; TRIT_CHUNK];
     let bytes = &mut bytes[..n];
     let constant = match op {
@@ -143,15 +132,12 @@ pub(super) fn packed_chunk(
     if constant.is_none() {
         memory.read_blocks(inputs[0].start + pos, bytes);
         match op {
-            Opcode::NOT => bytes.iter_mut().for_each(|x| *x = 242 - *x),
+            Opcode::NOT => backend.packed_not(bytes),
             Opcode::COPY => (),
             _ => {
                 let mut rhs = [0; TRIT_CHUNK];
                 memory.read_blocks(inputs[1].start + pos, &mut rhs[..n]);
-                let table = logic_table(op);
-                for (x, &y) in bytes.iter_mut().zip(&rhs) {
-                    *x = table[*x as usize][y as usize];
-                }
+                backend.packed_logic(op, bytes, &rhs[..n]);
             }
         }
     }
@@ -217,10 +203,50 @@ pub(super) fn fill(memory: &mut MemoryAccess<'_>, destination: Span, value: i64)
 
 pub(super) fn reduce(
     memory: &mut MemoryAccess<'_>,
+    backend: &dyn VectorBackend,
     destination: Span,
     inputs: &[Span],
     count: i64,
 ) -> i64 {
+    if destination.element_trits == 27 && inputs[0].element_trits == 27 {
+        let mut lhs_vals = [0i64; INT_ELEMENT_CHUNK];
+        let mut rhs_vals = [0i64; INT_ELEMENT_CHUNK];
+        let mut weight_trits = [0 as Trit; INT_ELEMENT_CHUNK];
+        let mut acc = 0i64;
+        for i in (0..count).step_by(INT_ELEMENT_CHUNK) {
+            let elements = (count - i).min(INT_ELEMENT_CHUNK as i64) as usize;
+            memory.read_w27_batch(inputs[0].element(i), &mut lhs_vals[..elements]);
+            let partial = match inputs.get(1) {
+                Some(rhs) if rhs.element_trits == 1 => {
+                    memory.read_into(rhs.element(i), &mut weight_trits[..elements]);
+                    backend.tdot_w27(&lhs_vals[..elements], &weight_trits[..elements])
+                }
+                Some(rhs) if rhs.element_trits == 27 => {
+                    memory.read_w27_batch(rhs.element(i), &mut rhs_vals[..elements]);
+                    backend.dot_w27(&lhs_vals[..elements], &rhs_vals[..elements])
+                }
+                Some(rhs) => {
+                    let rhs_width = rhs.element_trits as usize;
+                    let mut raw = [0 as Trit; INT_ELEMENT_CHUNK * 27];
+                    let weights = &mut raw[..elements * rhs_width];
+                    memory.read_into(rhs.element(i), weights);
+                    lhs_vals[..elements]
+                        .iter()
+                        .zip(
+                            weights
+                                .chunks_exact(rhs_width)
+                                .map(core::decode_int_unchecked),
+                        )
+                        .map(|(&a, b)| i128::from(a) * i128::from(b))
+                        .sum()
+                }
+                None => backend.sum_w27(&lhs_vals[..elements]),
+            };
+            acc = core::reduce_balanced(i128::from(acc) + partial, 27);
+        }
+        return acc;
+    }
+
     let mut a = [0; INT_ELEMENT_CHUNK * 27];
     let mut b = [0; INT_ELEMENT_CHUNK * 27];
     let width = destination.element_trits as usize;
@@ -228,21 +254,15 @@ pub(super) fn reduce(
     if let Some(rhs) = inputs.get(1)
         && rhs.element_trits == 1
     {
+        let lhs_width = inputs[0].mode.int_width();
         for i in (0..count).step_by(INT_ELEMENT_CHUNK) {
             let elements = (count - i).min(INT_ELEMENT_CHUNK as i64) as usize;
             let lhs = &mut a[..elements * width];
             let weights = &mut b[..elements];
             memory.read_into(inputs[0].element(i), lhs);
             memory.read_into(rhs.element(i), weights);
-            let mut partial: i64 = 0;
-            for (slot, &w) in lhs.chunks_exact(width).zip(weights.iter()) {
-                if w == 1 {
-                    partial += core::decode_int_unchecked(slot);
-                } else if w == -1 {
-                    partial -= core::decode_int_unchecked(slot);
-                }
-            }
-            acc = core::reduce_balanced(i128::from(acc) + i128::from(partial), width as u32);
+            let partial = backend.tdot_trits(lhs_width, lhs, weights);
+            acc = core::reduce_balanced(i128::from(acc) + partial, width as u32);
         }
         return acc;
     }
@@ -274,6 +294,7 @@ pub(super) fn reduce(
 
 pub(super) fn apply_lut(
     memory: &mut MemoryAccess<'_>,
+    backend: &dyn VectorBackend,
     destination: Span,
     inputs: &[Span],
     table: &[Trit; 27],
@@ -288,15 +309,14 @@ pub(super) fn apply_lut(
         memory.read_into(inputs[0].start + offset, output);
         memory.read_into(inputs[1].start + offset, &mut b[..len]);
         memory.read_into(inputs[2].start + offset, &mut c[..len]);
-        for (i, value) in output.iter_mut().enumerate() {
-            *value = core::lut3(table, *value, b[i], c[i]);
-        }
+        backend.lut3(output, &b[..len], &c[..len], table);
         memory.write_trits(destination.start + offset, output);
     }
 }
 
 pub(super) fn apply_integer_batch(
     memory: &mut MemoryAccess<'_>,
+    backend: &dyn VectorBackend,
     opcode: Opcode,
     width: Width,
     destination: Span,
@@ -316,6 +336,24 @@ pub(super) fn apply_integer_batch(
         destination.write(memory, 0, result);
         return;
     }
+    if width == Width::W27 {
+        let mut a_vals = [0i64; INT_ELEMENT_CHUNK];
+        let mut b_vals = [0i64; INT_ELEMENT_CHUNK];
+        let mut out_vals = [0i64; INT_ELEMENT_CHUNK];
+        for i in (0..count).step_by(INT_ELEMENT_CHUNK) {
+            let elements = (count - i).min(INT_ELEMENT_CHUNK as i64) as usize;
+            memory.read_w27_batch(inputs[0].element(i), &mut a_vals[..elements]);
+            memory.read_w27_batch(inputs[1].element(i), &mut b_vals[..elements]);
+            backend.int_w27_binop(
+                opcode,
+                &mut out_vals[..elements],
+                &a_vals[..elements],
+                &b_vals[..elements],
+            );
+            memory.write_w27_batch(destination.element(i), &out_vals[..elements]);
+        }
+        return;
+    }
     let mut a = [0; INT_ELEMENT_CHUNK * 27];
     let mut b = [0; INT_ELEMENT_CHUNK * 27];
     let w = width.trits() as usize;
@@ -324,30 +362,7 @@ pub(super) fn apply_integer_batch(
         let (output, rhs) = (&mut a[..len], &mut b[..len]);
         memory.read_into(inputs[0].element(i), output);
         memory.read_into(inputs[1].element(i), rhs);
-        match opcode {
-            Opcode::ADD => {
-                for (slot, rhs) in output.chunks_exact_mut(w).zip(rhs.chunks_exact(w)) {
-                    let a = core::decode_int_unchecked(slot);
-                    let b = core::decode_int_unchecked(rhs);
-                    core::encode_int_unchecked(core::add_mod(a, b, wt), slot);
-                }
-            }
-            Opcode::SUB => {
-                for (slot, rhs) in output.chunks_exact_mut(w).zip(rhs.chunks_exact(w)) {
-                    let a = core::decode_int_unchecked(slot);
-                    let b = core::decode_int_unchecked(rhs);
-                    core::encode_int_unchecked(core::sub_mod(a, b, wt), slot);
-                }
-            }
-            Opcode::MUL => {
-                for (slot, rhs) in output.chunks_exact_mut(w).zip(rhs.chunks_exact(w)) {
-                    let a = core::decode_int_unchecked(slot);
-                    let b = core::decode_int_unchecked(rhs);
-                    core::encode_int_unchecked(core::mul_mod(a, b, wt), slot);
-                }
-            }
-            _ => unreachable!("opcode has no batched integer arithmetic"),
-        }
+        backend.int_binop_trits(opcode, width, output, rhs);
         memory.write_trits(destination.element(i), output);
     }
 }
@@ -418,6 +433,7 @@ pub(super) fn apply_element(
 
 pub(super) fn apply_float_batch(
     memory: &mut MemoryAccess<'_>,
+    backend: &dyn VectorBackend,
     opcode: Opcode,
     format: FloatFormat,
     destination: Span,
@@ -451,20 +467,9 @@ pub(super) fn apply_float_batch(
         memory.read_into(inputs[0].element(i), output);
         if let Some(input) = inputs.get(1) {
             memory.read_into(input.element(i), rhs);
-        }
-        for (slot, rhs) in output.chunks_exact_mut(w).zip(rhs.chunks_exact(w)) {
-            let a = format.decode_unchecked(slot);
-            let value = match opcode {
-                FADD => btf::fadd(a, format.decode_unchecked(rhs), format),
-                FSUB => btf::fsub(a, format.decode_unchecked(rhs), format),
-                FMUL => btf::fmul(a, format.decode_unchecked(rhs), format),
-                FDIV => btf::fdiv(a, format.decode_unchecked(rhs), format),
-                FNEG => btf::fneg(a),
-                FABS => btf::fabs(a),
-                FSQRT => btf::fsqrt(a, format),
-                _ => unreachable!("opcode has no batched floating-point arithmetic"),
-            };
-            format.encode_into(value, slot);
+            backend.float_binop_trits(opcode, format, output, rhs);
+        } else {
+            backend.float_unary_trits(opcode, format, output);
         }
         memory.write_trits(destination.element(i), output);
     }

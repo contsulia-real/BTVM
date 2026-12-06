@@ -1,6 +1,8 @@
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{LockResult, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use super::BankResidency;
 use crate::core::{
     BANK_SIZE, CoreError, H, PACKED_BANK_BYTES, Trit, UNPACK_5TRITS, ZERO_PACKED_BYTE,
     validate_trit,
@@ -25,6 +27,16 @@ impl PackedBank {
         assert!(offset < BANK_SIZE as usize);
         let byte = self.bytes[offset / 5];
         (byte / Self::POWERS[offset % 5] % 3) as Trit - 1
+    }
+
+    #[inline]
+    pub fn raw_bytes(&self) -> &[u8; PACKED_BANK_BYTES] {
+        &self.bytes
+    }
+
+    #[inline]
+    pub fn raw_bytes_mut(&mut self) -> &mut [u8; PACKED_BANK_BYTES] {
+        &mut self.bytes
     }
 
     pub fn set(&mut self, offset: usize, trit: Trit) {
@@ -334,12 +346,54 @@ impl std::hash::Hasher for BankIdHasher {
     }
 }
 
-pub(super) type BankMap =
-    HashMap<i64, Box<RwLock<PackedBank>>, std::hash::BuildHasherDefault<BankIdHasher>>;
+#[derive(Default)]
+pub(super) struct BankSlot {
+    data: RwLock<PackedBank>,
+    residency: AtomicU8,
+}
+
+impl BankSlot {
+    #[inline]
+    pub(super) fn residency(&self) -> BankResidency {
+        BankResidency::from_u8(self.residency.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    pub(super) fn set_residency(&self, state: BankResidency) {
+        self.residency.store(state as u8, Ordering::Release);
+    }
+
+    #[inline]
+    pub(super) fn mark_host_write(&self) {
+        let cur = BankResidency::from_u8(self.residency.load(Ordering::Relaxed));
+        let next = cur.on_host_write();
+        if next != cur {
+            self.residency.store(next as u8, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(super) fn read(&self) -> LockResult<RwLockReadGuard<'_, PackedBank>> {
+        self.data.read()
+    }
+
+    #[inline]
+    pub(super) fn write(&self) -> LockResult<RwLockWriteGuard<'_, PackedBank>> {
+        self.mark_host_write();
+        self.data.write()
+    }
+
+    #[inline]
+    pub(super) fn get_mut(&mut self) -> LockResult<&mut PackedBank> {
+        self.data.get_mut()
+    }
+}
+
+pub(super) type BankMap = HashMap<i64, Box<BankSlot>, std::hash::BuildHasherDefault<BankIdHasher>>;
 
 #[cold]
 #[inline(never)]
-pub(super) fn alloc_bank() -> Box<RwLock<PackedBank>> {
+pub(super) fn alloc_bank() -> Box<BankSlot> {
     Box::default()
 }
 

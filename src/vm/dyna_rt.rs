@@ -185,7 +185,10 @@ impl Vm {
             let writes_exec = plan.writes_exec_region;
             let control = plan.control;
             self.record_execution(cid, plan.pc, plan.opcode);
-            plan.commit(MemoryAccess::Exclusive(Self::exclusive(&mut self.memory)));
+            plan.commit(
+                MemoryAccess::Exclusive(Self::exclusive(&mut self.memory)),
+                &*self.vector_backend,
+            );
             if writes_exec {
                 Self::exclusive(&mut self.memory).bump_code_epoch();
             }

@@ -1,6 +1,7 @@
-use super::exec::{logic_table, scalar_logic};
+use super::exec::scalar_logic;
 use super::planner::Planner;
 use super::*;
+use crate::backend::{ScalarBackend, logic_table};
 use crate::core::{BANK_SIZE, H, encode_balanced_i64};
 use crate::isa::{AddrDesc, Instruction, Operand, QtyDesc, TargetDesc, encode_instruction};
 use crate::memory::{MemoryRegion, Permissions};
@@ -182,9 +183,9 @@ pub(super) fn commit_vector(memory: &mut Memory, instruction: &str, shared: bool
     let mut cache = DecodeCache::new();
     let plan = plan(memory, &mut cache, vm.controllers(), 0, shared).unwrap();
     if shared {
-        plan.commit(MemoryAccess::Shared(memory));
+        plan.commit(MemoryAccess::Shared(memory), &ScalarBackend);
     } else {
-        plan.commit(MemoryAccess::Exclusive(memory));
+        plan.commit(MemoryAccess::Exclusive(memory), &ScalarBackend);
     }
 }
 
