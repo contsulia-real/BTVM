@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 use btvm::core::{add_mod, div_trunc, mul_mod, neg_val, rem_trunc, sub_mod, trit_not};
 
@@ -34,17 +34,17 @@ impl ConstVal {
     }
 }
 
-fn mark_place(place: Place, out: &mut HashSet<LocalId>) {
+fn mark_place(place: Place, out: &mut [bool]) {
     if let PlaceRoot::Local(id) = place.root {
-        out.insert(id);
+        out[id.0] = true;
     }
 }
 
-pub(super) fn collect_addr_taken(func: &MirFunc, ranges: &[(i64, i64)]) -> HashSet<LocalId> {
-    let mut out = HashSet::new();
+pub(super) fn collect_addr_taken(func: &MirFunc, ranges: &[(i64, i64)]) -> Vec<bool> {
+    let mut out = vec![false; func.locals.len()];
     for local in &func.locals {
         if local.ty.is_composite() {
-            out.insert(local.id);
+            out[local.id.0] = true;
         }
     }
     for bb in &func.blocks {
@@ -123,7 +123,7 @@ pub(super) fn collect_addr_taken(func: &MirFunc, ranges: &[(i64, i64)]) -> HashS
                 if let PlaceRoot::Local(id) = p.root
                     && (p.offset_trits != 0 || p.ty != func.locals[id.0].ty)
                 {
-                    out.insert(id);
+                    out[id.0] = true;
                 }
             });
         }
@@ -131,18 +131,44 @@ pub(super) fn collect_addr_taken(func: &MirFunc, ranges: &[(i64, i64)]) -> HashS
             if let PlaceRoot::Local(id) = p.root
                 && (p.offset_trits != 0 || p.ty != func.locals[id.0].ty)
             {
-                out.insert(id);
+                out[id.0] = true;
             }
         });
     }
-    // Expand address-taken set across any MirLocals that share physical stack storage.
-    let initial: Vec<LocalId> = out.iter().copied().collect();
-    for local in &func.locals {
-        if initial
-            .iter()
-            .any(|&taken| locals_overlap(local.id, taken, ranges))
-        {
-            out.insert(local.id);
+    // Expand address-taken set across any MirLocals that share physical stack storage in O(L log L).
+    let mut raw: Vec<(i64, i64)> = out
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &taken)| {
+            if !taken {
+                return None;
+            }
+            let (s, e) = ranges[idx];
+            (s < e).then_some((s, e))
+        })
+        .collect();
+    if !raw.is_empty() {
+        raw.sort_unstable();
+        let mut merged: Vec<(i64, i64)> = Vec::with_capacity(raw.len());
+        for (s, e) in raw {
+            if let Some(last) = merged.last_mut()
+                && s <= last.1
+            {
+                last.1 = last.1.max(e);
+            } else {
+                merged.push((s, e));
+            }
+        }
+        for (idx, taken) in out.iter_mut().enumerate() {
+            if !*taken {
+                let (s, e) = ranges[idx];
+                if s < e {
+                    let pos = merged.partition_point(|&(_, me)| me <= s);
+                    if pos < merged.len() && merged[pos].0 < e {
+                        *taken = true;
+                    }
+                }
+            }
         }
     }
     out
@@ -183,11 +209,7 @@ fn invalidate_written_places(
     });
 }
 
-fn resolve_place(
-    place: Place,
-    copies: &HashMap<LocalId, Place>,
-    addr_taken: &HashSet<LocalId>,
-) -> Place {
+fn resolve_place(place: Place, copies: &HashMap<LocalId, Place>, addr_taken: &[bool]) -> Place {
     if let Some(id) = trackable(place, addr_taken)
         && let Some(&alias) = copies.get(&id)
         && alias.ty == place.ty
@@ -250,7 +272,7 @@ fn eval_binary(op: BinaryOp, lhs: ConstVal, rhs: ConstVal) -> Option<ConstVal> {
 fn get_const(
     place: Place,
     consts: &HashMap<LocalId, ConstVal>,
-    addr_taken: &HashSet<LocalId>,
+    addr_taken: &[bool],
 ) -> Option<ConstVal> {
     trackable(place, addr_taken).and_then(|id| consts.get(&id).copied())
 }
@@ -259,7 +281,7 @@ fn update_const_copy_state(
     stmt: &MirStmt,
     consts: &mut HashMap<LocalId, ConstVal>,
     copies: &mut HashMap<LocalId, Place>,
-    addr_taken: &HashSet<LocalId>,
+    addr_taken: &[bool],
     ranges: &[(i64, i64)],
 ) {
     match stmt {
@@ -307,7 +329,7 @@ fn update_const_copy_state(
 fn try_fold_stmt(
     stmt: &MirStmt,
     consts: &HashMap<LocalId, ConstVal>,
-    addr_taken: &HashSet<LocalId>,
+    addr_taken: &[bool],
 ) -> Option<MirStmt> {
     match stmt {
         MirStmt::Copy { dst, src } => get_const(*src, consts, addr_taken)
@@ -407,7 +429,7 @@ fn try_fold_stmt(
 fn simulate_block_consts(
     bb: &BasicBlock,
     in_consts: &HashMap<LocalId, ConstVal>,
-    addr_taken: &HashSet<LocalId>,
+    addr_taken: &[bool],
     ranges: &[(i64, i64)],
 ) -> HashMap<LocalId, ConstVal> {
     let mut consts = in_consts.clone();
@@ -424,7 +446,7 @@ fn simulate_block_consts(
 
 pub(super) fn compute_block_entry_consts(
     func: &MirFunc,
-    addr_taken: &HashSet<LocalId>,
+    addr_taken: &[bool],
     ranges: &[(i64, i64)],
 ) -> Vec<Option<HashMap<LocalId, ConstVal>>> {
     let n = func.blocks.len();
@@ -463,8 +485,8 @@ pub(super) fn compute_block_entry_consts(
         if idx != 0 && entry[idx].as_ref() == Some(&in_map) {
             continue;
         }
-        entry[idx] = Some(in_map.clone());
         let new_out = simulate_block_consts(&func.blocks[idx], &in_map, addr_taken, ranges);
+        entry[idx] = Some(in_map);
         if exit[idx].as_ref() != Some(&new_out) {
             exit[idx] = Some(new_out);
             for s in term_succs(&func.blocks[idx].term) {
@@ -481,7 +503,7 @@ pub(super) fn compute_block_entry_consts(
 pub(super) fn optimize_block(
     bb: &mut BasicBlock,
     in_consts: &HashMap<LocalId, ConstVal>,
-    addr_taken: &HashSet<LocalId>,
+    addr_taken: &[bool],
     ranges: &[(i64, i64)],
 ) -> bool {
     let mut changed = false;

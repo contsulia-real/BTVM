@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 
 use crate::ast::BinaryOp;
 use crate::mir::*;
@@ -82,7 +82,8 @@ pub(super) fn thread_empty_gotos(func: &mut MirFunc) -> bool {
 pub(super) fn eliminate_dead_writes_with_live_out(
     bb: &mut BasicBlock,
     live_out: &LiveRanges,
-    addr_taken: &HashSet<LocalId>,
+    addr_taken: &[bool],
+    all_trackable: &LiveRanges,
     ranges: &[(i64, i64)],
 ) -> bool {
     let mut live = live_out.clone();
@@ -97,7 +98,7 @@ pub(super) fn eliminate_dead_writes_with_live_out(
             keep[idx] = false;
             continue;
         }
-        transfer_stmt_liveness(stmt, &mut live, addr_taken, ranges);
+        transfer_stmt_liveness(stmt, &mut live, addr_taken, all_trackable, ranges);
     }
 
     if keep.iter().any(|&k| !k) {
@@ -174,7 +175,8 @@ fn try_retarget_producer(
 pub(super) fn forward_single_use_temp_copies(
     bb: &mut BasicBlock,
     live_out: &LiveRanges,
-    addr_taken: &HashSet<LocalId>,
+    addr_taken: &[bool],
+    all_trackable: &LiveRanges,
     ranges: &[(i64, i64)],
 ) -> bool {
     if bb.stmts.len() < 2 {
@@ -194,7 +196,13 @@ pub(super) fn forward_single_use_temp_copies(
             src: tmp,
         } = bb.stmts[copy_idx]
         else {
-            transfer_stmt_liveness(&bb.stmts[copy_idx], &mut live, addr_taken, ranges);
+            transfer_stmt_liveness(
+                &bb.stmts[copy_idx],
+                &mut live,
+                addr_taken,
+                all_trackable,
+                ranges,
+            );
             continue;
         };
 
@@ -211,7 +219,13 @@ pub(super) fn forward_single_use_temp_copies(
         });
 
         let Some(_tid) = can_try else {
-            transfer_stmt_liveness(&bb.stmts[copy_idx], &mut live, addr_taken, ranges);
+            transfer_stmt_liveness(
+                &bb.stmts[copy_idx],
+                &mut live,
+                addr_taken,
+                all_trackable,
+                ranges,
+            );
             continue;
         };
 
@@ -245,7 +259,13 @@ pub(super) fn forward_single_use_temp_copies(
             keep[copy_idx] = false;
             changed = true;
         } else {
-            transfer_stmt_liveness(&bb.stmts[copy_idx], &mut live, addr_taken, ranges);
+            transfer_stmt_liveness(
+                &bb.stmts[copy_idx],
+                &mut live,
+                addr_taken,
+                all_trackable,
+                ranges,
+            );
         }
     }
 
@@ -256,36 +276,252 @@ pub(super) fn forward_single_use_temp_copies(
     changed
 }
 
+pub(super) fn eliminate_single_use_vec_temp_copies(
+    func: &mut MirFunc,
+    ranges: &[(i64, i64)],
+) -> bool {
+    let n = func.locals.len();
+    if n == 0 {
+        return false;
+    }
+    let mut ref_counts = vec![0u32; n];
+    let mut ineligible = vec![false; n];
+
+    let mut intervals: Vec<(i64, i64, usize)> = ranges
+        .iter()
+        .enumerate()
+        .filter_map(|(id, &(s, e))| (s < e).then_some((s, e, id)))
+        .collect();
+    intervals.sort_unstable();
+    let mut max_end = i64::MIN;
+    let mut prev_id = None;
+    for (s, e, id) in intervals {
+        if s < max_end {
+            ineligible[id] = true;
+            if let Some(pid) = prev_id {
+                ineligible[pid] = true;
+            }
+        }
+        if e > max_end {
+            max_end = e;
+            prev_id = Some(id);
+        }
+    }
+
+    for bb in &func.blocks {
+        for stmt in &bb.stmts {
+            match stmt {
+                MirStmt::AddrOf { src, .. } => {
+                    if let PlaceRoot::Local(id) = src.root {
+                        ineligible[id.0] = true;
+                    }
+                }
+                MirStmt::IndexAddr { base, .. } => {
+                    if let PlaceRoot::Local(id) = base.root {
+                        ineligible[id.0] = true;
+                    }
+                }
+                MirStmt::DynamicIndexAddr { data_addr, .. } => {
+                    if let PlaceRoot::Local(id) = data_addr.root {
+                        ineligible[id.0] = true;
+                    }
+                }
+                MirStmt::PtrOffset { ptr, .. } => {
+                    if let PlaceRoot::Local(id) = ptr.root {
+                        ineligible[id.0] = true;
+                    }
+                }
+                MirStmt::AsmBlock { .. } => {
+                    visit_stmt_places(stmt, |p, _| {
+                        if let PlaceRoot::Local(id) | PlaceRoot::IndirectLocal(id) = p.root {
+                            ineligible[id.0] = true;
+                        }
+                    });
+                }
+                MirStmt::Call { args, .. }
+                | MirStmt::IfaceCall { args, .. }
+                | MirStmt::ClosureCall { args, .. } => {
+                    for arg in args {
+                        if let CallArg::ByAddr(p) = arg
+                            && let PlaceRoot::Local(id) = p.root
+                        {
+                            ineligible[id.0] = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            visit_stmt_places(stmt, |p, _| match p.root {
+                PlaceRoot::Local(id) => {
+                    ref_counts[id.0] += 1;
+                    if p.offset_trits != 0 || p.ty != func.locals[id.0].ty {
+                        ineligible[id.0] = true;
+                    }
+                }
+                PlaceRoot::IndirectLocal(id) => {
+                    ineligible[id.0] = true;
+                    ref_counts[id.0] += 1;
+                }
+                _ => {}
+            });
+        }
+        visit_term_places(&bb.term, |p| match p.root {
+            PlaceRoot::Local(id) => {
+                ref_counts[id.0] += 1;
+                if p.offset_trits != 0 || p.ty != func.locals[id.0].ty {
+                    ineligible[id.0] = true;
+                }
+            }
+            PlaceRoot::IndirectLocal(id) => {
+                ineligible[id.0] = true;
+                ref_counts[id.0] += 1;
+            }
+            _ => {}
+        });
+    }
+
+    let mut changed = false;
+    for bb in &mut func.blocks {
+        if bb.stmts.len() < 2 {
+            continue;
+        }
+        let mut keep = vec![true; bb.stmts.len()];
+        let mut bb_changed = false;
+        let mut i = 0usize;
+        while i < bb.stmts.len() {
+            let tmp = match &bb.stmts[i] {
+                MirStmt::VecFillConstInt { dst, .. }
+                | MirStmt::VecFillConstTrit { dst, .. }
+                | MirStmt::VecFillConstBool { dst, .. }
+                | MirStmt::VecUnary { dst, .. }
+                | MirStmt::VecBinary { dst, .. } => *dst,
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            let PlaceRoot::Local(tid) = tmp.root else {
+                i += 1;
+                continue;
+            };
+            if tmp.offset_trits != 0 || ineligible[tid.0] || ref_counts[tid.0] != 2 {
+                i += 1;
+                continue;
+            }
+            let mut next = i + 1;
+            let mut blocked = false;
+            while next < bb.stmts.len() {
+                match bb.stmts[next] {
+                    MirStmt::SourceLine(_) => next += 1,
+                    MirStmt::LifetimeStart(lid) if lid != tid => next += 1,
+                    MirStmt::Copy { .. } => break,
+                    _ => {
+                        blocked = true;
+                        break;
+                    }
+                }
+            }
+            if blocked || next >= bb.stmts.len() {
+                i += 1;
+                continue;
+            }
+            let MirStmt::Copy { dst: target, src } = bb.stmts[next] else {
+                i += 1;
+                continue;
+            };
+            if src != tmp
+                || target.ty != tmp.ty
+                || !matches!(
+                    target.root,
+                    PlaceRoot::Local(_)
+                        | PlaceRoot::Param(_)
+                        | PlaceRoot::Global(_)
+                        | PlaceRoot::ReturnSlot
+                )
+            {
+                i += 1;
+                continue;
+            }
+            let target_overlap_lifetime =
+                (i + 1..next).any(|k| matches!(bb.stmts[k], MirStmt::LifetimeStart(lid) if matches!(target.root, PlaceRoot::Local(t_id) if locals_overlap(lid, t_id, ranges))));
+            if target_overlap_lifetime {
+                i += 1;
+                continue;
+            }
+            let retargeted = match &mut bb.stmts[i] {
+                MirStmt::VecFillConstInt { dst, .. }
+                | MirStmt::VecFillConstTrit { dst, .. }
+                | MirStmt::VecFillConstBool { dst, .. } => {
+                    *dst = target;
+                    true
+                }
+                MirStmt::VecUnary {
+                    dst, src: u_src, ..
+                } if !place_may_overlap(target, *u_src, ranges) || *u_src == target => {
+                    *dst = target;
+                    true
+                }
+                MirStmt::VecBinary { dst, lhs, rhs, .. }
+                    if (!place_may_overlap(target, *lhs, ranges) || *lhs == target)
+                        && (!place_may_overlap(target, *rhs, ranges) || *rhs == target) =>
+                {
+                    *dst = target;
+                    true
+                }
+                _ => false,
+            };
+            if retargeted {
+                keep[next] = false;
+                bb_changed = true;
+                changed = true;
+                i = next + 1;
+            } else {
+                i += 1;
+            }
+        }
+        if bb_changed {
+            let mut iter = keep.into_iter();
+            bb.stmts.retain(|_| iter.next().unwrap());
+        }
+    }
+    changed
+}
+
 pub(super) fn compact_unused_locals(func: &mut MirFunc, types: &TypeRegistry) {
-    let mut used: HashSet<LocalId> = HashSet::new();
+    let mut used = vec![false; func.locals.len()];
     for bb in &func.blocks {
         for stmt in &bb.stmts {
             visit_stmt_places(stmt, |p, _| {
                 if let PlaceRoot::Local(id) | PlaceRoot::IndirectLocal(id) = p.root {
-                    used.insert(id);
+                    used[id.0] = true;
                 }
             });
         }
         visit_term_places(&bb.term, |p| {
             if let PlaceRoot::Local(id) | PlaceRoot::IndirectLocal(id) = p.root {
-                used.insert(id);
+                used[id.0] = true;
             }
         });
     }
 
     for bb in &mut func.blocks {
         bb.stmts
-            .retain(|s| !matches!(s, MirStmt::LifetimeStart(lid) if !used.contains(lid)));
+            .retain(|s| !matches!(s, MirStmt::LifetimeStart(lid) if !used[lid.0]));
     }
 
     let mut intervals: Vec<(i64, i64, LocalId)> = used
         .iter()
-        .filter_map(|&lid| {
-            let width = i64::from(types.width_trits(func.locals[lid.0].ty));
+        .enumerate()
+        .filter_map(|(idx, &is_used)| {
+            if !is_used {
+                return None;
+            }
+            let lid = LocalId(idx);
+            let width = i64::from(types.width_trits(func.locals[idx].ty));
             if width <= 0 {
                 return None;
             }
-            let end = func.locals[lid.0].fp_neg_offset;
+            let end = func.locals[idx].fp_neg_offset;
             let start = end - width;
             Some((start, end, lid))
         })
@@ -317,7 +553,10 @@ pub(super) fn compact_unused_locals(func: &mut MirFunc, types: &TypeRegistry) {
     func.locals_trits = cur;
 }
 
-pub(super) fn prune_unreachable_funcs(mir: &mut MirProgram, extra_roots: &[crate::hir::FuncId]) {
+pub(super) fn prune_unreachable_funcs(
+    mir: &mut MirProgram,
+    extra_roots: &mut [crate::hir::FuncId],
+) {
     if mir.funcs.is_empty() {
         return;
     }
@@ -331,7 +570,7 @@ pub(super) fn prune_unreachable_funcs(mir: &mut MirProgram, extra_roots: &[crate
         reachable_funcs[mir.main_id.0] = true;
         queue.push_back(mir.main_id.0);
     }
-    for &root in extra_roots {
+    for &root in extra_roots.iter() {
         if root.0 < num_funcs && !reachable_funcs[root.0] {
             reachable_funcs[root.0] = true;
             queue.push_back(root.0);
@@ -435,6 +674,11 @@ pub(super) fn prune_unreachable_funcs(mir: &mut MirProgram, extra_roots: &[crate
         }
     }
 
+    for root in extra_roots.iter_mut() {
+        if let Some(Some(new_id)) = func_remap.get(root.0) {
+            *root = *new_id;
+        }
+    }
     mir.main_id = if mir.main_id.0 < func_remap.len() {
         func_remap[mir.main_id.0].unwrap_or(crate::hir::FuncId(0))
     } else {
@@ -480,10 +724,18 @@ pub(super) fn compact_unreachable_blocks(func: &mut MirFunc) {
 }
 
 pub(super) fn merge_linear_gotos(func: &mut MirFunc) -> bool {
+    let n = func.blocks.len();
+    if n < 2 {
+        return false;
+    }
+    let mut dead = vec![false; n];
     let mut merged_any = false;
     loop {
-        let mut preds = vec![0usize; func.blocks.len()];
-        for bb in &func.blocks {
+        let mut preds = vec![0usize; n];
+        for (idx, bb) in func.blocks.iter().enumerate() {
+            if dead[idx] {
+                continue;
+            }
             match bb.term {
                 MirTerm::Goto(t) => preds[t.0] += 1,
                 MirTerm::BranchBool {
@@ -518,21 +770,23 @@ pub(super) fn merge_linear_gotos(func: &mut MirFunc) -> bool {
             }
         }
         let mut changed = false;
-        for idx in 0..func.blocks.len() {
-            let MirTerm::Goto(target) = func.blocks[idx].term else {
-                continue;
-            };
-            if target.0 == 0 || target.0 == idx || preds[target.0] != 1 {
+        for idx in 0..n {
+            if dead[idx] {
                 continue;
             }
-            let stmts = std::mem::take(&mut func.blocks[target.0].stmts);
-            let term = std::mem::replace(&mut func.blocks[target.0].term, MirTerm::Return);
-            func.blocks[idx].stmts.extend(stmts);
-            func.blocks[idx].term = term;
-            preds[target.0] = 0;
-            changed = true;
-            merged_any = true;
-            break;
+            while let MirTerm::Goto(target) = func.blocks[idx].term {
+                if target.0 == 0 || target.0 == idx || dead[target.0] || preds[target.0] != 1 {
+                    break;
+                }
+                let stmts = std::mem::take(&mut func.blocks[target.0].stmts);
+                let term = std::mem::replace(&mut func.blocks[target.0].term, MirTerm::Return);
+                func.blocks[idx].stmts.extend(stmts);
+                func.blocks[idx].term = term;
+                dead[target.0] = true;
+                preds[target.0] = 0;
+                changed = true;
+                merged_any = true;
+            }
         }
         if !changed {
             break;

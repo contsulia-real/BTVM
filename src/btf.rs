@@ -7,7 +7,8 @@ use std::cmp::Ordering;
 use std::fmt;
 
 use crate::core::{
-    H, N, Trit, decode_balanced_int, encode_int_unchecked, encode_shifted_u64, h_bound, pow3,
+    H, M, N, Trit, decode_balanced_int, decode_int_unchecked, encode_int_unchecked,
+    encode_shifted_u64, h_bound, pow3,
 };
 
 #[cfg(test)]
@@ -71,6 +72,20 @@ impl FloatFormat {
             && (exp == self.e_min() || mag >= self.min_normal())
     }
 
+    fn classify_decoded(self, mantissa: i128, exponent: i32) -> DecodedFloat {
+        let (sign, mag) = (mantissa.signum() as i8, mantissa.unsigned_abs());
+        match (mag, exponent) {
+            (0, 0) => Zero,
+            (1, e) if e == self.e_spec() => Inf(sign),
+            _ if self.contains_finite(mag, exponent) => Finite {
+                sign,
+                mag,
+                exp: exponent,
+            },
+            _ => NaN,
+        }
+    }
+
     /// Decodes low-trit-first storage. Invalid fields or widths yield NaN.
     pub fn decode(self, trits: &[Trit]) -> DecodedFloat {
         if trits.len() != self.total() {
@@ -82,17 +97,33 @@ impl FloatFormat {
         else {
             return NaN;
         };
-        let (sign, mag, exp) = (
-            mantissa.signum() as i8,
-            mantissa.unsigned_abs(),
-            exponent as i32,
-        );
-        match (mag, exp) {
-            (0, 0) => Zero,
-            (1, e) if e == self.e_spec() => Inf(sign),
-            _ if self.contains_finite(mag, exp) => Finite { sign, mag, exp },
-            _ => NaN,
-        }
+        self.classify_decoded(mantissa, exponent as i32)
+    }
+
+    /// Decodes storage whose trits are already guaranteed valid (`-1 | 0 | 1`).
+    pub(crate) fn decode_unchecked(self, trits: &[Trit]) -> DecodedFloat {
+        debug_assert_eq!(trits.len(), self.total());
+        let (m, e) = trits.split_at(self.precision() as usize);
+        let (mantissa, exponent) = match self {
+            Float27 => {
+                let man = i128::from(
+                    decode_int_unchecked(&m[0..9])
+                        + 19_683 * decode_int_unchecked(&m[9..18])
+                        + 387_420_489 * decode_int_unchecked(&m[18..21]),
+                );
+                let exp = decode_int_unchecked(&e[0..3]) + 27 * decode_int_unchecked(&e[3..6]);
+                (man, exp as i32)
+            }
+            Float54 => {
+                const POW3_36: i128 = pow3(36);
+                let man = i128::from(decode_int_unchecked(&m[0..27]))
+                    + i128::from(M) * i128::from(decode_int_unchecked(&m[27..36]))
+                    + POW3_36 * i128::from(decode_int_unchecked(&m[36..45]));
+                let exp = decode_int_unchecked(e) as i32;
+                (man, exp)
+            }
+        };
+        self.classify_decoded(mantissa, exponent)
     }
 
     /// Encodes a canonical value. Returns false for a destination of the
@@ -147,6 +178,14 @@ pub fn decode27(trits: &[Trit; 27]) -> DecodedFloat {
 
 pub fn decode54(trits: &[Trit; 54]) -> DecodedFloat {
     Float54.decode(trits)
+}
+
+pub(crate) fn decode27_unchecked(trits: &[Trit; 27]) -> DecodedFloat {
+    Float27.decode_unchecked(trits)
+}
+
+pub(crate) fn decode54_unchecked(trits: &[Trit; 54]) -> DecodedFloat {
+    Float54.decode_unchecked(trits)
 }
 
 pub fn encode27(value: DecodedFloat) -> [Trit; 27] {
@@ -274,9 +313,9 @@ pub fn fadd(a: DecodedFloat, b: DecodedFloat, format: FloatFormat) -> DecodedFlo
             }
             let mut ma = U256::from(ma);
             let mut mb = U256::from(mb);
-            if ea >= eb {
+            if ea > eb {
                 ma = ma * pow3_u256(gap);
-            } else {
+            } else if eb > ea {
                 mb = mb * pow3_u256(gap);
             }
             let (sign, mag) = if sa == sb {

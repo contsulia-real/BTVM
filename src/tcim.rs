@@ -10,6 +10,7 @@ use crate::memory::Memory;
 use crate::vm::PendingJoin;
 use crate::worker_pool::{Task, WorkerPool};
 
+mod block;
 mod cache;
 mod exec;
 mod planner;
@@ -18,10 +19,11 @@ mod tests;
 #[cfg(test)]
 mod tests_concurrency;
 
+pub(crate) use block::{BlockCache, FastAddr, FastOpKind};
 pub(crate) use cache::DecodeCache;
 use exec::{
-    apply_element, apply_float, apply_float_batch, apply_integer_batch, apply_lut, compare, fill,
-    packed_vector, reduce,
+    apply_element, apply_float, apply_float_batch, apply_float_conv_batch, apply_integer_batch,
+    apply_lut, compare, fill, packed_vector, reduce,
 };
 pub(crate) use planner::plan;
 
@@ -109,7 +111,8 @@ struct DataPlan {
 }
 
 const TRIT_CHUNK: usize = 2048;
-const ELEMENT_CHUNK: usize = 64;
+const INT_ELEMENT_CHUNK: usize = 256;
+const FLOAT_ELEMENT_CHUNK: usize = 128;
 
 impl Operation {
     fn write_spans(&self) -> impl Iterator<Item = Span> + '_ {
@@ -200,6 +203,36 @@ impl Plan {
         true
     }
 
+    pub(crate) fn push_batch_tasks(
+        batch: &Arc<Vec<(usize, Self)>>,
+        idx: usize,
+        budget: i64,
+        memory: &Arc<Memory>,
+        tasks: &mut Vec<Task>,
+    ) {
+        if budget >= 2
+            && let Operation::Data(data) = &batch[idx].1.operation
+            && !data.is_reduction()
+            && data.opcode != Opcode::LUT3
+        {
+            let lanes = data.shard_limit().min(budget);
+            if lanes >= 2 {
+                for lane in 0..lanes {
+                    let shard =
+                        data.slice(lane * data.count / lanes..(lane + 1) * data.count / lanes);
+                    let memory = Arc::clone(memory);
+                    tasks.push(Box::new(move || {
+                        shard.commit_elements(&mut MemoryAccess::Shared(&memory), None);
+                    }) as Task);
+                }
+                return;
+            }
+        }
+        let batch = Arc::clone(batch);
+        let memory = Arc::clone(memory);
+        tasks.push(Box::new(move || batch[idx].1.commit(MemoryAccess::Shared(&memory))) as Task);
+    }
+
     pub(crate) fn commit(&self, mut memory: MemoryAccess<'_>) {
         match &self.operation {
             Operation::None => {}
@@ -264,16 +297,15 @@ impl MemoryAccess<'_> {
 
     fn write_int(&mut self, start: i64, width: Width, value: i64) {
         match self {
-            Self::Exclusive(memory) => memory.write_int_unchecked(start, width, value),
-            Self::Shared(memory) => memory.write_int_shared_unchecked(start, width, value),
+            Self::Exclusive(memory) => memory.write_int_valid_unchecked(start, width, value),
+            Self::Shared(memory) => memory.write_int_valid_shared_unchecked(start, width, value),
         }
-        .expect("instruction result fits its output width");
     }
 
     fn write_trits(&mut self, start: i64, trits: &[Trit]) {
         match self {
-            Self::Exclusive(memory) => memory.write_trits_unchecked(start, trits),
-            Self::Shared(memory) => memory.write_trits_shared_unchecked(start, trits),
+            Self::Exclusive(memory) => memory.write_trits_valid_unchecked(start, trits),
+            Self::Shared(memory) => memory.write_trits_valid_shared_unchecked(start, trits),
         }
     }
 }
@@ -287,15 +319,35 @@ impl DataPlan {
         if self.opcode == Opcode::COPY && self.spans[0].overlaps(self.spans[1]) {
             return 0;
         }
-        if matches!(self.mode, Float(_)) {
-            self.count / 128
-        } else {
-            self.spans[..self.span_count]
-                .iter()
-                .map(|s| s.len)
-                .max()
-                .unwrap()
-                / BANK_SIZE
+        let max_len = self.spans[..self.span_count]
+            .iter()
+            .map(|s| s.len)
+            .max()
+            .unwrap();
+        match (self.opcode, self.mode) {
+            (_, Float(_)) => self.count / 256,
+            (Opcode::LUT3, _) => {
+                if max_len < 2 * BANK_SIZE {
+                    0
+                } else {
+                    (max_len / (2 * BANK_SIZE)).max(2)
+                }
+            }
+            (Opcode::COPY | Opcode::NOT | Opcode::AND | Opcode::OR | Opcode::XOR, _)
+            | (Opcode::FILL, Int(Width::W1)) => {
+                if max_len < 2 * BANK_SIZE {
+                    0
+                } else {
+                    (max_len / (6 * BANK_SIZE)).max(2)
+                }
+            }
+            _ => {
+                if max_len < 2 * BANK_SIZE {
+                    0
+                } else {
+                    (max_len / (4 * BANK_SIZE)).max(2)
+                }
+            }
         }
     }
 
@@ -360,6 +412,9 @@ impl DataPlan {
             }
             (FADD | FSUB | FMUL | FDIV | FNEG | FABS | FSQRT, Float(format)) => {
                 apply_float_batch(memory, opcode, format, outputs[0], inputs, count)
+            }
+            (ITOF | FTOI | FCVT, Float(format)) if count > 1 => {
+                apply_float_conv_batch(memory, opcode, format, outputs[0], inputs[0], count)
             }
             (_, Float(format)) => {
                 for i in 0..count {
@@ -483,8 +538,8 @@ impl Span {
     fn read_float(self, memory: &mut MemoryAccess<'_>, index: i64) -> DecodedFloat {
         let address = self.element(index);
         match self.float_format() {
-            Float27 => btf::decode27(&memory.read_array(address)),
-            Float54 => btf::decode54(&memory.read_array(address)),
+            Float27 => btf::decode27_unchecked(&memory.read_array(address)),
+            Float54 => btf::decode54_unchecked(&memory.read_array(address)),
         }
     }
 

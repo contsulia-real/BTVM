@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use crate::memory::AccessKind;
 use crate::tcim::{self, Control, MemoryAccess};
-use crate::worker_pool::Task;
 
 use super::{Controller, ExecState, Fault, FaultKind, ScheduleMode, Vm};
 
@@ -201,13 +200,11 @@ impl Vm {
             self.record_execution(cid, plan.pc, plan.opcode);
         }
         let batch = Arc::new(batch);
-        let tasks = (0..batch.len())
-            .map(|i| {
-                let batch = Arc::clone(&batch);
-                let memory = Arc::clone(&self.memory);
-                Box::new(move || batch[i].1.commit(MemoryAccess::Shared(&memory))) as Task
-            })
-            .collect();
+        let budget = (self.pool.capacity() / batch.len()).max(1) as i64;
+        let mut tasks = Vec::with_capacity(batch.len() * (budget as usize));
+        for i in 0..batch.len() {
+            tcim::Plan::push_batch_tasks(&batch, i, budget, &self.memory, &mut tasks);
+        }
         self.pool.execute(tasks);
         self.parallel_batches += 1;
         self.largest_batch = self.largest_batch.max(batch.len());

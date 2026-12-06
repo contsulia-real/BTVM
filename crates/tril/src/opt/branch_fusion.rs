@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use crate::ast::BinaryOp;
 use crate::mir::*;
 use crate::types::Type;
@@ -17,7 +15,7 @@ fn is_brcmp_scalar_ty(ty: Type) -> bool {
 pub(super) fn fuse_compare_branches(
     bb: &mut BasicBlock,
     live_out: &LiveRanges,
-    addr_taken: &HashSet<LocalId>,
+    addr_taken: &[bool],
     ranges: &[(i64, i64)],
 ) -> bool {
     let dst_place = match bb.term {

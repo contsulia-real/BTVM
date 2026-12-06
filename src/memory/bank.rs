@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::sync::RwLock;
 
 use crate::core::{
-    BANK_SIZE, CoreError, PACKED_BANK_BYTES, Trit, UNPACK_5TRITS, ZERO_PACKED_BYTE, validate_trit,
+    BANK_SIZE, CoreError, H, PACKED_BANK_BYTES, Trit, UNPACK_5TRITS, ZERO_PACKED_BYTE,
+    validate_trit,
 };
 
 pub struct PackedBank {
@@ -57,6 +58,42 @@ impl PackedBank {
     pub fn write_slice(&mut self, offset: usize, src: &[Trit]) {
         self.try_write_slice(offset, src)
             .expect("invalid trit in slice");
+    }
+
+    /// Writes trits already guaranteed valid (`-1 | 0 | 1`) in packed 5-trit chunks.
+    pub(crate) fn write_slice_valid(&mut self, mut offset: usize, mut src: &[Trit]) {
+        debug_assert!(offset <= BANK_SIZE as usize && src.len() <= BANK_SIZE as usize - offset);
+        let digit = offset % 5;
+        if digit != 0 && !src.is_empty() {
+            let byte_idx = offset / 5;
+            let len = src.len().min(5 - digit);
+            let mut trits = UNPACK_5TRITS[self.bytes[byte_idx] as usize];
+            for (i, &t) in src[..len].iter().enumerate() {
+                debug_assert!((-1..=1).contains(&t));
+                trits[digit + i] = t;
+            }
+            let [a, b, c, d, e] = trits.map(|t| (t + 1) as u8);
+            self.bytes[byte_idx] = a + 3 * b + 9 * c + 27 * d + 81 * e;
+            offset += len;
+            src = &src[len..];
+        }
+        let (chunks, tail) = src.as_chunks::<5>();
+        let mut byte_idx = offset / 5;
+        for chunk in chunks {
+            debug_assert!(chunk.iter().all(|&t| (-1..=1).contains(&t)));
+            let [a, b, c, d, e] = chunk.map(|t| (t + 1) as u8);
+            self.bytes[byte_idx] = a + 3 * b + 9 * c + 27 * d + 81 * e;
+            byte_idx += 1;
+        }
+        if !tail.is_empty() {
+            let mut trits = UNPACK_5TRITS[self.bytes[byte_idx] as usize];
+            for (i, &t) in tail.iter().enumerate() {
+                debug_assert!((-1..=1).contains(&t));
+                trits[i] = t;
+            }
+            let [a, b, c, d, e] = trits.map(|t| (t + 1) as u8);
+            self.bytes[byte_idx] = a + 3 * b + 9 * c + 27 * d + 81 * e;
+        }
     }
 
     // Return an invalid trit after writing its valid prefix. Shared callers
@@ -123,6 +160,150 @@ impl PackedBank {
             len -= 1;
         }
     }
+
+    pub(crate) fn read_w27(&self, offset: usize) -> i64 {
+        debug_assert!(offset + 27 <= BANK_SIZE as usize);
+        const TAIL_MOD: [u8; 4] = [9, 27, 81, 243];
+        const TAIL_POW: [u64; 4] = [
+            847_288_609_443, // 3^25
+            282_429_536_481, // 3^24
+            94_143_178_827,  // 3^23
+            31_381_059_609,  // 3^22
+        ];
+        const MID_POW: [u64; 5] = [243, 81, 27, 9, 3];
+        const POW3_21: u64 = 10_460_353_203;
+
+        let idx = offset / 5;
+        let digit = offset % 5;
+        let b = &self.bytes[idx..];
+        let head = u64::from(b[0] / Self::POWERS[digit]);
+        let mid20 = u64::from(b[1])
+            + 243 * (u64::from(b[2]) + 243 * (u64::from(b[3]) + 243 * u64::from(b[4])));
+        let tail = if digit < 4 {
+            u64::from(b[5] % TAIL_MOD[digit]) * TAIL_POW[digit]
+        } else {
+            (u64::from(b[5]) + 243 * u64::from(b[6] % 3)) * POW3_21
+        };
+        let u = head + mid20 * MID_POW[digit] + tail;
+        u as i64 - H
+    }
+
+    pub(crate) fn write_w27(&mut self, offset: usize, value: i64) {
+        debug_assert!(offset + 27 <= BANK_SIZE as usize && (-H..=H).contains(&value));
+        const POW3_15: u64 = 14_348_907;
+        const TAIL_MOD: [u8; 4] = [9, 27, 81, 243];
+
+        let idx = offset / 5;
+        let digit = offset % 5;
+        let p_head = Self::POWERS[digit];
+        let u = (value + H) as u64;
+        let b = &mut self.bytes[idx..];
+        let combined = u * u64::from(p_head) + u64::from(b[0] % p_head);
+        let hi = (combined / POW3_15) as u32;
+        let lo = (combined - u64::from(hi) * POW3_15) as u32;
+
+        let lq1 = lo / 243;
+        let lq2 = lq1 / 243;
+        b[0] = (lo - lq1 * 243) as u8;
+        b[1] = (lq1 - lq2 * 243) as u8;
+        b[2] = lq2 as u8;
+
+        let hq1 = hi / 243;
+        let hq2 = hq1 / 243;
+        b[3] = (hi - hq1 * 243) as u8;
+        b[4] = (hq1 - hq2 * 243) as u8;
+
+        if digit < 4 {
+            let mod_p = TAIL_MOD[digit];
+            b[5] = (b[5] / mod_p) * mod_p + hq2 as u8;
+        } else {
+            let last = hq2 / 243;
+            b[5] = (hq2 - last * 243) as u8;
+            b[6] = (b[6] / 3) * 3 + last as u8;
+        }
+    }
+
+    pub(crate) fn read_w9(&self, offset: usize) -> i64 {
+        debug_assert!(offset + 9 <= BANK_SIZE as usize);
+        const H9: i64 = 9_841;
+        const MID_POW: [u32; 5] = [243, 81, 27, 9, 3];
+        const TAIL_POW: [u32; 5] = [0, 0, 6_561, 2_187, 729];
+
+        let idx = offset / 5;
+        let digit = offset % 5;
+        let b = &self.bytes[idx..];
+        let head = u32::from(b[0] / Self::POWERS[digit]);
+        let u = match digit {
+            0 => head + 243 * u32::from(b[1] % 81),
+            1 => head + 81 * u32::from(b[1]),
+            _ => {
+                let tail_mod = Self::POWERS[digit - 1];
+                head + MID_POW[digit] * u32::from(b[1])
+                    + TAIL_POW[digit] * u32::from(b[2] % tail_mod)
+            }
+        };
+        i64::from(u) - H9
+    }
+
+    pub(crate) fn write_w9(&mut self, offset: usize, value: i64) {
+        debug_assert!(offset + 9 <= BANK_SIZE as usize && (-9_841..=9_841).contains(&value));
+        let idx = offset / 5;
+        let digit = offset % 5;
+        let p_head = Self::POWERS[digit];
+        let u = (value + 9_841) as u32;
+        let b = &mut self.bytes[idx..];
+        let combined = u * u32::from(p_head) + u32::from(b[0] % p_head);
+        let q1 = combined / 243;
+        b[0] = (combined - q1 * 243) as u8;
+        if digit == 0 {
+            b[1] = (b[1] / 81) * 81 + q1 as u8;
+        } else {
+            let q2 = q1 / 243;
+            b[1] = (q1 - q2 * 243) as u8;
+            if digit >= 2 {
+                let tail_mod = Self::POWERS[digit - 1];
+                b[2] = (b[2] / tail_mod) * tail_mod + q2 as u8;
+            }
+        }
+    }
+
+    pub(crate) fn read_w3(&self, offset: usize) -> i64 {
+        debug_assert!(offset + 3 <= BANK_SIZE as usize);
+        let idx = offset / 5;
+        let digit = offset % 5;
+        let b = &self.bytes[idx..];
+        let u = match digit {
+            0..=2 => (b[0] / Self::POWERS[digit]) % 27,
+            3 => (b[0] / 27) + 9 * (b[1] % 3),
+            _ => (b[0] / 81) + 3 * (b[1] % 9),
+        };
+        i64::from(u) - 13
+    }
+
+    pub(crate) fn write_w3(&mut self, offset: usize, value: i64) {
+        debug_assert!(offset + 3 <= BANK_SIZE as usize && (-13..=13).contains(&value));
+        let idx = offset / 5;
+        let digit = offset % 5;
+        let u = (value + 13) as u8;
+        let b = &mut self.bytes[idx..];
+        match digit {
+            0 => b[0] = (b[0] / 27) * 27 + u,
+            1 => b[0] = (b[0] % 3) + u * 3 + (b[0] / 81) * 81,
+            2 => b[0] = (b[0] % 9) + u * 9,
+            3 => {
+                let lo = u % 9;
+                let hi = u / 9;
+                b[0] = (b[0] % 27) + lo * 27;
+                b[1] = (b[1] / 3) * 3 + hi;
+            }
+            _ => {
+                let lo = u % 3;
+                let hi = u / 3;
+                b[0] = (b[0] % 81) + lo * 81;
+                b[1] = (b[1] / 9) * 9 + hi;
+            }
+        }
+    }
 }
 
 pub(super) const BANK_SHARDS: usize = 64;
@@ -154,7 +335,13 @@ impl std::hash::Hasher for BankIdHasher {
 }
 
 pub(super) type BankMap =
-    HashMap<i64, RwLock<PackedBank>, std::hash::BuildHasherDefault<BankIdHasher>>;
+    HashMap<i64, Box<RwLock<PackedBank>>, std::hash::BuildHasherDefault<BankIdHasher>>;
+
+#[cold]
+#[inline(never)]
+pub(super) fn alloc_bank() -> Box<RwLock<PackedBank>> {
+    Box::default()
+}
 
 #[repr(align(64))]
 #[derive(Default)]

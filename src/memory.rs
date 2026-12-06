@@ -312,7 +312,9 @@ impl Memory {
         self.regions.try_reserve(1).map_err(|_| SysError::Enomem)?;
         self.regions
             .insert(index, MemoryRegion { start, len, perms });
-        self.refresh_exec_metadata();
+        if perms.exec {
+            self.refresh_exec_metadata();
+        }
         Ok(start)
     }
 
@@ -346,8 +348,11 @@ impl Memory {
                 });
             }
         }
+        let touched_exec = self.intersects_exec_region(addr, len);
         self.regions = updated;
-        self.refresh_exec_metadata();
+        if touched_exec {
+            self.refresh_exec_metadata();
+        }
 
         // Visit only physically allocated Banks across the 64 shards: O(allocated_banks),
         // never O(virtual_len / BANK_SIZE), so huge sparse unmaps complete immediately.
@@ -513,8 +518,11 @@ impl Memory {
                 perms,
             });
         }
+        let touched_exec = perms.exec || self.intersects_exec_region(addr, len);
         self.regions = updated;
-        self.refresh_exec_metadata();
+        if touched_exec {
+            self.refresh_exec_metadata();
+        }
         self.coalesce_regions();
         Ok(())
     }
@@ -551,19 +559,66 @@ impl Memory {
         Ok((start as i64, (start + len) as i64))
     }
 
-    /// Checks a nonempty range in increasing address order after validating both endpoints.
-    pub fn check_range(
-        &self,
-        start: i128,
-        len: i128,
-        access: AccessKind,
-    ) -> Result<(), MemoryError> {
-        let (mut cursor, end) = Self::range_bounds(start, len)?;
-        let index = if self.regions.len() <= 8 {
+    /// Returns the single mapped region covering `[start, start + len)`, if one exists.
+    pub(crate) fn region_containing(&self, start: i64, len: i64) -> Option<MemoryRegion> {
+        if !(-H..=H).contains(&start) || len < 1 || len > H - start + 1 {
+            return None;
+        }
+        let end = start + len;
+        let idx = if self.regions.len() <= 8 {
             self.regions
                 .iter()
-                .position(|region| region.end() > cursor)
-                .unwrap_or(self.regions.len())
+                .position(|region| region.end() > start)?
+        } else {
+            self.regions.partition_point(|region| region.end() <= start)
+        };
+        self.regions
+            .get(idx)
+            .copied()
+            .filter(|region| region.start <= start && end <= region.end())
+    }
+
+    /// Checks a nonempty `i64` range whose bounds fit `i64` arithmetic without `i128` widening.
+    pub(crate) fn check_range_i64(
+        &self,
+        start: i64,
+        len: i64,
+        access: AccessKind,
+    ) -> Result<(), MemoryError> {
+        if !(-H..=H).contains(&start) {
+            return Err(MemoryError::AddressOverflow(i128::from(start)));
+        }
+        if len < 1 {
+            return Err(MemoryError::InvalidLength(i128::from(len)));
+        }
+        if len > H - start + 1 {
+            return Err(MemoryError::AddressOverflow(i128::from(H) + 1));
+        }
+        self.check_range_bounded(start, start + len, access)
+    }
+
+    fn check_range_bounded(
+        &self,
+        mut cursor: i64,
+        end: i64,
+        access: AccessKind,
+    ) -> Result<(), MemoryError> {
+        let index = if self.regions.len() <= 8 {
+            let mut found = self.regions.len();
+            for (i, region) in self.regions.iter().enumerate() {
+                if region.end() > cursor {
+                    if region.start <= cursor && end <= region.end() {
+                        return if region.perms.allows(access) {
+                            Ok(())
+                        } else {
+                            Err(MemoryError::AccessViolation(cursor))
+                        };
+                    }
+                    found = i;
+                    break;
+                }
+            }
+            found
         } else {
             self.regions
                 .partition_point(|region| region.end() <= cursor)
@@ -581,5 +636,16 @@ impl Memory {
             }
         }
         Err(MemoryError::UnmappedMemory(cursor))
+    }
+
+    /// Checks a nonempty range in increasing address order after validating both endpoints.
+    pub fn check_range(
+        &self,
+        start: i128,
+        len: i128,
+        access: AccessKind,
+    ) -> Result<(), MemoryError> {
+        let (cursor, end) = Self::range_bounds(start, len)?;
+        self.check_range_bounded(cursor, end, access)
     }
 }

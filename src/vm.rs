@@ -14,6 +14,7 @@ use crate::worker_pool::WorkerPool;
 mod backtrace;
 mod dyna_loader;
 mod dyna_rt;
+mod fast;
 mod scheduler;
 mod syscall;
 #[cfg(test)]
@@ -209,10 +210,25 @@ pub struct TraceEvent {
 }
 
 #[derive(Clone, Debug, Default)]
-struct TraceBuffer {
+pub(super) struct TraceBuffer {
     limit: usize,
     total: u64,
     events: Vec<TraceEvent>,
+}
+
+impl TraceBuffer {
+    #[inline]
+    pub(super) fn record(&mut self, step: u64, controller_id: i64, pc: i64, opcode: Opcode) {
+        self.total += 1;
+        if self.events.len() < self.limit {
+            self.events.push(TraceEvent {
+                step,
+                controller_id,
+                pc,
+                opcode,
+            });
+        }
+    }
 }
 
 pub struct Vm {
@@ -220,6 +236,7 @@ pub struct Vm {
     pub(super) host: Box<dyn Host>,
     pub(super) pool: WorkerPool,
     pub(super) decode_cache: tcim::DecodeCache,
+    pub(super) block_cache: tcim::BlockCache,
     pub(super) single_runs: u64,
     pub(super) controllers: Vec<Controller>,
     pub(super) mode: ScheduleMode,
@@ -271,6 +288,7 @@ impl Vm {
             host,
             pool: WorkerPool::default(),
             decode_cache: tcim::DecodeCache::new(),
+            block_cache: tcim::BlockCache::new(),
             single_runs: 0,
             controllers: vec![Controller::new(0, entry, 0)],
             mode,
@@ -347,15 +365,7 @@ impl Vm {
             profile.record(pc, opcode);
         }
         if let Some(ref mut trace) = self.trace {
-            trace.total += 1;
-            if trace.events.len() < trace.limit {
-                trace.events.push(TraceEvent {
-                    step: self.executed_steps,
-                    controller_id,
-                    pc,
-                    opcode,
-                });
-            }
+            trace.record(self.executed_steps, controller_id, pc, opcode);
         }
     }
 
@@ -482,13 +492,28 @@ impl Vm {
     }
 
     pub fn run(&mut self) -> ExecState {
-        if let Some(limit) = self.max_steps {
-            while self.executed_steps < limit && self.schedule(self.mode) {}
-            if self.executed_steps >= limit && self.exec_state() == ExecState::Running {
-                self.step_limit_reached = true;
+        loop {
+            if self.controllers.len() == 1
+                && self.controllers[0].is_ready()
+                && !self.memory.has_writable_exec()
+                && !self.has_deferred_dyna_close()
+            {
+                match self.run_fast_loop() {
+                    fast::FastExit::Done | fast::FastExit::StepLimit => break,
+                    fast::FastExit::Fallback => {}
+                }
             }
-        } else {
-            while self.schedule(self.mode) {}
+            if let Some(limit) = self.max_steps
+                && self.executed_steps >= limit
+            {
+                if self.exec_state() == ExecState::Running {
+                    self.step_limit_reached = true;
+                }
+                break;
+            }
+            if !self.schedule(self.mode) {
+                break;
+            }
         }
         self.run_dyna_fini_all();
         self.exec_state()

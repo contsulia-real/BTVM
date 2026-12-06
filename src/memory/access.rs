@@ -1,10 +1,39 @@
 use std::ops::RangeInclusive;
 
 use crate::core::{
-    BANK_SIZE, CoreError, H, N, Trit, Width, ZERO_PACKED_BYTE, encode_balanced_into, validate_trit,
+    BANK_SIZE, CoreError, H, M, N, Trit, Width, ZERO_PACKED_BYTE, encode_balanced_into,
+    encode_int_unchecked, mul_mod, validate_trit,
 };
+use crate::isa::Opcode;
 
+use super::bank::alloc_bank;
 use super::{AccessKind, BANK_SHARDS, BankShard, Memory, MemoryError, PackedBank};
+
+#[inline]
+fn compute_w27_op(op: Opcode, a: i64, b: i64) -> i64 {
+    match op {
+        Opcode::ADD => {
+            let mut sum = a + b;
+            if sum > H {
+                sum -= M;
+            } else if sum < -H {
+                sum += M;
+            }
+            sum
+        }
+        Opcode::SUB => {
+            let mut diff = a - b;
+            if diff > H {
+                diff -= M;
+            } else if diff < -H {
+                diff += M;
+            }
+            diff
+        }
+        Opcode::MUL => mul_mod(a, b, 27),
+        _ => unreachable!("compute_w27_op only supports ADD/SUB/MUL"),
+    }
+}
 
 impl Memory {
     pub(crate) fn bank_location(address: i64) -> (i64, usize) {
@@ -46,14 +75,14 @@ impl Memory {
             return None;
         }
         let mut map = shard.banks.write().unwrap();
-        let bank = map.entry(id).or_default();
+        let bank = map.entry(id).or_insert_with(alloc_bank);
         Some(write(bank.get_mut().unwrap()))
     }
 
     fn exclusive_bank(&mut self, id: i64, create: bool) -> Option<&mut PackedBank> {
         let banks = self.shard_mut(id).banks.get_mut().unwrap();
         let bank = if create {
-            banks.entry(id).or_default()
+            banks.entry(id).or_insert_with(alloc_bank)
         } else {
             banks.get_mut(&id)?
         };
@@ -156,6 +185,18 @@ impl Memory {
         }
     }
 
+    pub(crate) fn read_trit_exclusive_unchecked(&mut self, address: i64) -> Trit {
+        let (bank, offset) = Self::bank_location(address);
+        self.exclusive_bank(bank, false)
+            .map_or(0, |bank| bank.get(offset))
+    }
+
+    pub(crate) fn write_trit_valid_shared_unchecked(&self, address: i64, trit: Trit) {
+        let (bank, offset) = Self::bank_location(address);
+        debug_assert!(validate_trit(trit).is_ok());
+        self.with_shared_write_bank(bank, trit != 0, |bank| bank.set(offset, trit));
+    }
+
     /// Reads a validated address through a shared reference.
     pub fn read_trit_shared_unchecked(&self, address: i64) -> Trit {
         self.read_trit_unchecked(address)
@@ -246,6 +287,137 @@ impl Memory {
         }
     }
 
+    pub(crate) fn write_trits_valid_unchecked(&mut self, mut start: i64, mut src: &[Trit]) {
+        while !src.is_empty() {
+            let (bank, offset) = Self::bank_location(start);
+            let len = src.len().min(BANK_SIZE as usize - offset);
+            let (chunk, rest) = src.split_at(len);
+            let has_nonzero = chunk.iter().any(|&trit| trit != 0);
+            if let Some(bank) = self.exclusive_bank(bank, has_nonzero) {
+                bank.write_slice_valid(offset, chunk);
+            }
+            start += len as i64;
+            src = rest;
+        }
+    }
+
+    pub(crate) fn write_trits_valid_shared_unchecked(&self, mut start: i64, mut src: &[Trit]) {
+        while !src.is_empty() {
+            let (bank, offset) = Self::bank_location(start);
+            let len = src.len().min(BANK_SIZE as usize - offset);
+            let (chunk, rest) = src.split_at(len);
+            let has_nonzero = chunk.iter().any(|&trit| trit != 0);
+            self.with_shared_write_bank(bank, has_nonzero, |bank| {
+                bank.write_slice_valid(offset, chunk);
+            });
+            start += len as i64;
+            src = rest;
+        }
+    }
+
+    pub(crate) fn write_int_valid_unchecked(&mut self, start: i64, width: Width, value: i64) {
+        if width == Width::W1 {
+            self.write_trit_unchecked(start, value as Trit);
+            return;
+        }
+        let (bank, offset) = Self::bank_location(start);
+        let wt = width.trits() as usize;
+        if offset + wt <= BANK_SIZE as usize {
+            if let Some(bank) = self.exclusive_bank(bank, value != 0) {
+                match width {
+                    Width::W27 => bank.write_w27(offset, value),
+                    Width::W9 => bank.write_w9(offset, value),
+                    Width::W3 => bank.write_w3(offset, value),
+                    Width::W1 => unreachable!(),
+                }
+            }
+            return;
+        }
+        let mut data = [0; N as usize];
+        let data = &mut data[..wt];
+        encode_int_unchecked(value, data);
+        self.write_trits_valid_unchecked(start, data);
+    }
+
+    pub(crate) fn write_int_valid_shared_unchecked(&self, start: i64, width: Width, value: i64) {
+        if width == Width::W1 {
+            self.write_trit_valid_shared_unchecked(start, value as Trit);
+            return;
+        }
+        let (bank, offset) = Self::bank_location(start);
+        let wt = width.trits() as usize;
+        if offset + wt <= BANK_SIZE as usize {
+            self.with_shared_write_bank(bank, value != 0, |bank| match width {
+                Width::W27 => bank.write_w27(offset, value),
+                Width::W9 => bank.write_w9(offset, value),
+                Width::W3 => bank.write_w3(offset, value),
+                Width::W1 => unreachable!(),
+            });
+            return;
+        }
+        let mut data = [0; N as usize];
+        let data = &mut data[..wt];
+        encode_int_unchecked(value, data);
+        self.write_trits_valid_shared_unchecked(start, data);
+    }
+
+    #[inline]
+    pub(crate) fn read_pair_w27_exclusive(&mut self, a: i64, b: i64) -> (i64, i64) {
+        let (bank_a, off_a) = Self::bank_location(a);
+        let (bank_b, off_b) = Self::bank_location(b);
+        if bank_a == bank_b && off_a + 27 <= BANK_SIZE as usize && off_b + 27 <= BANK_SIZE as usize
+        {
+            return match self.exclusive_bank(bank_a, false) {
+                Some(bank) => (bank.read_w27(off_a), bank.read_w27(off_b)),
+                None => (0, 0),
+            };
+        }
+        (
+            self.read_int_exclusive_unchecked(a, Width::W27),
+            self.read_int_exclusive_unchecked(b, Width::W27),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn copy_w27_exclusive(&mut self, dst: i64, src: i64) {
+        let (bank_d, off_d) = Self::bank_location(dst);
+        let (bank_s, off_s) = Self::bank_location(src);
+        if bank_d == bank_s && off_d + 27 <= BANK_SIZE as usize && off_s + 27 <= BANK_SIZE as usize
+        {
+            if let Some(bank) = self.exclusive_bank(bank_d, false) {
+                let value = bank.read_w27(off_s);
+                bank.write_w27(off_d, value);
+            }
+            return;
+        }
+        let value = self.read_int_exclusive_unchecked(src, Width::W27);
+        self.write_int_valid_unchecked(dst, Width::W27, value);
+    }
+
+    #[inline]
+    pub(crate) fn exec_add_sub_mul_w27_exclusive(&mut self, op: Opcode, dst: i64, a: i64, b: i64) {
+        let (bank_d, off_d) = Self::bank_location(dst);
+        let (bank_a, off_a) = Self::bank_location(a);
+        let (bank_b, off_b) = Self::bank_location(b);
+        if bank_d == bank_a
+            && bank_d == bank_b
+            && off_d + 27 <= BANK_SIZE as usize
+            && off_a + 27 <= BANK_SIZE as usize
+            && off_b + 27 <= BANK_SIZE as usize
+        {
+            if let Some(bank) = self.exclusive_bank(bank_d, false) {
+                let va = bank.read_w27(off_a);
+                let vb = bank.read_w27(off_b);
+                let res = compute_w27_op(op, va, vb);
+                bank.write_w27(off_d, res);
+            }
+            return;
+        }
+        let (va, vb) = self.read_pair_w27_exclusive(a, b);
+        let res = compute_w27_op(op, va, vb);
+        self.write_int_valid_unchecked(dst, Width::W27, res);
+    }
+
     pub fn read_trits_array_unchecked<const K: usize>(&self, start: i64) -> [Trit; K] {
         let mut data = [0; K];
         self.read_trits_into_unchecked(start, &mut data);
@@ -261,10 +433,47 @@ impl Memory {
     }
 
     pub fn read_int_unchecked(&self, start: i64, width: Width) -> i64 {
+        if width == Width::W1 {
+            return i64::from(self.read_trit_unchecked(start));
+        }
+        let (bank, offset) = Self::bank_location(start);
+        let wt = width.trits() as usize;
+        if offset + wt <= BANK_SIZE as usize {
+            return self
+                .shard(bank)
+                .banks
+                .read()
+                .unwrap()
+                .get(&bank)
+                .map_or(0, |bank| {
+                    let b = bank.read().unwrap();
+                    match width {
+                        Width::W27 => b.read_w27(offset),
+                        Width::W9 => b.read_w9(offset),
+                        Width::W3 => b.read_w3(offset),
+                        Width::W1 => unreachable!(),
+                    }
+                });
+        }
         Self::read_int_by(width, |trits| self.read_trits_into_unchecked(start, trits))
     }
 
     pub(crate) fn read_int_exclusive_unchecked(&mut self, start: i64, width: Width) -> i64 {
+        if width == Width::W1 {
+            return i64::from(self.read_trit_exclusive_unchecked(start));
+        }
+        let (bank, offset) = Self::bank_location(start);
+        let wt = width.trits() as usize;
+        if offset + wt <= BANK_SIZE as usize {
+            return self
+                .exclusive_bank(bank, false)
+                .map_or(0, |bank| match width {
+                    Width::W27 => bank.read_w27(offset),
+                    Width::W9 => bank.read_w9(offset),
+                    Width::W3 => bank.read_w3(offset),
+                    Width::W1 => unreachable!(),
+                });
+        }
         Self::read_int_by(width, |trits| {
             self.read_trits_into_exclusive_unchecked(start, trits);
         })

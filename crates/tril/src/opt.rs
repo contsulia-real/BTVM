@@ -3,8 +3,6 @@
 //! Runs after lower::lower_program and before codegen::emit_tasm without changing
 //! trap behavior, AsmBlock barriers, or aliasing semantics.
 
-use std::collections::HashSet;
-
 use crate::ast::BinaryOp;
 use crate::mir::*;
 use crate::types::{Type, TypeRegistry};
@@ -25,10 +23,10 @@ use const_prop::{collect_addr_taken, compute_block_entry_consts, optimize_block}
 use inline::inline_small_funcs;
 use layout::{
     compact_unreachable_blocks, compact_unused_locals, eliminate_dead_writes_with_live_out,
-    forward_single_use_temp_copies, merge_linear_gotos, prune_unreachable_funcs,
-    simplify_trivial_branches, thread_empty_gotos,
+    eliminate_single_use_vec_temp_copies, forward_single_use_temp_copies, merge_linear_gotos,
+    prune_unreachable_funcs, simplify_trivial_branches, thread_empty_gotos,
 };
-use liveness::compute_live_out;
+use liveness::{LiveRanges, compute_live_out};
 use loops::{hoist_loop_invariant_consts, rotate_while_loops};
 
 fn visit_term_places(term: &MirTerm, mut visit: impl FnMut(Place)) {
@@ -49,6 +47,8 @@ pub fn optimize_program(mir: &mut MirProgram) {
 }
 
 pub fn optimize_program_with_roots(mir: &mut MirProgram, extra_roots: &[crate::hir::FuncId]) {
+    let mut roots = extra_roots.to_vec();
+    prune_unreachable_funcs(mir, &mut roots);
     let types = mir.types.clone();
     for func in &mut mir.funcs {
         if func.extern_link.is_none() {
@@ -56,7 +56,7 @@ pub fn optimize_program_with_roots(mir: &mut MirProgram, extra_roots: &[crate::h
         }
     }
     inline_small_funcs(mir, &types);
-    prune_unreachable_funcs(mir, extra_roots);
+    prune_unreachable_funcs(mir, &mut roots);
 }
 
 fn compute_local_ranges(func: &MirFunc, types: &TypeRegistry) -> Vec<(i64, i64)> {
@@ -82,6 +82,7 @@ fn locals_overlap(a: LocalId, b: LocalId, ranges: &[(i64, i64)]) -> bool {
 fn run_cleanup_passes(func: &mut MirFunc, types: &TypeRegistry, max_passes: usize) {
     let ranges = compute_local_ranges(func, types);
     let addr_taken = collect_addr_taken(func, &ranges);
+    let all_trackable = LiveRanges::all_trackable(&addr_taken, &ranges);
     for _pass in 0..max_passes {
         let mut changed = false;
         let entry_consts = compute_block_entry_consts(func, &addr_taken, &ranges);
@@ -94,12 +95,23 @@ fn run_cleanup_passes(func: &mut MirFunc, types: &TypeRegistry, max_passes: usiz
         changed |= thread_empty_gotos(func);
         compact_unreachable_blocks(func);
 
-        let live_out = compute_live_out(func, &addr_taken, &ranges);
+        let live_out = compute_live_out(func, &addr_taken, &all_trackable, &ranges);
         for (idx, bb) in func.blocks.iter_mut().enumerate() {
-            changed |=
-                eliminate_dead_writes_with_live_out(bb, &live_out[idx], &addr_taken, &ranges);
+            changed |= eliminate_dead_writes_with_live_out(
+                bb,
+                &live_out[idx],
+                &addr_taken,
+                &all_trackable,
+                &ranges,
+            );
             changed |= fuse_compare_branches(bb, &live_out[idx], &addr_taken, &ranges);
-            changed |= forward_single_use_temp_copies(bb, &live_out[idx], &addr_taken, &ranges);
+            changed |= forward_single_use_temp_copies(
+                bb,
+                &live_out[idx],
+                &addr_taken,
+                &all_trackable,
+                &ranges,
+            );
         }
         if merge_linear_gotos(func) {
             compact_unreachable_blocks(func);
@@ -119,6 +131,8 @@ fn optimize_func(func: &mut MirFunc, types: &TypeRegistry) {
     if rotate_while_loops(func) {
         run_cleanup_passes(func, types, 4);
     }
+    let ranges = compute_local_ranges(func, types);
+    eliminate_single_use_vec_temp_copies(func, &ranges);
     compact_unused_locals(func, types);
 }
 
@@ -209,28 +223,49 @@ fn rewrite_term_targets(term: &mut MirTerm, mut map_bb: impl FnMut(BlockId) -> B
     changed
 }
 
+fn is_direct_place(p: Place) -> bool {
+    !matches!(
+        p.root,
+        PlaceRoot::IndirectLocal(_) | PlaceRoot::IndirectParam(_) | PlaceRoot::SretPtr
+    )
+}
+
 fn is_pure_removable_write(stmt: &MirStmt) -> Option<Place> {
     match stmt {
         MirStmt::ConstInt { dst, .. }
         | MirStmt::ConstBool { dst, .. }
-        | MirStmt::ConstTrit { dst, .. } => Some(*dst),
+        | MirStmt::ConstTrit { dst, .. }
+        | MirStmt::ConstFloat { dst, .. } => Some(*dst),
         MirStmt::Copy { dst, src }
-            if !matches!(
-                src.root,
-                PlaceRoot::IndirectLocal(_) | PlaceRoot::IndirectParam(_) | PlaceRoot::SretPtr
-            ) =>
+        | MirStmt::Unary { dst, src, .. }
+        | MirStmt::WidenInt { dst, src }
+        | MirStmt::NarrowInt { dst, src }
+        | MirStmt::BoolToTrit { dst, src }
+        | MirStmt::IntToFloat { dst, src }
+        | MirStmt::FloatCvt { dst, src }
+            if is_direct_place(*src) =>
         {
+            Some(*dst)
+        }
+        MirStmt::Binary { dst, op, lhs, rhs }
+            if !matches!(op, BinaryOp::Div | BinaryOp::Mod)
+                && is_direct_place(*lhs)
+                && is_direct_place(*rhs) =>
+        {
+            Some(*dst)
+        }
+        MirStmt::Cmp3 { dst, lhs, rhs } if is_direct_place(*lhs) && is_direct_place(*rhs) => {
             Some(*dst)
         }
         _ => None,
     }
 }
 
-fn trackable(place: Place, addr_taken: &HashSet<LocalId>) -> Option<LocalId> {
+fn trackable(place: Place, addr_taken: &[bool]) -> Option<LocalId> {
     match place.root {
         PlaceRoot::Local(id)
             if place.offset_trits == 0
-                && !addr_taken.contains(&id)
+                && !addr_taken[id.0]
                 && matches!(
                     place.ty,
                     Type::Trit | Type::Bool | Type::I3 | Type::I9 | Type::I27

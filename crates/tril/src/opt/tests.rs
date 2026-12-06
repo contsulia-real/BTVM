@@ -432,12 +432,14 @@ fn forwards_single_use_temp_copies_and_preserves_width_and_liveness() {
         source_line: 0,
     };
     let ranges = compute_local_ranges(&func, &types);
-    let addr_taken = HashSet::new();
+    let addr_taken = vec![false; func.locals.len()];
+    let all_trackable = LiveRanges::all_trackable(&addr_taken, &ranges);
     let live_out = LiveRanges::from_locals([x_id], &addr_taken, &ranges);
     assert!(forward_single_use_temp_copies(
         &mut func.blocks[0],
         &live_out,
         &addr_taken,
+        &all_trackable,
         &ranges,
     ));
     // `Binary Add` forwarded straight into `x_id`; `cond_tmp` is STILL live for BranchBool so NOT dropped.
@@ -757,4 +759,45 @@ fn brcmp_constant_folding() {
         s,
         MirStmt::ConstInt { dst, value: 11 } if *dst == Place::return_slot(Type::I27)
     )));
+}
+
+#[test]
+fn eliminates_single_use_vec_temp_copy_and_dead_pure_arithmetic() {
+    let vec_src = r#"
+        func main() -> i27 {
+            var a: vec<i27, 8> = [1; 8]
+            val b: vec<i27, 8> = [2; 8]
+            a = a + b
+            val unused = a.sum() + 99
+            return a.sum()
+        }
+    "#;
+    let mir = compile_to_mir(vec_src).unwrap();
+    let main_fn = &mir.funcs[mir.main_id.0];
+    let vec_copy_count = main_fn
+        .blocks
+        .iter()
+        .flat_map(|bb| bb.stmts.iter())
+        .filter(|s| matches!(s, MirStmt::Copy { dst, .. } if matches!(dst.ty, Type::Vec(_))))
+        .count();
+    assert_eq!(
+        vec_copy_count, 0,
+        "expected zero vector temp copies: {main_fn:#?}"
+    );
+
+    let dead_src = r#"
+        func compute(x: i27, y: i27) -> i27 {
+            val dead = (x * 3 + y) - 7
+            val _cmp = x < y
+            return x + y
+        }
+        func main() -> i27 {
+            return compute(10, 20)
+        }
+    "#;
+    let tasm = crate::compile_to_tasm(dead_src).unwrap();
+    assert!(
+        !tasm.contains("MUL.27"),
+        "expected dead arithmetic eliminated:\n{tasm}"
+    );
 }

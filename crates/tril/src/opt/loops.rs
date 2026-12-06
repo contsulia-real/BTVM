@@ -10,13 +10,14 @@ use super::{
     visit_stmt_places, visit_term_places,
 };
 
-fn compute_dominators(func: &MirFunc) -> (Vec<bool>, Vec<Vec<bool>>) {
+fn compute_dominators(func: &MirFunc) -> (Vec<bool>, Vec<u64>, usize) {
     let n = func.blocks.len();
+    if n == 0 {
+        return (Vec::new(), Vec::new(), 0);
+    }
+    let words = n.div_ceil(64);
     let mut reachable = vec![false; n];
     let mut preds = vec![Vec::new(); n];
-    if n == 0 {
-        return (reachable, Vec::new());
-    }
     let mut queue = VecDeque::new();
     reachable[0] = true;
     queue.push_back(0usize);
@@ -30,37 +31,50 @@ fn compute_dominators(func: &MirFunc) -> (Vec<bool>, Vec<Vec<bool>>) {
         }
     }
 
-    let mut dom = vec![vec![false; n]; n];
-    dom[0][0] = true;
-    for (idx, row) in dom.iter_mut().enumerate().skip(1) {
-        if reachable[idx] {
-            row.fill(true);
+    let mut dom = vec![0u64; n * words];
+    dom[0] = 1;
+    let last_mask = if n.is_multiple_of(64) {
+        u64::MAX
+    } else {
+        (1u64 << (n % 64)) - 1
+    };
+    for b in 1..n {
+        if reachable[b] {
+            let row = &mut dom[b * words..(b + 1) * words];
+            row.fill(u64::MAX);
+            row[words - 1] = last_mask;
         }
     }
 
+    let mut new_dom = vec![0u64; words];
     loop {
         let mut changed = false;
         for b in 1..n {
             if !reachable[b] {
                 continue;
             }
-            let mut new_dom = vec![true; n];
             let mut has_pred = false;
             for &p in &preds[b] {
                 if !reachable[p] {
                     continue;
                 }
-                has_pred = true;
-                for (i, slot) in new_dom.iter_mut().enumerate() {
-                    *slot &= dom[p][i];
+                let p_row = &dom[p * words..(p + 1) * words];
+                if !has_pred {
+                    new_dom.copy_from_slice(p_row);
+                    has_pred = true;
+                } else {
+                    for (slot, &w) in new_dom.iter_mut().zip(p_row) {
+                        *slot &= w;
+                    }
                 }
             }
             if !has_pred {
                 continue;
             }
-            new_dom[b] = true;
-            if new_dom != dom[b] {
-                dom[b] = new_dom;
+            new_dom[b / 64] |= 1u64 << (b % 64);
+            let row = &mut dom[b * words..(b + 1) * words];
+            if row != new_dom.as_slice() {
+                row.copy_from_slice(&new_dom);
                 changed = true;
             }
         }
@@ -68,7 +82,7 @@ fn compute_dominators(func: &MirFunc) -> (Vec<bool>, Vec<Vec<bool>>) {
             break;
         }
     }
-    (reachable, dom)
+    (reachable, dom, words)
 }
 
 fn visit_rewritable_reads_mut(stmt: &mut MirStmt, mut visit: impl FnMut(&mut Place)) {
@@ -255,7 +269,7 @@ pub(super) fn find_natural_loops(func: &MirFunc) -> Vec<(usize, BTreeSet<usize>)
     if func.blocks.len() < 2 {
         return Vec::new();
     }
-    let (reachable, dom) = compute_dominators(func);
+    let (reachable, dom, words) = compute_dominators(func);
     let n = func.blocks.len();
     let mut preds = vec![Vec::new(); n];
     for (idx, bb) in func.blocks.iter().enumerate() {
@@ -273,7 +287,8 @@ pub(super) fn find_natural_loops(func: &MirFunc) -> Vec<(usize, BTreeSet<usize>)
             continue;
         }
         for header in term_succs(&func.blocks[latch].term) {
-            if header == 0 || !dom[latch][header] {
+            let dominated = (dom[latch * words + header / 64] >> (header % 64)) & 1 != 0;
+            if header == 0 || !dominated {
                 continue;
             }
             let entry = loops_by_header.entry(header).or_default();
@@ -303,7 +318,8 @@ pub(super) fn hoist_loop_invariant_consts(func: &mut MirFunc, types: &TypeRegist
     }
     let mut ranges = compute_local_ranges(func, types);
     let addr_taken = collect_addr_taken(func, &ranges);
-    let live_out = compute_live_out(func, &addr_taken, &ranges);
+    let all_trackable = LiveRanges::all_trackable(&addr_taken, &ranges);
+    let live_out = compute_live_out(func, &addr_taken, &all_trackable, &ranges);
 
     let mut hoisted_any = false;
     let mut const_counter = 0usize;

@@ -370,40 +370,44 @@ fn batched_logic_keeps_aliases_and_the_original_lut_table() {
 
 #[test]
 fn batched_reductions_read_all_inputs_before_overlapping_write() {
-    const COUNT: usize = 2 * ELEMENT_CHUNK + 5;
+    const COUNT: usize = 2 * INT_ELEMENT_CHUNK + 5;
     let a: [i64; COUNT] = std::array::from_fn(|i| H - i as i64);
     let b: [i64; COUNT] = std::array::from_fn(|i| (i % 3) as i64 - 1);
     let start = BANK_EDGE - 153;
     let dest = start + 27 * (COUNT as i64 - 2) + 4;
+    const RHS: i64 = 30_000;
     for shared in [false, true] {
-        for (opcode, width, scale, rhs) in [
-            ("SUM", Width::W1, 1, ""),
-            ("DOT", Width::W27, H, ", [2000]"),
-            ("TDOT", Width::W1, 1, ", [2000]"),
+        for (opcode, width, scale, has_rhs) in [
+            ("SUM", Width::W1, 1, false),
+            ("DOT", Width::W27, H, true),
+            ("TDOT", Width::W1, 1, true),
         ] {
             let mut memory = Memory::new();
             map(&mut memory, start, COUNT as i64 * 27, RW);
             set(&mut memory, start, Width::W27, &a);
             let mut expected = memory.read_trits(start.into(), COUNT * 27).unwrap();
-            if !rhs.is_empty() {
+            if has_rhs {
                 map(
                     &mut memory,
-                    2000,
+                    RHS,
                     COUNT as i64 * i64::from(width.trits()),
                     RW,
                 );
-                set(&mut memory, 2000, width, &b.map(|value| value * scale));
+                set(&mut memory, RHS, width, &b.map(|value| value * scale));
             }
             let sum = a
                 .iter()
                 .zip(b)
-                .map(|(&a, b)| {
-                    i128::from(a) * i128::from(if rhs.is_empty() { 1 } else { b * scale })
-                })
+                .map(|(&a, b)| i128::from(a) * i128::from(if has_rhs { b * scale } else { 1 }))
                 .sum();
             let offset = (dest - start) as usize;
             expected[offset..offset + 27]
                 .copy_from_slice(&encode_balanced_i64(wrap(sum, H), 27).unwrap());
+            let rhs = if has_rhs {
+                format!(", [{RHS}]")
+            } else {
+                String::new()
+            };
             commit_vector(
                 &mut memory,
                 &format!("{opcode}.27 [{dest}], [{start}]{rhs}, {COUNT}"),

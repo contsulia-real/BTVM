@@ -634,3 +634,60 @@ fn initialization_and_failed_writes_keep_memory_consistent() {
     );
     assert_eq!(memory.read_trits(0, 2), Ok(vec![1, 0]));
 }
+
+#[test]
+fn direct_packed_word_codecs_match_trit_slices_at_every_phase() {
+    use crate::core::{decode_balanced_i64, encode_balanced_i64};
+    use crate::memory::bank::PackedBank;
+
+    let widths = [
+        (Width::W3, vec![-13i64, -4, -1, 0, 1, 7, 13]),
+        (Width::W9, vec![-9_841i64, -1_234, -1, 0, 1, 2_345, 9_841]),
+        (Width::W27, vec![-H, -1_000_000_007, -1, 0, 1, 734_153, H]),
+    ];
+
+    for (width, values) in widths {
+        let wt = width.trits() as usize;
+        for phase in 0..5 {
+            for &base in &[50 + phase, BANK_SIZE as usize - wt - phase] {
+                let offset = (base / 5) * 5 + phase;
+                if offset == 0 || offset + wt >= BANK_SIZE as usize {
+                    continue;
+                }
+                let mut bank = PackedBank::default();
+                bank.set(offset - 1, 1);
+                bank.set(offset + wt, -1);
+
+                for &val in &values {
+                    match width {
+                        Width::W3 => bank.write_w3(offset, val),
+                        Width::W9 => bank.write_w9(offset, val),
+                        Width::W27 => bank.write_w27(offset, val),
+                        Width::W1 => unreachable!(),
+                    }
+                    let got = match width {
+                        Width::W3 => bank.read_w3(offset),
+                        Width::W9 => bank.read_w9(offset),
+                        Width::W27 => bank.read_w27(offset),
+                        Width::W1 => unreachable!(),
+                    };
+                    assert_eq!(got, val, "width={width:?} offset={offset}");
+                    let mut raw = vec![0; wt];
+                    bank.read_slice(offset, &mut raw);
+                    assert_eq!(raw, encode_balanced_i64(val, wt).unwrap());
+                    assert_eq!(decode_balanced_i64(&raw).unwrap(), val);
+                    assert_eq!(bank.get(offset - 1), 1);
+                    assert_eq!(bank.get(offset + wt), -1);
+                }
+            }
+        }
+    }
+
+    // Zero writes on an unallocated bank keep allocated_bank_count == 0.
+    let mut mem = Memory::new();
+    mem.add_region(region(0, 100, RW)).unwrap();
+    mem.write_int_valid_unchecked(13, Width::W27, 0);
+    mem.write_int_valid_shared_unchecked(40, Width::W9, 0);
+    assert_eq!(mem.allocated_bank_count(), 0);
+    assert_eq!(mem.read_int_exclusive_unchecked(13, Width::W27), 0);
+}

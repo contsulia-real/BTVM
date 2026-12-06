@@ -5,7 +5,7 @@ use crate::core::{self, BANK_SIZE, Trit, Width};
 use crate::isa::Opcode;
 use crate::memory::Memory;
 
-use super::{ELEMENT_CHUNK, MemoryAccess, Span, TRIT_CHUNK};
+use super::{FLOAT_ELEMENT_CHUNK, INT_ELEMENT_CHUNK, MemoryAccess, Span, TRIT_CHUNK};
 
 pub(super) fn compare(a: i64, b: i64) -> Trit {
     a.cmp(&b) as Trit
@@ -221,15 +221,15 @@ pub(super) fn reduce(
     inputs: &[Span],
     count: i64,
 ) -> i64 {
-    let mut a = [0; ELEMENT_CHUNK * 27];
-    let mut b = [0; ELEMENT_CHUNK * 27];
+    let mut a = [0; INT_ELEMENT_CHUNK * 27];
+    let mut b = [0; INT_ELEMENT_CHUNK * 27];
     let width = destination.element_trits as usize;
     let mut acc = 0;
     if let Some(rhs) = inputs.get(1)
         && rhs.element_trits == 1
     {
-        for i in (0..count).step_by(ELEMENT_CHUNK) {
-            let elements = (count - i).min(ELEMENT_CHUNK as i64) as usize;
+        for i in (0..count).step_by(INT_ELEMENT_CHUNK) {
+            let elements = (count - i).min(INT_ELEMENT_CHUNK as i64) as usize;
             let lhs = &mut a[..elements * width];
             let weights = &mut b[..elements];
             memory.read_into(inputs[0].element(i), lhs);
@@ -246,8 +246,8 @@ pub(super) fn reduce(
         }
         return acc;
     }
-    for i in (0..count).step_by(ELEMENT_CHUNK) {
-        let elements = (count - i).min(ELEMENT_CHUNK as i64) as usize;
+    for i in (0..count).step_by(INT_ELEMENT_CHUNK) {
+        let elements = (count - i).min(INT_ELEMENT_CHUNK as i64) as usize;
         let lhs = &mut a[..elements * width];
         memory.read_into(inputs[0].element(i), lhs);
         let values = lhs.chunks_exact(width).map(core::decode_int_unchecked);
@@ -266,7 +266,7 @@ pub(super) fn reduce(
         } else {
             values.map(i128::from).sum()
         };
-        // Even 64 maximal Word products fit in i128. Reduction can wait until the chunk ends.
+        // Even 256 maximal Word products fit in i128. Reduction can wait until the chunk ends.
         acc = core::reduce_balanced(i128::from(acc) + partial, width as u32);
     }
     acc
@@ -316,11 +316,11 @@ pub(super) fn apply_integer_batch(
         destination.write(memory, 0, result);
         return;
     }
-    let mut a = [0; ELEMENT_CHUNK * 27];
-    let mut b = [0; ELEMENT_CHUNK * 27];
+    let mut a = [0; INT_ELEMENT_CHUNK * 27];
+    let mut b = [0; INT_ELEMENT_CHUNK * 27];
     let w = width.trits() as usize;
-    for i in (0..count).step_by(ELEMENT_CHUNK) {
-        let len = (count - i).min(ELEMENT_CHUNK as i64) as usize * w;
+    for i in (0..count).step_by(INT_ELEMENT_CHUNK) {
+        let len = (count - i).min(INT_ELEMENT_CHUNK as i64) as usize * w;
         let (output, rhs) = (&mut a[..len], &mut b[..len]);
         memory.read_into(inputs[0].element(i), output);
         memory.read_into(inputs[1].element(i), rhs);
@@ -442,23 +442,23 @@ pub(super) fn apply_float_batch(
         return;
     }
 
-    let mut a = [0; ELEMENT_CHUNK * 54];
-    let mut b = [0; ELEMENT_CHUNK * 54];
+    let mut a = [0; FLOAT_ELEMENT_CHUNK * 54];
+    let mut b = [0; FLOAT_ELEMENT_CHUNK * 54];
     let w = format.total();
-    for i in (0..count).step_by(ELEMENT_CHUNK) {
-        let len = (count - i).min(ELEMENT_CHUNK as i64) as usize * w;
+    for i in (0..count).step_by(FLOAT_ELEMENT_CHUNK) {
+        let len = (count - i).min(FLOAT_ELEMENT_CHUNK as i64) as usize * w;
         let (output, rhs) = (&mut a[..len], &mut b[..len]);
         memory.read_into(inputs[0].element(i), output);
         if let Some(input) = inputs.get(1) {
             memory.read_into(input.element(i), rhs);
         }
         for (slot, rhs) in output.chunks_exact_mut(w).zip(rhs.chunks_exact(w)) {
-            let a = format.decode(slot);
+            let a = format.decode_unchecked(slot);
             let value = match opcode {
-                FADD => btf::fadd(a, format.decode(rhs), format),
-                FSUB => btf::fsub(a, format.decode(rhs), format),
-                FMUL => btf::fmul(a, format.decode(rhs), format),
-                FDIV => btf::fdiv(a, format.decode(rhs), format),
+                FADD => btf::fadd(a, format.decode_unchecked(rhs), format),
+                FSUB => btf::fsub(a, format.decode_unchecked(rhs), format),
+                FMUL => btf::fmul(a, format.decode_unchecked(rhs), format),
+                FDIV => btf::fdiv(a, format.decode_unchecked(rhs), format),
                 FNEG => btf::fneg(a),
                 FABS => btf::fabs(a),
                 FSQRT => btf::fsqrt(a, format),
@@ -467,6 +467,62 @@ pub(super) fn apply_float_batch(
             format.encode_into(value, slot);
         }
         memory.write_trits(destination.element(i), output);
+    }
+}
+
+pub(super) fn apply_float_conv_batch(
+    memory: &mut MemoryAccess<'_>,
+    opcode: Opcode,
+    format: FloatFormat,
+    output: Span,
+    input: Span,
+    count: i64,
+) {
+    let mut src_buf = [0; FLOAT_ELEMENT_CHUNK * 54];
+    let mut dst_buf = [0; FLOAT_ELEMENT_CHUNK * 54];
+    let src_w = input.element_trits as usize;
+    let dst_w = output.element_trits as usize;
+    let dst_fmt = if opcode == Opcode::FCVT {
+        output.float_format()
+    } else {
+        format
+    };
+    for i in (0..count).step_by(FLOAT_ELEMENT_CHUNK) {
+        let elems = (count - i).min(FLOAT_ELEMENT_CHUNK as i64) as usize;
+        let src = &mut src_buf[..elems * src_w];
+        let dst = &mut dst_buf[..elems * dst_w];
+        memory.read_into(input.element(i), src);
+        match opcode {
+            Opcode::ITOF => {
+                for (s, d) in src
+                    .as_chunks::<27>()
+                    .0
+                    .iter()
+                    .zip(dst.chunks_exact_mut(dst_w))
+                {
+                    let v = btf::itof(core::decode_int_unchecked(s), format);
+                    format.encode_into(v, d);
+                }
+            }
+            Opcode::FTOI => {
+                for (s, d) in src
+                    .chunks_exact(src_w)
+                    .zip(dst.as_chunks_mut::<27>().0.iter_mut())
+                {
+                    let v = btf::ftoi(format.decode_unchecked(s))
+                        .expect("FTOI prevalidated before any writes");
+                    core::encode_int_unchecked(v, d);
+                }
+            }
+            Opcode::FCVT => {
+                for (s, d) in src.chunks_exact(src_w).zip(dst.chunks_exact_mut(dst_w)) {
+                    let v = btf::fcvt(format.decode_unchecked(s), format, dst_fmt);
+                    dst_fmt.encode_into(v, d);
+                }
+            }
+            _ => unreachable!("opcode has no batched float conversion"),
+        }
+        memory.write_trits(output.element(i), dst);
     }
 }
 

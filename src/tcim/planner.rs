@@ -364,7 +364,7 @@ impl Planner<'_> {
 
     fn check(&mut self, span: Span, access: AccessKind) -> Result<(), Fault> {
         self.memory
-            .check_range(span.start.into(), span.len.into(), access)
+            .check_range_i64(span.start, span.len, access)
             .map_err(|error| Fault::from_memory(self.pc, error))?;
         if access == AccessKind::Read {
             self.track_read(span.start, span.len);

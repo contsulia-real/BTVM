@@ -1,16 +1,18 @@
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
 pub(crate) type Task = Box<dyn FnOnce() + Send>;
 
+const SPIN_ITERS: u32 = 1_500;
+
 #[derive(Default)]
 struct Queue {
     tasks: Vec<Task>,
-    pending: usize,
+    parked_workers: usize,
     panic: Option<Box<dyn Any + Send>>,
-    closing: bool,
 }
 
 #[derive(Default)]
@@ -18,6 +20,10 @@ struct Shared {
     queue: Mutex<Queue>,
     ready: Condvar,
     done: Condvar,
+    generation: AtomicU64,
+    remaining: AtomicUsize,
+    closing: AtomicBool,
+    caller_parked: AtomicBool,
 }
 
 #[derive(Default)]
@@ -51,14 +57,31 @@ impl WorkerPool {
         }
         {
             let mut queue = shared.queue.lock().unwrap();
-            queue.pending = tasks.len();
+            shared.remaining.store(tasks.len(), Ordering::Release);
+            shared.caller_parked.store(false, Ordering::Release);
             queue.tasks = tasks;
-            shared.ready.notify_all();
+            shared.generation.fetch_add(1, Ordering::Release);
+            if queue.parked_workers > 0 {
+                shared.ready.notify_all();
+            }
         }
         let panic = catch_unwind(AssertUnwindSafe(caller_task)).err();
-        let queue = shared.queue.lock().unwrap();
-        let mut queue = shared.done.wait_while(queue, |q| q.pending != 0).unwrap();
-        let panic = panic.or(queue.panic.take());
+        for _ in 0..SPIN_ITERS {
+            if shared.remaining.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            std::hint::spin_loop();
+        }
+        if shared.remaining.load(Ordering::Acquire) != 0 {
+            let mut queue = shared.queue.lock().unwrap();
+            shared.caller_parked.store(true, Ordering::SeqCst);
+            while shared.remaining.load(Ordering::SeqCst) != 0 {
+                queue = shared.done.wait(queue).unwrap();
+            }
+            shared.caller_parked.store(false, Ordering::Relaxed);
+        }
+        let mut queue = shared.queue.lock().unwrap();
+        let panic = panic.or_else(|| queue.panic.take());
         drop(queue);
         if let Some(payload) = panic {
             resume_unwind(payload);
@@ -67,26 +90,55 @@ impl WorkerPool {
 }
 
 fn worker(shared: &Shared) {
-    let mut queue = shared.queue.lock().unwrap();
     loop {
-        queue = shared
-            .ready
-            .wait_while(queue, |q| q.tasks.is_empty() && !q.closing)
-            .unwrap();
-        if queue.closing {
+        let (task, seen_gen) = {
+            let mut queue = shared.queue.lock().unwrap();
+            if let Some(task) = queue.tasks.pop() {
+                (Some(task), 0)
+            } else if shared.closing.load(Ordering::Acquire) {
+                return;
+            } else {
+                (None, shared.generation.load(Ordering::Relaxed))
+            }
+        };
+
+        if let Some(task) = task {
+            // Consume the closure (including its Memory reference) before signalling completion.
+            let result = catch_unwind(AssertUnwindSafe(task));
+            if let Err(payload) = result {
+                shared.queue.lock().unwrap().panic = Some(payload);
+            }
+            if shared.remaining.fetch_sub(1, Ordering::SeqCst) == 1
+                && shared.caller_parked.load(Ordering::SeqCst)
+            {
+                let _guard = shared.queue.lock().unwrap();
+                shared.done.notify_one();
+            }
+            continue;
+        }
+
+        let mut woke = false;
+        for _ in 0..SPIN_ITERS {
+            if shared.generation.load(Ordering::Acquire) != seen_gen
+                || shared.closing.load(Ordering::Acquire)
+            {
+                woke = true;
+                break;
+            }
+            std::hint::spin_loop();
+        }
+        if woke {
+            continue;
+        }
+
+        let mut queue = shared.queue.lock().unwrap();
+        while queue.tasks.is_empty() && !shared.closing.load(Ordering::Acquire) {
+            queue.parked_workers += 1;
+            queue = shared.ready.wait(queue).unwrap();
+            queue.parked_workers -= 1;
+        }
+        if shared.closing.load(Ordering::Acquire) {
             return;
-        }
-        let task = queue.tasks.pop().unwrap();
-        drop(queue);
-        // Consume the closure (including its Memory reference) before signalling completion.
-        let result = catch_unwind(AssertUnwindSafe(task));
-        queue = shared.queue.lock().unwrap();
-        if let Err(payload) = result {
-            queue.panic = Some(payload);
-        }
-        queue.pending -= 1;
-        if queue.pending == 0 {
-            shared.done.notify_one();
         }
     }
 }
@@ -94,8 +146,12 @@ fn worker(shared: &Shared) {
 impl Drop for WorkerPool {
     fn drop(&mut self) {
         if let Some(shared) = &self.shared {
-            shared.queue.lock().unwrap().closing = true;
-            shared.ready.notify_all();
+            {
+                let _guard = shared.queue.lock().unwrap();
+                shared.closing.store(true, Ordering::Release);
+                shared.generation.fetch_add(1, Ordering::Release);
+                shared.ready.notify_all();
+            }
             for worker in self.workers.drain(..) {
                 worker.join().unwrap();
             }

@@ -596,6 +596,104 @@ fn tril_vs_tasm(tasm_scalar: (Duration, usize, u64)) {
     );
 }
 
+fn tril_compile_and_stdlib_bench() {
+    let stdlib_src = r#"
+        use std.algo
+        use std.collections.Map
+        use std.json
+
+        func main() -> Result<i27, Error> {
+            var m = Map<string, i27>.new()
+            var xs: list<i27> = list<i27>.with_capacity(64)?
+            var seed: i27 = 4242
+            var i: i27 = 0
+            while i < 64 {
+                seed = (seed * 110351 + 12345) % 999983
+                xs.try_push(seed)?
+                val _ins = m.insert("k_${i}", seed)?
+                i += 1
+            }
+            algo.sort(xs)
+            val raw = "{\"items\":[10,20,30,40,50],\"meta\":{\"ok\":true,\"scale\":1.5}}"
+            var sum_ok: i27 = 0
+            var r: i27 = 0
+            while r < 8 {
+                val parsed = json.parse(raw)?
+                val s = parsed.stringify()?
+                val reparsed = json.parse(s)?
+                if reparsed.get("meta").unwrap_or(json.JsonValue.Null).get("ok").unwrap_or(json.JsonValue.Null).as_bool().unwrap_or(false) {
+                    sum_ok += 1
+                }
+                r += 1
+            }
+            if sum_ok == 8 && m.len() == 64 && xs[0] <= xs[63] {
+                return Ok(0)
+            }
+            return Ok(1)
+        }
+    "#;
+
+    let t_check = Instant::now();
+    let typed = tril::check(stdlib_src).unwrap();
+    let check_dur = t_check.elapsed();
+
+    let t_lower = Instant::now();
+    let mut mir = tril::lower::lower_program(&typed);
+    let lower_dur = t_lower.elapsed();
+
+    let t_opt = Instant::now();
+    tril::opt::optimize_program(&mut mir);
+    let opt_dur = t_opt.elapsed();
+
+    let t_cg = Instant::now();
+    let tasm_src = tril::codegen::emit_tasm(&mir);
+    let tef_bytes = assemble_to_bytes(&tasm_src).unwrap();
+    let cg_dur = t_cg.elapsed();
+
+    let total_compile = check_dur + lower_dur + opt_dur + cg_dur;
+    println!(
+        "  Tril compile (Map+algo+json): {:.3} ms (check {:.3}, lower {:.3}, opt {:.3}, codegen+asm {:.3}; {} B TEF)",
+        millis(total_compile),
+        millis(check_dur),
+        millis(lower_dur),
+        millis(opt_dur),
+        millis(cg_dur),
+        tef_bytes.len(),
+    );
+
+    let (rt_dur, rt_insns, rt_exit) = measure_tril_tef(&tef_bytes);
+    assert_eq!(rt_exit, Some(0));
+    println!(
+        "  Tril std.collections+json runtime: {:.3} ms ({rt_insns} insns, {:.2} M insns/s)",
+        millis(rt_dur),
+        rt_insns as f64 / rt_dur.as_secs_f64() * 1e-6,
+    );
+
+    let math_src = r#"
+        use std.math
+
+        func main() -> i27 {
+            var acc: f54 = 0.0
+            var i: i27 = 1
+            while i <= 256 {
+                val x = (i as f54) * 0.01
+                acc += math.sin_f54(x) + math.exp_f54(x * 0.25)
+                i += 1
+            }
+            if acc > 0.0 { return 0 }
+            return 1
+        }
+    "#;
+    let math_tef = tril::compile_to_tef_bytes(math_src).unwrap();
+    let (math_dur, math_insns, math_exit) = measure_tril_tef(&math_tef);
+    assert_eq!(math_exit, Some(0));
+    println!(
+        "  Tril std.math BTF (256x sin+exp): {:.3} ms ({math_insns} insns, {:.2} M insns/s)",
+        millis(math_dur),
+        math_insns as f64 / math_dur.as_secs_f64() * 1e-6,
+    );
+}
+
 fn main() {
     let start = Instant::now();
     let threads = std::thread::available_parallelism().map_or(1, |count| count.get());
@@ -611,6 +709,7 @@ fn main() {
     floats();
     parallel(start);
     tril_vs_tasm(scalar_stats);
+    tril_compile_and_stdlib_bench();
     println!(
         "Wall time including assembly, loading and verification: {:.3} s",
         start.elapsed().as_secs_f64()

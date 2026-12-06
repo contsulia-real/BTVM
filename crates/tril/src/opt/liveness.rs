@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 
 use crate::mir::*;
 
@@ -13,7 +13,7 @@ impl LiveRanges {
     #[cfg(test)]
     pub(super) fn from_locals(
         locals: impl IntoIterator<Item = LocalId>,
-        addr_taken: &HashSet<LocalId>,
+        addr_taken: &[bool],
         ranges: &[(i64, i64)],
     ) -> Self {
         let mut out = Self::default();
@@ -23,57 +23,92 @@ impl LiveRanges {
         out
     }
 
+    pub(super) fn all_trackable(addr_taken: &[bool], ranges: &[(i64, i64)]) -> Self {
+        let mut raw: Vec<(i64, i64)> = ranges
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &(start, end))| {
+                (!addr_taken[idx] && start < end).then_some((start, end))
+            })
+            .collect();
+        raw.sort_unstable();
+        let mut merged: Vec<(i64, i64)> = Vec::with_capacity(raw.len());
+        for (start, end) in raw {
+            if let Some(last) = merged.last_mut()
+                && start <= last.1
+            {
+                last.1 = last.1.max(end);
+            } else {
+                merged.push((start, end));
+            }
+        }
+        Self { intervals: merged }
+    }
+
     pub(super) fn add_range(&mut self, mut start: i64, mut end: i64) {
         if start >= end {
             return;
         }
-        let mut merged = Vec::with_capacity(self.intervals.len() + 1);
-        let mut inserted = false;
-        for &(s, e) in &self.intervals {
-            if e < start {
-                merged.push((s, e));
-            } else if end < s {
-                if !inserted {
-                    merged.push((start, end));
-                    inserted = true;
-                }
-                merged.push((s, e));
-            } else {
-                start = start.min(s);
-                end = end.max(e);
+        let first = self.intervals.partition_point(|&(_, e)| e < start);
+        let mut last = first;
+        while last < self.intervals.len() && self.intervals[last].0 <= end {
+            start = start.min(self.intervals[last].0);
+            end = end.max(self.intervals[last].1);
+            last += 1;
+        }
+        if first == last {
+            self.intervals.insert(first, (start, end));
+        } else {
+            self.intervals[first] = (start, end);
+            if last > first + 1 {
+                self.intervals.drain(first + 1..last);
             }
         }
-        if !inserted {
-            merged.push((start, end));
-        }
-        self.intervals = merged;
     }
 
     pub(super) fn remove_range(&mut self, start: i64, end: i64) {
         if start >= end || self.intervals.is_empty() {
             return;
         }
-        let mut next = Vec::with_capacity(self.intervals.len() + 1);
-        for &(s, e) in &self.intervals {
-            if e <= start || s >= end {
-                next.push((s, e));
-            } else {
-                if s < start {
-                    next.push((s, start));
-                }
-                if e > end {
-                    next.push((end, e));
-                }
-            }
+        let first = self.intervals.partition_point(|&(_, e)| e <= start);
+        if first == self.intervals.len() || self.intervals[first].0 >= end {
+            return;
         }
-        self.intervals = next;
+        let mut last = first;
+        while last < self.intervals.len() && self.intervals[last].0 < end {
+            last += 1;
+        }
+        let (left_s, _left_e) = self.intervals[first];
+        let (_right_s, right_e) = self.intervals[last - 1];
+        let left_keep = left_s < start;
+        let right_keep = right_e > end;
+        if left_keep && right_keep && first == last - 1 {
+            self.intervals[first] = (left_s, start);
+            self.intervals.insert(first + 1, (end, right_e));
+            return;
+        }
+        let rem_start = first + usize::from(left_keep);
+        let rem_end = last - usize::from(right_keep);
+        if left_keep {
+            self.intervals[first] = (left_s, start);
+        }
+        if right_keep {
+            self.intervals[last - 1] = (end, right_e);
+        }
+        if rem_start < rem_end {
+            self.intervals.drain(rem_start..rem_end);
+        }
     }
 
     pub(super) fn overlaps(&self, start: i64, end: i64) -> bool {
-        if start >= end {
+        if start >= end || self.intervals.is_empty() {
             return false;
         }
-        self.intervals.iter().any(|&(s, e)| s < end && start < e)
+        if self.intervals.len() <= 8 {
+            return self.intervals.iter().any(|&(s, e)| s < end && start < e);
+        }
+        let idx = self.intervals.partition_point(|&(_, e)| e <= start);
+        idx < self.intervals.len() && self.intervals[idx].0 < end
     }
 
     pub(super) fn overlaps_local(&self, id: LocalId, ranges: &[(i64, i64)]) -> bool {
@@ -81,27 +116,10 @@ impl LiveRanges {
         self.overlaps(start, end)
     }
 
-    pub(super) fn add_local(
-        &mut self,
-        id: LocalId,
-        addr_taken: &HashSet<LocalId>,
-        ranges: &[(i64, i64)],
-    ) {
-        if !addr_taken.contains(&id) {
+    pub(super) fn add_local(&mut self, id: LocalId, addr_taken: &[bool], ranges: &[(i64, i64)]) {
+        if !addr_taken[id.0] {
             let (start, end) = ranges[id.0];
             self.add_range(start, end);
-        }
-    }
-
-    pub(super) fn add_all_trackable(
-        &mut self,
-        addr_taken: &HashSet<LocalId>,
-        ranges: &[(i64, i64)],
-    ) {
-        for (idx, &(start, end)) in ranges.iter().enumerate() {
-            if !addr_taken.contains(&LocalId(idx)) {
-                self.add_range(start, end);
-            }
         }
     }
 
@@ -115,7 +133,7 @@ impl LiveRanges {
 pub(super) fn add_term_reads(
     term: &MirTerm,
     live: &mut LiveRanges,
-    addr_taken: &HashSet<LocalId>,
+    addr_taken: &[bool],
     ranges: &[(i64, i64)],
 ) {
     visit_term_places(term, |p| match p.root {
@@ -129,16 +147,12 @@ pub(super) fn add_term_reads(
 pub(super) fn transfer_stmt_liveness(
     stmt: &MirStmt,
     live: &mut LiveRanges,
-    addr_taken: &HashSet<LocalId>,
+    addr_taken: &[bool],
+    all_trackable: &LiveRanges,
     ranges: &[(i64, i64)],
 ) {
-    if matches!(stmt, MirStmt::AsmBlock { .. }) {
-        live.add_all_trackable(addr_taken, ranges);
-        return;
-    }
-    if stmt_may_trap_or_call(stmt) {
-        // Trapping/call points preserve prior values only up to the trap, or stay conservative.
-        live.add_all_trackable(addr_taken, ranges);
+    if matches!(stmt, MirStmt::AsmBlock { .. }) || stmt_may_trap_or_call(stmt) {
+        live.clone_from(all_trackable);
         return;
     }
     // Remove covered trackable writes BEFORE adding reads of this statement (e.g. `x = x + 1`).
@@ -162,7 +176,8 @@ pub(super) fn transfer_stmt_liveness(
 
 pub(super) fn compute_live_out(
     func: &MirFunc,
-    addr_taken: &HashSet<LocalId>,
+    addr_taken: &[bool],
+    all_trackable: &LiveRanges,
     ranges: &[(i64, i64)],
 ) -> Vec<LiveRanges> {
     let n = func.blocks.len();
@@ -191,7 +206,7 @@ pub(super) fn compute_live_out(
         let mut in_set = out.clone();
         add_term_reads(&func.blocks[idx].term, &mut in_set, addr_taken, ranges);
         for stmt in func.blocks[idx].stmts.iter().rev() {
-            transfer_stmt_liveness(stmt, &mut in_set, addr_taken, ranges);
+            transfer_stmt_liveness(stmt, &mut in_set, addr_taken, all_trackable, ranges);
         }
         live_out[idx] = out;
         if in_set != live_in[idx] {

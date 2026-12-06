@@ -337,6 +337,10 @@ impl Vm {
         Ok((0, 0))
     }
 
+    pub(super) fn has_deferred_dyna_close(&self) -> bool {
+        self.dyna_libs.values().any(|lib| lib.deferred_close)
+    }
+
     pub(super) fn reap_deferred_dyna_libs(&mut self) {
         let deferred_handles: Vec<(i64, i64, i64)> = self
             .dyna_libs

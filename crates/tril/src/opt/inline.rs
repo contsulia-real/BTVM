@@ -53,12 +53,10 @@ fn callee_uses_valid_roots(callee: &MirFunc, types: &TypeRegistry) -> bool {
 
 fn is_inlineable_callee(
     callee: &MirFunc,
-    caller_id: crate::hir::FuncId,
     main_id: crate::hir::FuncId,
     types: &TypeRegistry,
 ) -> bool {
-    if callee.id == caller_id
-        || callee.id == main_id
+    if callee.id == main_id
         || callee.symbol == "__init_globals"
         || callee.extern_link.is_some()
         || callee.has_sret
@@ -74,10 +72,7 @@ fn is_inlineable_callee(
         .flat_map(|bb| bb.stmts.iter())
         .filter(|s| !matches!(s, MirStmt::SourceLine(_) | MirStmt::LifetimeStart(_)))
         .count();
-    if real_stmts > 48 {
-        return false;
-    }
-    callee_uses_valid_roots(callee, types)
+    real_stmts <= 48 && callee_uses_valid_roots(callee, types)
 }
 
 fn remap_inlined_place(
@@ -360,34 +355,46 @@ fn call_matches_callee(args: &[CallArg], callee: &MirFunc) -> bool {
 
 fn find_inlineable_call(
     caller: &MirFunc,
-    snapshot: &[MirFunc],
+    snapshot: &[Option<MirFunc>],
     caller_id: crate::hir::FuncId,
-    main_id: crate::hir::FuncId,
-    types: &TypeRegistry,
+    loop_bbs: &mut Option<BTreeSet<usize>>,
 ) -> Option<(usize, usize, crate::hir::FuncId)> {
-    if caller.blocks.len() > 128 {
+    if caller.blocks.len() > 160 {
         return None;
     }
-    let loops = find_natural_loops(caller);
-    if loops.is_empty() {
+    let has_candidate = caller.blocks.iter().any(|bb| {
+        bb.stmts.iter().any(|stmt| {
+            matches!(
+                stmt,
+                MirStmt::Call { func, args, .. }
+                    if *func != caller_id
+                        && snapshot[func.0]
+                            .as_ref()
+                            .is_some_and(|callee| call_matches_callee(args, callee))
+            )
+        })
+    });
+    if !has_candidate {
         return None;
     }
-    let mut loop_bbs = BTreeSet::new();
-    for (_, blocks) in loops {
-        loop_bbs.extend(blocks);
-    }
+    let loops = loop_bbs.get_or_insert_with(|| {
+        let mut set = BTreeSet::new();
+        for (_, blocks) in find_natural_loops(caller) {
+            set.extend(blocks);
+        }
+        set
+    });
     for (bb_idx, bb) in caller.blocks.iter().enumerate() {
-        if !loop_bbs.contains(&bb_idx) {
+        if !loops.contains(&bb_idx) {
             continue;
         }
         for (stmt_idx, stmt) in bb.stmts.iter().enumerate() {
-            if let MirStmt::Call { func, args, .. } = stmt {
-                let callee = &snapshot[func.0];
-                if is_inlineable_callee(callee, caller_id, main_id, types)
-                    && call_matches_callee(args, callee)
-                {
-                    return Some((bb_idx, stmt_idx, *func));
-                }
+            if let MirStmt::Call { func, args, .. } = stmt
+                && *func != caller_id
+                && let Some(callee) = snapshot[func.0].as_ref()
+                && call_matches_callee(args, callee)
+            {
+                return Some((bb_idx, stmt_idx, *func));
             }
         }
     }
@@ -526,7 +533,14 @@ fn try_inline_call_in_func(
 
 pub(super) fn inline_small_funcs(mir: &mut MirProgram, types: &TypeRegistry) {
     for _round in 0..2 {
-        let snapshot = mir.funcs.clone();
+        let snapshot: Vec<Option<MirFunc>> = mir
+            .funcs
+            .iter()
+            .map(|f| is_inlineable_callee(f, mir.main_id, types).then(|| f.clone()))
+            .collect();
+        if snapshot.iter().all(Option::is_none) {
+            break;
+        }
         let mut inlined_any = false;
         for caller_idx in 0..mir.funcs.len() {
             if mir.funcs[caller_idx].extern_link.is_some() {
@@ -534,25 +548,27 @@ pub(super) fn inline_small_funcs(mir: &mut MirProgram, types: &TypeRegistry) {
             }
             let caller_id = mir.funcs[caller_idx].id;
             let mut did_caller = false;
-            for _ in 0..16 {
+            let mut loop_bbs: Option<BTreeSet<usize>> = None;
+            for _ in 0..24 {
                 let Some((bb_idx, call_idx, callee_id)) = find_inlineable_call(
                     &mir.funcs[caller_idx],
                     &snapshot,
                     caller_id,
-                    mir.main_id,
-                    types,
+                    &mut loop_bbs,
                 ) else {
                     break;
                 };
+                let callee = snapshot[callee_id.0].as_ref().unwrap();
                 if try_inline_call_in_func(
                     &mut mir.funcs[caller_idx],
                     bb_idx,
                     call_idx,
-                    &snapshot[callee_id.0],
+                    callee,
                     types,
                 ) {
                     did_caller = true;
                     inlined_any = true;
+                    loop_bbs = None;
                 } else {
                     break;
                 }
