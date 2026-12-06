@@ -44,7 +44,7 @@ impl Default for BackendConfig {
 
 impl BackendConfig {
     pub const DEFAULT_JIT_THRESHOLD: u32 = 4096;
-    pub const DEFAULT_GPU_MIN_ELEMENTS: usize = 16_384;
+    pub const DEFAULT_GPU_MIN_ELEMENTS: usize = 65_536;
 
     pub const fn auto() -> Self {
         Self {
@@ -111,6 +111,7 @@ pub struct BackendCaps {
     pub jit_arch: &'static str,
     pub gpu_compiled: bool,
     pub gpu_active: bool,
+    pub gpu_backend: &'static str,
 }
 
 /// Resolves active backend capabilities for the requested configuration.
@@ -136,6 +137,17 @@ pub fn resolve_caps(config: BackendConfig) -> BackendCaps {
         let _ = config;
         (false, "none", false)
     };
+    #[cfg(feature = "gpu")]
+    let (gpu_compiled, gpu_backend, gpu_active) = if config.enable_gpu {
+        match btvm_gpu::probe() {
+            Some(info) => (true, info.backend, true),
+            None => (true, "none", false),
+        }
+    } else {
+        (true, "disabled", false)
+    };
+    #[cfg(not(feature = "gpu"))]
+    let (gpu_compiled, gpu_backend, gpu_active) = (false, "none", false);
     BackendCaps {
         simd_compiled,
         simd_active,
@@ -143,8 +155,9 @@ pub fn resolve_caps(config: BackendConfig) -> BackendCaps {
         jit_compiled,
         jit_active,
         jit_arch,
-        gpu_compiled: false,
-        gpu_active: false,
+        gpu_compiled,
+        gpu_active,
+        gpu_backend,
     }
 }
 
@@ -176,6 +189,10 @@ pub(crate) fn logic_table(opcode: Opcode) -> &'static LogicTable {
 /// Pluggable data-parallel kernel seam shared between the pure-Safe core and optional accelerators.
 pub trait VectorBackend: Send + Sync {
     fn name(&self) -> &'static str;
+
+    fn gpu_min_elements(&self, _op: Opcode) -> Option<usize> {
+        None
+    }
 
     fn packed_not(&self, bytes: &mut [u8]);
     fn packed_logic(&self, op: Opcode, dst: &mut [u8], rhs: &[u8]);
@@ -431,269 +448,177 @@ impl VectorBackend for SimdBackend {
     }
 }
 
+#[cfg(feature = "gpu")]
+#[derive(Clone)]
+pub struct GpuBackend {
+    fallback: Arc<dyn VectorBackend>,
+    min_elements: usize,
+    force_all_ops: bool,
+    backend_name: &'static str,
+}
+
+#[cfg(feature = "gpu")]
+impl GpuBackend {
+    pub fn new(
+        fallback: Arc<dyn VectorBackend>,
+        min_elements: usize,
+        force_all_ops: bool,
+        backend_name: &'static str,
+    ) -> Self {
+        Self {
+            fallback,
+            min_elements: min_elements.max(1),
+            force_all_ops,
+            backend_name,
+        }
+    }
+
+    #[inline]
+    fn threshold_for(&self, op: Opcode) -> usize {
+        if self.force_all_ops || matches!(op, Opcode::MUL | Opcode::DOT) {
+            self.min_elements
+        } else {
+            self.min_elements.saturating_mul(16)
+        }
+    }
+}
+
+#[cfg(feature = "gpu")]
+impl VectorBackend for GpuBackend {
+    fn name(&self) -> &'static str {
+        self.backend_name
+    }
+
+    fn gpu_min_elements(&self, op: Opcode) -> Option<usize> {
+        Some(self.threshold_for(op))
+    }
+
+    fn packed_not(&self, bytes: &mut [u8]) {
+        if bytes.len() >= self.threshold_for(Opcode::NOT)
+            && let Some(gpu) = btvm_gpu::try_global()
+            && gpu.packed_not(bytes).is_ok()
+        {
+            return;
+        }
+        self.fallback.packed_not(bytes);
+    }
+
+    fn packed_logic(&self, op: Opcode, dst: &mut [u8], rhs: &[u8]) {
+        if dst.len() >= self.threshold_for(op)
+            && let Some(gpu) = btvm_gpu::try_global()
+        {
+            let logic_op = match op {
+                Opcode::AND => btvm_gpu::LogicOp::And,
+                Opcode::OR => btvm_gpu::LogicOp::Or,
+                Opcode::XOR => btvm_gpu::LogicOp::Xor,
+                _ => unreachable!("unsupported packed logic opcode"),
+            };
+            if gpu.packed_logic(logic_op, dst, rhs).is_ok() {
+                return;
+            }
+        }
+        self.fallback.packed_logic(op, dst, rhs);
+    }
+
+    fn lut3(&self, out: &mut [Trit], b: &[Trit], c: &[Trit], table: &[Trit; 27]) {
+        if out.len() >= self.threshold_for(Opcode::LUT3)
+            && let Some(gpu) = btvm_gpu::try_global()
+            && gpu.lut3(out, b, c, table).is_ok()
+        {
+            return;
+        }
+        self.fallback.lut3(out, b, c, table);
+    }
+
+    fn int_w27_binop(&self, op: Opcode, out: &mut [i64], a: &[i64], b: &[i64]) {
+        if out.len() >= self.threshold_for(op)
+            && let Some(gpu) = btvm_gpu::try_global()
+        {
+            let res = match op {
+                Opcode::ADD => gpu.add_w27(out, a, b),
+                Opcode::SUB => gpu.sub_w27(out, a, b),
+                Opcode::MUL => gpu.mul_w27(out, a, b),
+                _ => unreachable!("unsupported W27 integer batch opcode"),
+            };
+            if res.is_ok() {
+                return;
+            }
+        }
+        self.fallback.int_w27_binop(op, out, a, b);
+    }
+
+    fn int_binop_trits(&self, op: Opcode, width: Width, out: &mut [Trit], rhs: &[Trit]) {
+        self.fallback.int_binop_trits(op, width, out, rhs);
+    }
+
+    fn tdot_w27(&self, lhs: &[i64], weights: &[Trit]) -> i128 {
+        if lhs.len() >= self.threshold_for(Opcode::TDOT)
+            && let Some(gpu) = btvm_gpu::try_global()
+            && let Ok(total) = gpu.tdot_w27(lhs, weights)
+        {
+            return total;
+        }
+        self.fallback.tdot_w27(lhs, weights)
+    }
+
+    fn tdot_trits(&self, width: Width, lhs: &[Trit], weights: &[Trit]) -> i128 {
+        self.fallback.tdot_trits(width, lhs, weights)
+    }
+
+    fn dot_w27(&self, lhs: &[i64], rhs: &[i64]) -> i128 {
+        if lhs.len() >= self.threshold_for(Opcode::DOT)
+            && let Some(gpu) = btvm_gpu::try_global()
+            && let Ok(total) = gpu.dot_w27(lhs, rhs)
+        {
+            return total;
+        }
+        self.fallback.dot_w27(lhs, rhs)
+    }
+
+    fn sum_w27(&self, lhs: &[i64]) -> i128 {
+        if lhs.len() >= self.threshold_for(Opcode::SUM)
+            && let Some(gpu) = btvm_gpu::try_global()
+            && let Ok(total) = gpu.sum_w27(lhs)
+        {
+            return total;
+        }
+        self.fallback.sum_w27(lhs)
+    }
+
+    fn float_binop_trits(&self, op: Opcode, format: FloatFormat, out: &mut [Trit], rhs: &[Trit]) {
+        self.fallback.float_binop_trits(op, format, out, rhs);
+    }
+
+    fn float_unary_trits(&self, op: Opcode, format: FloatFormat, out: &mut [Trit]) {
+        self.fallback.float_unary_trits(op, format, out);
+    }
+}
+
 /// Builds the active `VectorBackend` for the given configuration.
 pub fn build_vector_backend(config: BackendConfig) -> Arc<dyn VectorBackend> {
     #[cfg(feature = "simd")]
-    if config.enable_simd && btvm_simd::is_accelerated() {
-        return Arc::new(SimdBackend);
+    let cpu: Arc<dyn VectorBackend> = if config.enable_simd && btvm_simd::is_accelerated() {
+        Arc::new(SimdBackend)
+    } else {
+        Arc::new(ScalarBackend)
+    };
+    #[cfg(not(feature = "simd"))]
+    let cpu: Arc<dyn VectorBackend> = Arc::new(ScalarBackend);
+
+    #[cfg(feature = "gpu")]
+    if config.enable_gpu
+        && let Some(info) = btvm_gpu::probe()
+    {
+        return Arc::new(GpuBackend::new(
+            cpu,
+            config.gpu_min_elements,
+            config.policy == BackendPolicy::Gpu,
+            info.backend,
+        ));
     }
     let _ = config;
-    Arc::new(ScalarBackend)
+    cpu
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn backend_config_and_caps_reflect_policies() {
-        let auto = BackendConfig::auto();
-        assert_eq!(auto.policy, BackendPolicy::Auto);
-        assert!(auto.enable_simd && auto.enable_jit && auto.enable_gpu);
-
-        let interp = BackendConfig::interp();
-        assert_eq!(interp.policy, BackendPolicy::Interp);
-        assert!(!interp.enable_simd && !interp.enable_jit && !interp.enable_gpu);
-
-        let simd = BackendConfig::from_policy(BackendPolicy::Simd);
-        assert!(simd.enable_simd && !simd.enable_jit && !simd.enable_gpu);
-
-        let jit = BackendConfig::from_policy(BackendPolicy::Jit);
-        assert!(jit.enable_simd && jit.enable_jit && !jit.enable_gpu);
-
-        let gpu = BackendConfig::from_policy(BackendPolicy::Gpu);
-        assert!(gpu.enable_simd && !gpu.enable_jit && gpu.enable_gpu);
-
-        let caps = resolve_caps(auto);
-        if cfg!(feature = "simd") && caps.simd_active {
-            assert_eq!(build_vector_backend(auto).name(), caps.simd_isa);
-            assert_eq!(build_vector_backend(interp).name(), "scalar");
-        } else {
-            assert_eq!(caps.simd_isa, "scalar");
-            assert_eq!(build_vector_backend(auto).name(), "scalar");
-        }
-    }
-
-    #[cfg(all(test, feature = "simd"))]
-    #[test]
-    fn simd_backend_matches_reference_interpreter_bit_for_bit() {
-        use crate::tef::TefProgram;
-        use crate::vm::{ExecState, Vm};
-
-        let src = r#"
-.entry 0
-.segment code, 0, rx
-    ADD.27  [50000], [10000], [30000], 257
-    SUB.27  [60000], [10000], [30000], 257
-    MUL.27  [70000], [10000], [30000], 65
-    TDOT.27 [80000], [10000], [90000], 257
-    SUM.27  [80027], [50000], 257
-    NOT     [95000], [90000], 257
-    AND     [95500], [90000], [95000], 257
-    OR      [96000], [90000], [95000], 257
-    XOR     [96500], [90000], [95000], 257
-    LUT3    [97000], [99000], [90000], [95000], [96500], 257
-    COPY    [97500], [50000], 257
-    HALT
-.segment data, 10000, rw
-    .reserve 90000
-"#;
-        let bytes = tasm::assemble_to_bytes(src).unwrap();
-        let prog = TefProgram::from_bytes(&bytes).unwrap();
-
-        let setup = |vm: &mut Vm| {
-            let mem = vm.memory_mut();
-            for i in 0..257i64 {
-                let va = if i % 7 == 0 {
-                    H - i
-                } else {
-                    i * 1_000_003 - 500_000
-                };
-                let vb = if i % 5 == 0 { -H + i } else { -(i * 77_777) };
-                let w = ((i * 11 + 1) % 3 - 1) as Trit;
-                mem.write_int((10_000 + i * 27).into(), Width::W27, va)
-                    .unwrap();
-                mem.write_int((30_000 + i * 27).into(), Width::W27, vb)
-                    .unwrap();
-                mem.write_trit((90_000 + i).into(), w).unwrap();
-            }
-            let lut: [Trit; 27] = std::array::from_fn(|i| ((i * 5 + 1) % 3) as Trit - 1);
-            mem.write_trits(99_000, &lut).unwrap();
-        };
-
-        let mut ref_vm = Vm::load(&prog).unwrap();
-        ref_vm.set_backend_config(BackendConfig::interp());
-        setup(&mut ref_vm);
-        assert_eq!(ref_vm.run(), ExecState::Halted);
-
-        let mut simd_vm = Vm::load(&prog).unwrap();
-        simd_vm.set_backend_config(BackendConfig::auto());
-        setup(&mut simd_vm);
-        assert_eq!(simd_vm.run(), ExecState::Halted);
-
-        for (addr, len) in [
-            (50_000i128, 257 * 27),
-            (60_000, 257 * 27),
-            (70_000, 65 * 27),
-            (80_000, 54),
-            (95_000, 257),
-            (95_500, 257),
-            (96_000, 257),
-            (96_500, 257),
-            (97_000, 257),
-            (97_500, 257),
-        ] {
-            assert_eq!(
-                simd_vm.inspect_memory(addr, len).unwrap(),
-                ref_vm.inspect_memory(addr, len).unwrap(),
-                "mismatch at addr={addr}"
-            );
-        }
-    }
-
-    #[cfg(all(test, feature = "jit"))]
-    #[test]
-    fn jit_matches_reference_interpreter_loops_faults_and_tril() {
-        use crate::tef::TefProgram;
-        use crate::vm::{ExecState, FaultKind, Vm};
-
-        // 1. Nested loop + wraparound + division-by-zero fault at exact PC.
-        let src = r#"
-.entry 0
-.segment code, 0, rx
-    FILL.27 [10000], 0, 1
-    FILL.27 [10027], 1, 1
-    FILL.27 [10054], 1, 1
-    FILL.27 [10081], 500, 1
-    FILL.27 [10108], 7, 1
-loop:
-    ADD.27  [10000], [10000], [10027], 1
-    ADD.27  [10027], [10027], [10054], 1
-    BRCMP.27 [10027], [10081], loop, loop, done
-done:
-    MUL.27  [10135], [10000], [10108], 1
-    FILL.27 [10162], 0, 1
-    DIV.27  [10189], [10135], [10162], 1
-    HALT
-.segment data, 10000, rw
-    .reserve 540
-"#;
-        let prog = TefProgram::from_bytes(&tasm::assemble_to_bytes(src).unwrap()).unwrap();
-
-        let mut ref_vm = Vm::load(&prog).unwrap();
-        ref_vm.set_backend_config(BackendConfig::interp());
-        assert_eq!(ref_vm.run(), ExecState::Faulted);
-
-        let mut jit_vm = Vm::load(&prog).unwrap();
-        let mut cfg = BackendConfig::auto();
-        cfg.jit_threshold = 4;
-        jit_vm.set_backend_config(cfg);
-        assert_eq!(jit_vm.run(), ExecState::Faulted);
-
-        assert_eq!(
-            jit_vm.controllers()[0].fault(),
-            ref_vm.controllers()[0].fault()
-        );
-        assert_eq!(
-            jit_vm.controllers()[0].fault().unwrap().kind,
-            FaultKind::DivisionByZero
-        );
-        assert_eq!(jit_vm.executed_steps(), ref_vm.executed_steps());
-        assert_eq!(
-            jit_vm.inspect_memory(10_000, 27 * 8).unwrap(),
-            ref_vm.inspect_memory(10_000, 27 * 8).unwrap(),
-        );
-
-        // 2. Clean halting Tril loop with std.algo + branches + function calls.
-        let tril_src = r#"
-use std.algo
-func main() -> i27 {
-    var xs = list<i27>.new()
-    var i: i27 = 200
-    while i > 0 {
-        xs.push((i * 37) % 97)
-        i -= 1
-    }
-    algo.sort(xs)
-    var sum: i27 = 0
-    for j in 0..xs.len() {
-        sum += xs[j]
-    }
-    return sum % 1000
-}
-"#;
-        let tril_prog =
-            TefProgram::from_bytes(&tril::compile_to_tef_bytes(tril_src).unwrap()).unwrap();
-
-        let mut ref_tril = Vm::load(&tril_prog).unwrap();
-        ref_tril.set_backend_config(BackendConfig::interp());
-        assert_eq!(ref_tril.run(), ExecState::Halted);
-
-        let mut jit_tril = Vm::load(&tril_prog).unwrap();
-        jit_tril.set_backend_config(cfg);
-        assert_eq!(jit_tril.run(), ExecState::Halted);
-
-        assert_eq!(jit_tril.exit_code(), ref_tril.exit_code());
-        assert_eq!(jit_tril.executed_steps(), ref_tril.executed_steps());
-    }
-
-    #[test]
-    fn scalar_backend_kernels_match_reference_semantics() {
-        let backend = ScalarBackend;
-
-        // W27 ADD / SUB / MUL including +-H wraparound.
-        let a = [H, -H, 123_456_789, -42, 0];
-        let b = [1, -1, 987_654_321, H, -H];
-        let mut add_out = [0; 5];
-        let mut sub_out = [0; 5];
-        let mut mul_out = [0; 5];
-        backend.int_w27_binop(Opcode::ADD, &mut add_out, &a, &b);
-        backend.int_w27_binop(Opcode::SUB, &mut sub_out, &a, &b);
-        backend.int_w27_binop(Opcode::MUL, &mut mul_out, &a, &b);
-        for i in 0..5 {
-            assert_eq!(add_out[i], core::add_mod(a[i], b[i], 27));
-            assert_eq!(sub_out[i], core::sub_mod(a[i], b[i], 27));
-            assert_eq!(mul_out[i], core::mul_mod(a[i], b[i], 27));
-        }
-
-        // TDOT, DOT, SUM on W27.
-        let w = [1 as Trit, -1, 0, 1, -1];
-        assert_eq!(
-            backend.tdot_w27(&a, &w),
-            i128::from(H) - i128::from(-H) + i128::from(-42)
-        );
-        assert_eq!(
-            backend.dot_w27(&a, &b),
-            a.iter()
-                .zip(b.iter())
-                .map(|(&x, &y)| i128::from(x) * i128::from(y))
-                .sum::<i128>()
-        );
-        assert_eq!(backend.sum_w27(&a), a.iter().map(|&x| i128::from(x)).sum());
-
-        // LUT3 & packed_logic & packed_not.
-        let table: [Trit; 27] = std::array::from_fn(|i| ((i % 3) as Trit) - 1);
-        let mut out_lut = [-1 as Trit, 0, 1, 1, -1, 0];
-        let lb = [0 as Trit, 1, -1, 1, 0, -1];
-        let lc = [1 as Trit, 0, -1, 1, -1, 0];
-        let expected_lut: Vec<Trit> = out_lut
-            .iter()
-            .zip(lb.iter())
-            .zip(lc.iter())
-            .map(|((&x, &y), &z)| core::lut3(&table, x, y, z))
-            .collect();
-        backend.lut3(&mut out_lut, &lb, &lc, &table);
-        assert_eq!(out_lut.as_slice(), expected_lut.as_slice());
-
-        let mut packed = [0u8, 121, 242];
-        let rhs = [242u8, 13, 200];
-        backend.packed_logic(Opcode::XOR, &mut packed, &rhs);
-        let tbl = logic_table(Opcode::XOR);
-        assert_eq!(packed, [tbl[0][242], tbl[121][13], tbl[242][200]]);
-        backend.packed_not(&mut packed);
-        assert_eq!(
-            packed,
-            [242 - tbl[0][242], 242 - tbl[121][13], 242 - tbl[242][200]]
-        );
-    }
-}
+mod tests;

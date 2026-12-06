@@ -6,6 +6,9 @@ use crate::memory::Memory;
 
 use super::{FLOAT_ELEMENT_CHUNK, INT_ELEMENT_CHUNK, MemoryAccess, Span, TRIT_CHUNK};
 
+const GPU_INT_CHUNK: usize = 1 << 20;
+const GPU_TRIT_CHUNK: usize = 4 << 20;
+
 pub(super) fn compare(a: i64, b: i64) -> Trit {
     a.cmp(&b) as Trit
 }
@@ -64,8 +67,18 @@ pub(super) fn packed_vector(
             (5 - phase) % 5
         };
         let packed = aligned && edge == 0 && len >= 5;
+        let max_chunk_trits = if packed
+            && matches!(op, Opcode::NOT | Opcode::AND | Opcode::OR | Opcode::XOR)
+            && let Some(min_elems) = backend.gpu_min_elements(op)
+            && dst.len as usize >= min_elems * 5
+            && len >= min_elems as i64 * 5
+        {
+            GPU_TRIT_CHUNK as i64
+        } else {
+            TRIT_CHUNK as i64
+        };
         len = if packed {
-            (len / 5).min(TRIT_CHUNK as i64) * 5
+            (len / 5).min(max_chunk_trits) * 5
         } else if aligned && edge != 0 {
             len.min(edge)
         } else {
@@ -122,8 +135,14 @@ pub(super) fn packed_chunk(
         n,
         value,
     } = chunk;
-    let mut bytes = [0; TRIT_CHUNK];
-    let bytes = &mut bytes[..n];
+    let mut stack_bytes = [0; TRIT_CHUNK];
+    let mut heap_bytes = Vec::new();
+    let bytes = if n <= TRIT_CHUNK {
+        &mut stack_bytes[..n]
+    } else {
+        heap_bytes.resize(n, 0);
+        &mut heap_bytes[..n]
+    };
     let constant = match op {
         Opcode::FILL => Some((value + 1) as u8 * 121),
         Opcode::COPY if !memory.has_bank(inputs[0].start + pos) => Some(core::ZERO_PACKED_BYTE),
@@ -135,9 +154,15 @@ pub(super) fn packed_chunk(
             Opcode::NOT => backend.packed_not(bytes),
             Opcode::COPY => (),
             _ => {
-                let mut rhs = [0; TRIT_CHUNK];
-                memory.read_blocks(inputs[1].start + pos, &mut rhs[..n]);
-                backend.packed_logic(op, bytes, &rhs[..n]);
+                if n <= TRIT_CHUNK {
+                    let mut rhs = [0; TRIT_CHUNK];
+                    memory.read_blocks(inputs[1].start + pos, &mut rhs[..n]);
+                    backend.packed_logic(op, bytes, &rhs[..n]);
+                } else {
+                    let mut rhs = vec![0; n];
+                    memory.read_blocks(inputs[1].start + pos, &mut rhs);
+                    backend.packed_logic(op, bytes, &rhs);
+                }
             }
         }
     }
@@ -209,6 +234,18 @@ pub(super) fn reduce(
     count: i64,
 ) -> i64 {
     if destination.element_trits == 27 && inputs[0].element_trits == 27 {
+        let red_op = match inputs.get(1) {
+            Some(rhs) if rhs.element_trits == 1 => Some(Opcode::TDOT),
+            Some(rhs) if rhs.element_trits == 27 => Some(Opcode::DOT),
+            None => Some(Opcode::SUM),
+            Some(_) => None,
+        };
+        if let Some(rop) = red_op
+            && let Some(min_elems) = backend.gpu_min_elements(rop)
+            && count as usize >= min_elems
+        {
+            return reduce_w27_large(memory, backend, inputs, count);
+        }
         let mut lhs_vals = [0i64; INT_ELEMENT_CHUNK];
         let mut rhs_vals = [0i64; INT_ELEMENT_CHUNK];
         let mut weight_trits = [0 as Trit; INT_ELEMENT_CHUNK];
@@ -300,6 +337,24 @@ pub(super) fn apply_lut(
     table: &[Trit; 27],
 ) {
     let inputs = &inputs[1..];
+    if let Some(min_elems) = backend.gpu_min_elements(Opcode::LUT3)
+        && destination.len as usize >= min_elems
+    {
+        let chunk_len = (destination.len as usize).min(GPU_TRIT_CHUNK);
+        let mut a = vec![0; chunk_len];
+        let mut b = vec![0; chunk_len];
+        let mut c = vec![0; chunk_len];
+        for offset in (0..destination.len).step_by(GPU_TRIT_CHUNK) {
+            let len = (destination.len - offset).min(GPU_TRIT_CHUNK as i64) as usize;
+            let output = &mut a[..len];
+            memory.read_into(inputs[0].start + offset, output);
+            memory.read_into(inputs[1].start + offset, &mut b[..len]);
+            memory.read_into(inputs[2].start + offset, &mut c[..len]);
+            backend.lut3(output, &b[..len], &c[..len], table);
+            memory.write_trits(destination.start + offset, output);
+        }
+        return;
+    }
     let mut a = [0; TRIT_CHUNK];
     let mut b = [0; TRIT_CHUNK];
     let mut c = [0; TRIT_CHUNK];
@@ -337,6 +392,27 @@ pub(super) fn apply_integer_batch(
         return;
     }
     if width == Width::W27 {
+        if let Some(min_elems) = backend.gpu_min_elements(opcode)
+            && count as usize >= min_elems
+        {
+            let chunk_len = (count as usize).min(GPU_INT_CHUNK);
+            let mut a_vals = vec![0i64; chunk_len];
+            let mut b_vals = vec![0i64; chunk_len];
+            let mut out_vals = vec![0i64; chunk_len];
+            for i in (0..count).step_by(GPU_INT_CHUNK) {
+                let elements = (count - i).min(GPU_INT_CHUNK as i64) as usize;
+                memory.read_w27_batch(inputs[0].element(i), &mut a_vals[..elements]);
+                memory.read_w27_batch(inputs[1].element(i), &mut b_vals[..elements]);
+                backend.int_w27_binop(
+                    opcode,
+                    &mut out_vals[..elements],
+                    &a_vals[..elements],
+                    &b_vals[..elements],
+                );
+                memory.write_w27_batch(destination.element(i), &out_vals[..elements]);
+            }
+            return;
+        }
         let mut a_vals = [0i64; INT_ELEMENT_CHUNK];
         let mut b_vals = [0i64; INT_ELEMENT_CHUNK];
         let mut out_vals = [0i64; INT_ELEMENT_CHUNK];
@@ -365,6 +441,41 @@ pub(super) fn apply_integer_batch(
         backend.int_binop_trits(opcode, width, output, rhs);
         memory.write_trits(destination.element(i), output);
     }
+}
+
+fn reduce_w27_large(
+    memory: &mut MemoryAccess<'_>,
+    backend: &dyn VectorBackend,
+    inputs: &[Span],
+    count: i64,
+) -> i64 {
+    let chunk_len = (count as usize).min(GPU_INT_CHUNK);
+    let mut lhs_vals = vec![0i64; chunk_len];
+    let mut rhs_vals = Vec::new();
+    let mut weight_trits = Vec::new();
+    match inputs.get(1) {
+        Some(rhs) if rhs.element_trits == 1 => weight_trits.resize(chunk_len, 0 as Trit),
+        Some(_) => rhs_vals.resize(chunk_len, 0i64),
+        None => {}
+    }
+    let mut acc = 0i64;
+    for i in (0..count).step_by(GPU_INT_CHUNK) {
+        let elements = (count - i).min(GPU_INT_CHUNK as i64) as usize;
+        memory.read_w27_batch(inputs[0].element(i), &mut lhs_vals[..elements]);
+        let partial = match inputs.get(1) {
+            Some(rhs) if rhs.element_trits == 1 => {
+                memory.read_into(rhs.element(i), &mut weight_trits[..elements]);
+                backend.tdot_w27(&lhs_vals[..elements], &weight_trits[..elements])
+            }
+            Some(rhs) => {
+                memory.read_w27_batch(rhs.element(i), &mut rhs_vals[..elements]);
+                backend.dot_w27(&lhs_vals[..elements], &rhs_vals[..elements])
+            }
+            None => backend.sum_w27(&lhs_vals[..elements]),
+        };
+        acc = core::reduce_balanced(i128::from(acc) + partial, 27);
+    }
+    acc
 }
 
 pub(super) fn apply_element(

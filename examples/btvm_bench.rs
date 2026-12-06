@@ -694,13 +694,111 @@ fn tril_compile_and_stdlib_bench() {
     );
 }
 
+fn gpu_offload_bench(gpu_active: bool) {
+    if !gpu_active {
+        println!("GPU offload bench skipped (no compatible GPU adapter available)");
+        return;
+    }
+    use btvm::backend::{BackendConfig, BackendPolicy};
+
+    const N: usize = 262_144;
+    const WORD_TRITS: usize = N * 27;
+
+    let mul_prog = assemble(&format!(
+        ".entry 0\n.segment code, 0, rx\n{}    HALT\n.segment data, {DATA}, rw\n\
+         a: .reserve {WORD_TRITS}\nb: .reserve {WORD_TRITS}\nout: .reserve {WORD_TRITS}\n",
+        "    MUL.27 [out], [a], [b], 262144\n".repeat(4),
+    ));
+    let init_mul = |vm: &mut Vm| {
+        let mem = vm.memory_mut();
+        for i in 0..N as i64 {
+            let va = (i.wrapping_mul(1_000_003) % (2 * H + 1)) - H;
+            let vb = -((i.wrapping_mul(777_777) % H) + 1);
+            mem.write_int((DATA + i * 27).into(), Width::W27, va)
+                .unwrap();
+            mem.write_int((DATA + WORD_TRITS as i64 + i * 27).into(), Width::W27, vb)
+                .unwrap();
+        }
+    };
+    let mut cpu_vm = Vm::load(&mul_prog).unwrap();
+    cpu_vm.set_backend_config(BackendConfig::from_policy(BackendPolicy::Simd));
+    init_mul(&mut cpu_vm);
+    let cpu_dur = timed_run(&mut cpu_vm);
+
+    let mut gpu_vm = Vm::load(&mul_prog).unwrap();
+    gpu_vm.set_backend_config(BackendConfig::auto());
+    init_mul(&mut gpu_vm);
+    let gpu_dur = timed_run(&mut gpu_vm);
+
+    assert_eq!(
+        cpu_vm.inspect_memory(DATA.into(), 3 * WORD_TRITS).unwrap(),
+        gpu_vm.inspect_memory(DATA.into(), 3 * WORD_TRITS).unwrap(),
+    );
+
+    // Cross-check all GPU kernels end-to-end under BackendPolicy::Gpu.
+    let all_src = format!(
+        ".entry 0\n.segment code, 0, rx\n\
+         ADD.27 [out_add], [a], [b], {N}\nMUL.27 [out_mul], [a], [b], {N}\n\
+         TDOT.27 [out_tdot], [a], [w], {N}\nDOT.27 [out_dot], [a], [b], {N}\n\
+         LUT3 [out_lut], [tbl], [la], [lb], [lc], {N}\nHALT\n\
+         .segment data, {DATA}, rw\n\
+         a: .reserve {WORD_TRITS}\nb: .reserve {WORD_TRITS}\n\
+         out_add: .reserve {WORD_TRITS}\nout_mul: .reserve {WORD_TRITS}\n\
+         out_tdot: .reserve 27\nout_dot: .reserve 27\n\
+         w: .reserve {N}\nla: .reserve {N}\nlb: .reserve {N}\nlc: .reserve {N}\n\
+         out_lut: .reserve {N}\ntbl: .reserve 27\n"
+    );
+    let all_prog = assemble(&all_src);
+    let init_all = |vm: &mut Vm| {
+        init_mul(vm);
+        let mem = vm.memory_mut();
+        let w_trits: Vec<Trit> = (0..N).map(|i| ((i * 7 + 1) % 3) as Trit - 1).collect();
+        let lut: [Trit; 27] = std::array::from_fn(|i| ((i * 5 + 2) % 3) as Trit - 1);
+        let base = DATA + 4 * WORD_TRITS as i64 + 54;
+        for k in 0..4i64 {
+            mem.write_trits((base + k * N as i64).into(), &w_trits)
+                .unwrap();
+        }
+        mem.write_trits((base + 5 * N as i64).into(), &lut).unwrap();
+    };
+    let mut ref_all = Vm::load(&all_prog).unwrap();
+    ref_all.set_backend_config(BackendConfig::from_policy(BackendPolicy::Simd));
+    init_all(&mut ref_all);
+    let _ = timed_run(&mut ref_all);
+
+    let mut gpu_all = Vm::load(&all_prog).unwrap();
+    gpu_all.set_backend_config(BackendConfig::from_policy(BackendPolicy::Gpu));
+    init_all(&mut gpu_all);
+    let _ = timed_run(&mut gpu_all);
+
+    assert_eq!(
+        ref_all
+            .inspect_memory(DATA.into(), 4 * WORD_TRITS + 54 + 5 * N)
+            .unwrap(),
+        gpu_all
+            .inspect_memory(DATA.into(), 4 * WORD_TRITS + 54 + 5 * N)
+            .unwrap(),
+    );
+    println!(
+        "GPU offload (MUL.27 {N} elems x 4, verified all 5 GPU ops): CPU {:.3} ms vs GPU {:.3} ms ({:.2}x speedup)",
+        millis(cpu_dur),
+        millis(gpu_dur),
+        cpu_dur.as_secs_f64() / gpu_dur.as_secs_f64(),
+    );
+}
+
 fn main() {
     let start = Instant::now();
     let threads = std::thread::available_parallelism().map_or(1, |count| count.get());
     let caps = btvm::backend::resolve_caps(btvm::backend::BackendConfig::auto());
     println!(
-        "BTVM benchmark | logical CPUs available: {threads} | SIMD: {} (active: {}) | JIT: {} (active: {})",
-        caps.simd_isa, caps.simd_active, caps.jit_arch, caps.jit_active
+        "BTVM benchmark | logical CPUs available: {threads} | SIMD: {} (active: {}) | JIT: {} (active: {}) | GPU: {} (active: {})",
+        caps.simd_isa,
+        caps.simd_active,
+        caps.jit_arch,
+        caps.jit_active,
+        caps.gpu_backend,
+        caps.gpu_active,
     );
     let scalar_stats = scalar_loop();
     println!("Single controller | execution time excludes loading, setup and result checks");
@@ -712,6 +810,7 @@ fn main() {
     copy_and_lut();
     floats();
     parallel(start);
+    gpu_offload_bench(caps.gpu_active);
     tril_vs_tasm(scalar_stats);
     tril_compile_and_stdlib_bench();
     println!(
