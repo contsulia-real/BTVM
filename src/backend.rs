@@ -43,7 +43,7 @@ impl Default for BackendConfig {
 }
 
 impl BackendConfig {
-    pub const DEFAULT_JIT_THRESHOLD: u32 = 64;
+    pub const DEFAULT_JIT_THRESHOLD: u32 = 4096;
     pub const DEFAULT_GPU_MIN_ELEMENTS: usize = 16_384;
 
     pub const fn auto() -> Self {
@@ -126,13 +126,23 @@ pub fn resolve_caps(config: BackendConfig) -> BackendCaps {
         let _ = config;
         (false, "scalar", false)
     };
+    #[cfg(feature = "jit")]
+    let (jit_compiled, jit_arch, jit_active) = {
+        let supported = btvm_jit::is_supported();
+        (true, btvm_jit::host_arch(), config.enable_jit && supported)
+    };
+    #[cfg(not(feature = "jit"))]
+    let (jit_compiled, jit_arch, jit_active) = {
+        let _ = config;
+        (false, "none", false)
+    };
     BackendCaps {
         simd_compiled,
         simd_active,
         simd_isa,
-        jit_compiled: false,
-        jit_active: false,
-        jit_arch: "none",
+        jit_compiled,
+        jit_active,
+        jit_arch,
         gpu_compiled: false,
         gpu_active: false,
     }
@@ -539,6 +549,92 @@ mod tests {
                 "mismatch at addr={addr}"
             );
         }
+    }
+
+    #[cfg(all(test, feature = "jit"))]
+    #[test]
+    fn jit_matches_reference_interpreter_loops_faults_and_tril() {
+        use crate::tef::TefProgram;
+        use crate::vm::{ExecState, FaultKind, Vm};
+
+        // 1. Nested loop + wraparound + division-by-zero fault at exact PC.
+        let src = r#"
+.entry 0
+.segment code, 0, rx
+    FILL.27 [10000], 0, 1
+    FILL.27 [10027], 1, 1
+    FILL.27 [10054], 1, 1
+    FILL.27 [10081], 500, 1
+    FILL.27 [10108], 7, 1
+loop:
+    ADD.27  [10000], [10000], [10027], 1
+    ADD.27  [10027], [10027], [10054], 1
+    BRCMP.27 [10027], [10081], loop, loop, done
+done:
+    MUL.27  [10135], [10000], [10108], 1
+    FILL.27 [10162], 0, 1
+    DIV.27  [10189], [10135], [10162], 1
+    HALT
+.segment data, 10000, rw
+    .reserve 540
+"#;
+        let prog = TefProgram::from_bytes(&tasm::assemble_to_bytes(src).unwrap()).unwrap();
+
+        let mut ref_vm = Vm::load(&prog).unwrap();
+        ref_vm.set_backend_config(BackendConfig::interp());
+        assert_eq!(ref_vm.run(), ExecState::Faulted);
+
+        let mut jit_vm = Vm::load(&prog).unwrap();
+        let mut cfg = BackendConfig::auto();
+        cfg.jit_threshold = 4;
+        jit_vm.set_backend_config(cfg);
+        assert_eq!(jit_vm.run(), ExecState::Faulted);
+
+        assert_eq!(
+            jit_vm.controllers()[0].fault(),
+            ref_vm.controllers()[0].fault()
+        );
+        assert_eq!(
+            jit_vm.controllers()[0].fault().unwrap().kind,
+            FaultKind::DivisionByZero
+        );
+        assert_eq!(jit_vm.executed_steps(), ref_vm.executed_steps());
+        assert_eq!(
+            jit_vm.inspect_memory(10_000, 27 * 8).unwrap(),
+            ref_vm.inspect_memory(10_000, 27 * 8).unwrap(),
+        );
+
+        // 2. Clean halting Tril loop with std.algo + branches + function calls.
+        let tril_src = r#"
+use std.algo
+func main() -> i27 {
+    var xs = list<i27>.new()
+    var i: i27 = 200
+    while i > 0 {
+        xs.push((i * 37) % 97)
+        i -= 1
+    }
+    algo.sort(xs)
+    var sum: i27 = 0
+    for j in 0..xs.len() {
+        sum += xs[j]
+    }
+    return sum % 1000
+}
+"#;
+        let tril_prog =
+            TefProgram::from_bytes(&tril::compile_to_tef_bytes(tril_src).unwrap()).unwrap();
+
+        let mut ref_tril = Vm::load(&tril_prog).unwrap();
+        ref_tril.set_backend_config(BackendConfig::interp());
+        assert_eq!(ref_tril.run(), ExecState::Halted);
+
+        let mut jit_tril = Vm::load(&tril_prog).unwrap();
+        jit_tril.set_backend_config(cfg);
+        assert_eq!(jit_tril.run(), ExecState::Halted);
+
+        assert_eq!(jit_tril.exit_code(), ref_tril.exit_code());
+        assert_eq!(jit_tril.executed_steps(), ref_tril.executed_steps());
     }
 
     #[test]

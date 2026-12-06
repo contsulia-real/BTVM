@@ -2,85 +2,21 @@
 
 use std::sync::Arc;
 
-use crate::btf::{self, DecodedFloat, FloatFormat};
+use crate::btf;
 use crate::core::{self, H, Trit, Width};
 use crate::isa::Opcode;
-use crate::memory::{AccessKind, Memory};
+use crate::memory::Memory;
 use crate::tcim::{BlockCache, FastAddr, FastOpKind};
 
+#[cfg(feature = "jit")]
+use super::jit_bridge::{self, VmJitState};
+use super::region_cache::{RegionCache, disjoint_or_same, ranges_overlap, read_float, write_float};
 use super::{Controller, ExecState, ExecutionProfile, TraceBuffer, Vm};
 
 pub(super) enum FastExit {
     Done,
     StepLimit,
     Fallback,
-}
-
-#[derive(Clone, Copy, Default)]
-struct CachedRegion {
-    start: i64,
-    end: i64,
-    read: bool,
-    write: bool,
-}
-
-#[derive(Default)]
-struct RegionCache {
-    rw: [CachedRegion; 2],
-    ro: CachedRegion,
-}
-
-impl RegionCache {
-    #[inline(always)]
-    fn check_read(&mut self, memory: &Memory, start: i64, len: i64) -> bool {
-        let end = start + len;
-        if self.rw[0].read && self.rw[0].start <= start && end <= self.rw[0].end {
-            return true;
-        }
-        if self.rw[1].read && self.rw[1].start <= start && end <= self.rw[1].end {
-            self.rw.swap(0, 1);
-            return true;
-        }
-        if self.ro.read && self.ro.start <= start && end <= self.ro.end {
-            return true;
-        }
-        self.miss(memory, start, len, AccessKind::Read)
-    }
-
-    #[inline(always)]
-    fn check_write(&mut self, memory: &Memory, start: i64, len: i64) -> bool {
-        let end = start + len;
-        if self.rw[0].write && self.rw[0].start <= start && end <= self.rw[0].end {
-            return true;
-        }
-        if self.rw[1].write && self.rw[1].start <= start && end <= self.rw[1].end {
-            self.rw.swap(0, 1);
-            return true;
-        }
-        self.miss(memory, start, len, AccessKind::Write)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn miss(&mut self, memory: &Memory, start: i64, len: i64, access: AccessKind) -> bool {
-        if let Some(region) = memory.region_containing(start, len) {
-            let ok = region.perms.allows(access);
-            let cached = CachedRegion {
-                start: region.start,
-                end: region.start + region.len,
-                read: region.perms.read,
-                write: region.perms.write,
-            };
-            if region.perms.write {
-                self.rw[1] = self.rw[0];
-                self.rw[0] = cached;
-            } else if region.perms.read {
-                self.ro = cached;
-            }
-            return ok;
-        }
-        memory.check_range_i64(start, len, access).is_ok()
-    }
 }
 
 enum OpOutcome {
@@ -116,40 +52,6 @@ fn resolve_fast_addr(
             }
             Some(memory.read_int_exclusive_unchecked(ptr, Width::W27))
         }
-    }
-}
-
-#[inline(always)]
-fn disjoint_or_same(a: i64, b: i64, w: i64) -> bool {
-    a == b || (a - b).abs() >= w
-}
-
-#[inline(always)]
-fn ranges_overlap(a: i64, aw: i64, b: i64, bw: i64) -> bool {
-    a < b + bw && b < a + aw
-}
-
-#[inline]
-fn read_float(memory: &mut Memory, addr: i64, fmt: FloatFormat) -> DecodedFloat {
-    match fmt {
-        FloatFormat::Float27 => {
-            let mut buf = [0; 27];
-            memory.read_trits_into_exclusive_unchecked(addr, &mut buf);
-            btf::decode27_unchecked(&buf)
-        }
-        FloatFormat::Float54 => {
-            let mut buf = [0; 54];
-            memory.read_trits_into_exclusive_unchecked(addr, &mut buf);
-            btf::decode54_unchecked(&buf)
-        }
-    }
-}
-
-#[inline]
-fn write_float(memory: &mut Memory, addr: i64, fmt: FloatFormat, value: DecodedFloat) {
-    match fmt {
-        FloatFormat::Float27 => memory.write_trits_valid_unchecked(addr, &btf::encode27(value)),
-        FloatFormat::Float54 => memory.write_trits_valid_unchecked(addr, &btf::encode54(value)),
     }
 }
 
@@ -647,6 +549,7 @@ fn execute_fast_op(
 fn run_fast_inner<const INSTRUMENTED: bool>(
     memory: &mut Arc<Memory>,
     block_cache: &mut BlockCache,
+    #[cfg(feature = "jit")] mut jit_state: Option<&mut VmJitState>,
     controllers: &mut [Controller],
     executed_steps: &mut u64,
     max_steps: Option<u64>,
@@ -661,6 +564,23 @@ fn run_fast_inner<const INSTRUMENTED: bool>(
     let mut steps = *executed_steps;
 
     loop {
+        #[cfg(feature = "jit")]
+        if !INSTRUMENTED
+            && let Some(ref mut js) = jit_state
+            && let Some(exit) = jit_bridge::try_run_jit(
+                js,
+                mem,
+                block_cache,
+                &mut reg_cache,
+                &mut pc,
+                &mut fp,
+                &mut steps,
+                controllers,
+                executed_steps,
+            )
+        {
+            return exit;
+        }
         let Some(block) = block_cache.get_or_compile(pc, mem) else {
             controllers[0].pc = pc;
             controllers[0].fp = fp;
@@ -669,6 +589,8 @@ fn run_fast_inner<const INSTRUMENTED: bool>(
         };
         let ops = &block.ops;
         let entry_pc = block.entry_pc;
+        #[cfg(feature = "jit")]
+        let mut iter_count = 0u32;
 
         'block_loop: loop {
             for op in ops {
@@ -707,7 +629,22 @@ fn run_fast_inner<const INSTRUMENTED: bool>(
                         }
                         pc = target;
                         if pc == entry_pc {
+                            #[cfg(feature = "jit")]
+                            if !INSTRUMENTED && let Some(ref mut js) = jit_state {
+                                iter_count = iter_count.saturating_add(1);
+                                if iter_count >= js.threshold() {
+                                    js.record_loop_backedge(pc, mem.code_epoch(), iter_count);
+                                    break 'block_loop;
+                                }
+                            }
                             continue 'block_loop;
+                        }
+                        #[cfg(feature = "jit")]
+                        if !INSTRUMENTED
+                            && target <= op.pc
+                            && let Some(ref mut js) = jit_state
+                        {
+                            js.record_loop_backedge(target, mem.code_epoch(), 1);
                         }
                         break 'block_loop;
                     }
@@ -748,6 +685,8 @@ impl Vm {
             run_fast_inner::<true>(
                 &mut self.memory,
                 &mut self.block_cache,
+                #[cfg(feature = "jit")]
+                None,
                 &mut self.controllers,
                 &mut self.executed_steps,
                 self.max_steps,
@@ -759,6 +698,8 @@ impl Vm {
             run_fast_inner::<false>(
                 &mut self.memory,
                 &mut self.block_cache,
+                #[cfg(feature = "jit")]
+                Some(&mut self.jit_state),
                 &mut self.controllers,
                 &mut self.executed_steps,
                 None,

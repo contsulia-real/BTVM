@@ -20,6 +20,8 @@ mod tests;
 #[cfg(test)]
 mod tests_concurrency;
 
+#[cfg(feature = "jit")]
+pub(crate) use block::FastOp;
 pub(crate) use block::{BlockCache, FastAddr, FastOpKind};
 pub(crate) use cache::DecodeCache;
 use exec::{

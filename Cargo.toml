@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/btvm-simd", "crates/tasm", "crates/tril", "crates/trit"]
+members = [".", "crates/btvm-jit", "crates/btvm-simd", "crates/tasm", "crates/tril", "crates/trit"]
 resolver = "3"
 
 [package]
@@ -8,11 +8,13 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-default = ["std-host", "simd"]
+default = ["std-host", "simd", "jit"]
 simd = ["dep:btvm-simd"]
+jit = ["dep:btvm-jit"]
 std-host = ["dep:cap-std"]
 
 [dependencies]
+btvm-jit = { path = "crates/btvm-jit", optional = true }
 btvm-simd = { path = "crates/btvm-simd", optional = true }
 cap-std = { version = "4.0.3", optional = true }
 

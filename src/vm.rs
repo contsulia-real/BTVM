@@ -18,6 +18,9 @@ mod backtrace;
 mod dyna_loader;
 mod dyna_rt;
 mod fast;
+#[cfg(feature = "jit")]
+mod jit_bridge;
+mod region_cache;
 mod scheduler;
 mod syscall;
 #[cfg(test)]
@@ -240,6 +243,8 @@ pub struct Vm {
     pub(super) pool: WorkerPool,
     pub(super) backend_config: BackendConfig,
     pub(super) vector_backend: Arc<dyn VectorBackend>,
+    #[cfg(feature = "jit")]
+    jit_state: jit_bridge::VmJitState,
     pub(super) decode_cache: tcim::DecodeCache,
     pub(super) block_cache: tcim::BlockCache,
     pub(super) single_runs: u64,
@@ -295,6 +300,11 @@ impl Vm {
             pool: WorkerPool::default(),
             backend_config,
             vector_backend: build_vector_backend(backend_config),
+            #[cfg(feature = "jit")]
+            jit_state: jit_bridge::VmJitState::new(
+                backend_config.enable_jit,
+                backend_config.jit_threshold,
+            ),
             decode_cache: tcim::DecodeCache::new(),
             block_cache: tcim::BlockCache::new(),
             single_runs: 0,
@@ -412,6 +422,9 @@ impl Vm {
     pub fn set_backend_config(&mut self, config: BackendConfig) {
         self.backend_config = config;
         self.vector_backend = build_vector_backend(config);
+        #[cfg(feature = "jit")]
+        self.jit_state
+            .reconfigure(config.enable_jit, config.jit_threshold);
     }
 
     pub fn backend_caps(&self) -> BackendCaps {

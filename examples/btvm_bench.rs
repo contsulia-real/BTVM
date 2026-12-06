@@ -699,8 +699,8 @@ fn main() {
     let threads = std::thread::available_parallelism().map_or(1, |count| count.get());
     let caps = btvm::backend::resolve_caps(btvm::backend::BackendConfig::auto());
     println!(
-        "BTVM benchmark | logical CPUs available: {threads} | SIMD: {} (active: {})",
-        caps.simd_isa, caps.simd_active
+        "BTVM benchmark | logical CPUs available: {threads} | SIMD: {} (active: {}) | JIT: {} (active: {})",
+        caps.simd_isa, caps.simd_active, caps.jit_arch, caps.jit_active
     );
     let scalar_stats = scalar_loop();
     println!("Single controller | execution time excludes loading, setup and result checks");
