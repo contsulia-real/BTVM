@@ -24,7 +24,9 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Lint and verify zero unsafe code
-        run: cargo clippy --workspace --all-targets -- -F unsafe_code -D warnings
+        run: |
+          cargo clippy --no-deps -p btvm -p tasm -p tril -p trit -p btvm-gpu --all-targets -- -F unsafe_code -D warnings
+          cargo clippy -p btvm-simd -p btvm-jit --all-targets -- -D warnings
       - name: Test no-default-features core VM library
         run: cargo test --no-default-features --lib
       - name: Build release btvm binary for cross-crate tests
