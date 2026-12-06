@@ -5,6 +5,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
         &mut self,
         expr: &Expr,
         hint: Option<Type>,
+        consume: bool,
     ) -> Result<TypedExpr, CompileError> {
         match &expr.kind {
             ExprKind::Unary { op, expr: inner } => match op {
@@ -38,7 +39,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                             "cannot dereference `ptr<unit>`",
                         ));
                     }
-                    if self.checker.types.is_move(pdef.elem) {
+                    if consume && self.checker.types.is_move(pdef.elem) {
                         return Err(CompileError::new(
                             expr.span,
                             format!(

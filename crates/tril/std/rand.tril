@@ -1,0 +1,150 @@
+use std.math
+
+// L'Ecuyer (1988) combined MLCG — strictly 32-bit safe, zero i27 overflow risk.
+val M1: i27 = 2147483563
+val A1: i27 = 40014
+val Q1: i27 = 53668
+val R1: i27 = 12211
+
+val M2: i27 = 2147483399
+val A2: i27 = 40692
+val Q2: i27 = 52774
+val R2: i27 = 3791
+
+pub struct Rng {
+    var s1: i27
+    var s2: i27
+
+    pub func from_seed(seed: i27) -> Rng {
+        val adj: i27 = if seed < 0 { 131071 } else { 0 }
+        var mag = seed % (M1 - 1)
+        if mag < 0 {
+            mag = -mag
+        }
+        var a = (mag + adj + 1234567) % (M1 - 1)
+        if a <= 0 {
+            a = 1
+        }
+        var mag2 = (seed / 7919) % (M2 - 1)
+        if mag2 < 0 {
+            mag2 = -mag2
+        }
+        var b = (mag2 + adj * 3 + 987654321) % (M2 - 1)
+        if b <= 0 {
+            b = 1
+        }
+        var rng = Rng { s1: a, s2: b }
+        var i: i27 = 0
+        while i < 8 {
+            val _w = rng.next_u31()
+            i += 1
+        }
+        return rng
+    }
+
+    func next_u31(var self) -> i27 {
+        val k1 = self.s1 / Q1
+        self.s1 = A1 * (self.s1 - k1 * Q1) - k1 * R1
+        if self.s1 < 0 {
+            self.s1 += M1
+        }
+        val k2 = self.s2 / Q2
+        self.s2 = A2 * (self.s2 - k2 * Q2) - k2 * R2
+        if self.s2 < 0 {
+            self.s2 += M2
+        }
+        var z = self.s1 - self.s2
+        if z < 0 {
+            z += M1 - 1
+        }
+        return z
+    }
+
+    // Uniform integer in [0, limit) for 1 <= limit <= M1 - 1.
+    func next_bounded_u31(var self, limit: i27) -> i27 {
+        val top = ((M1 - 1) / limit) * limit
+        while true {
+            val z = self.next_u31()
+            if z < top {
+                return z % limit
+            }
+        }
+        return 0
+    }
+
+    // Exact uniform balanced 9-trit digit in [-9841, +9841].
+    func next_tryte_chunk(var self) -> i27 {
+        return self.next_bounded_u31(19683) - 9841
+    }
+
+    // Exact uniform balanced 27-trit integer over [-H, +H].
+    pub func next_i27(var self) -> i27 {
+        val c2 = self.next_tryte_chunk()
+        val c1 = self.next_tryte_chunk()
+        val c0 = self.next_tryte_chunk()
+        return c2 * 387420489 + c1 * 19683 + c0
+    }
+
+    pub func next_trit(var self) -> trit {
+        val d = self.next_bounded_u31(3) - 1
+        if d < 0 {
+            return 0t-
+        }
+        if d > 0 {
+            return 0t+
+        }
+        return 0t0
+    }
+
+    pub func next_bool(var self) -> bool {
+        return self.next_bounded_u31(2) == 0
+    }
+
+    pub func range(var self, lo: i27, hi: i27) -> i27 {
+        if lo >= hi {
+            panic("Rng.range requires lo < hi")
+        }
+        val span_fits = (lo >= 0) or (hi <= 0) or (hi <= math.I27_MAX + lo)
+        if !span_fits {
+            while true {
+                val x = self.next_i27()
+                if x >= lo and x < hi {
+                    return x
+                }
+            }
+            return lo
+        }
+        val span = hi - lo
+        if span <= M1 - 1 {
+            return lo + self.next_bounded_u31(span)
+        }
+        val top = (math.I27_MAX / span) * span
+        while true {
+            val x = self.next_i27()
+            if x >= 0 and x < top {
+                return lo + (x % span)
+            }
+        }
+        return lo
+    }
+
+    pub func next_f54(var self) -> f54 {
+        val hi = self.next_u31() as f54
+        val lo = self.next_u31() as f54
+        val scale = (M1 - 1) as f54
+        val v = (hi * scale + lo) / (scale * scale)
+        if v >= 1.0 {
+            return 0.0
+        }
+        return v
+    }
+
+    pub func shuffle<T>(var self, var xs: list<T>) -> unit {
+        var i = xs.len() - 1
+        while i > 0 {
+            val j = self.range(0, i + 1)
+            xs.swap(i, j)
+            i -= 1
+        }
+    }
+}

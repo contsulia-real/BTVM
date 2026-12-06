@@ -20,7 +20,6 @@ use cleanup::{CleanupFrame, lower_list_drop_glue};
 struct FuncIoInfo {
     return_type: Type,
     has_sret: bool,
-    has_self: bool,
     params: Vec<(Type, bool, bool)>, // (type, is_var, is_move_param)
 }
 
@@ -84,10 +83,6 @@ pub fn lower_program(prog: &TypedProgram) -> MirProgram {
         .map(|f| FuncIoInfo {
             return_type: f.return_type,
             has_sret: f.return_type.is_composite(),
-            has_self: f
-                .params
-                .first()
-                .is_some_and(|id| f.locals[id.0].name == "self"),
             params: f
                 .params
                 .iter()
@@ -103,7 +98,6 @@ pub fn lower_program(prog: &TypedProgram) -> MirProgram {
         func_ios.push(FuncIoInfo {
             return_type: Type::Unit,
             has_sret: false,
-            has_self: false,
             params: Vec::new(),
         });
     }
@@ -117,7 +111,6 @@ pub fn lower_program(prog: &TypedProgram) -> MirProgram {
             func_ios.push(FuncIoInfo {
                 return_type: Type::Unit,
                 has_sret: false,
-                has_self: false,
                 params: vec![(Type::List(lid), true, false)],
             });
             list_drop_glue.insert(lid, glue_id);
@@ -171,7 +164,6 @@ pub fn lower_program(prog: &TypedProgram) -> MirProgram {
                 func_ios.push(FuncIoInfo {
                     return_type,
                     has_sret,
-                    has_self: false,
                     params: thunk_param_specs,
                 });
                 extra_thunks.push(MirFunc {

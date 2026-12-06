@@ -20,7 +20,7 @@
   - **P1-B 多控制器并发与原子操作（扩展操作码 `79`，6 条）**：提供 `CAS`/`XCHG`/`SPAWN`/`JOIN`/`CID`/`YIELD`、单控制器异常隔离、两阶段 `JOIN` 权限重检与死锁检测（`ControllerDeadlock`），以及**确定性轮转（`round-robin`）与持久线程池跨 Bank 并行（`parallel`）双模式顺序一致性引擎**。
   - **P2 系统接口、统一 `FP` 寻址与 ATI v1（新增 3 条：`SYSCALL`/`GETFP`/`SETFP` + 13 个原生系统调用）**：全指令对称支持 12 态寻址（Abs / PC 相对 / FP 相对各 4 态 + 4T `next`）、ATI v1 分离调用帧 ABI（天然支持独立编译、递归与多控制器重入）、内存消息块 `SYSCALL [D_resp], [A_req]`（9T UTF-8 字节流 + 1T 5T/Byte 原始 Trit 块流、能力沙箱文件 I/O、动态内存、时钟与命令行参数）及可插拔 `Host` / `MemoryHost` / `StdHost`。
 - **高性能解码与内存到内存执行引擎**：支持特化 5T/Byte 查表解包、栈内联零堆分配指令解码、O(1) `code_epoch` 失效直接映射指令解码缓存（`DecodeCache`）、无 SipHash 开销的 Bank-ID 整数快速哈希、栈内联 Bank 冲突追踪、标量 `count == 1` / 短 `COPY` 零栈清空快路径，以及同相位 5T 压缩块直算（`COPY`/`FILL.1`/`NOT`/`AND`/`OR`/`XOR`）。
-- **P3 原生高级语言 Tril 与 `talc` 编译器（`crates/tril`）**：目标驱动 `TCIM-MIR` 及跨基本块优化器（`opt`，含精确区间活跃性、`BranchCmp`/`BRCMP` 与 `BranchSign`/`BRS` 比较分支融合/特化、循环常量外提 LICM、循环旋转、循环内小叶函数内联、fallthrough `JMP` 省略、常量传播、死函数及虚表裁剪、单次使用临时槽转发与栈帧压缩）、多文件源码级高亮诊断（含次级对照 `note:` 标签与多错误聚合）、TASM 源码行号注释（`--emit=tasm`）、基于 `(PackageId, ModulePath)` 的包命名空间隔离与库模式（`--kind bin|lib`、`--lib`）、明确 `Move`/`Borrow`/`Drop` 与编译期 RAII、全量单态化泛型、`interface` 静/动双态多态、栈打包可变参数与 `Display`、完整标准库（`std.{sys,io,fs,env,parallel,option,math,str,collections,algo}`，含 `StringMap`/`IntMap`/`StringSet`/`IntSet`/`Queue`/`MinHeap`、平衡三进制解析/格式化、浮点解析与迭代堆排序/二分查找），以及直通 BTVM 硬件的 `unsafe { asm { ... } }`，全编译器 0 外部依赖、0 `unsafe`。
+- **P3 原生高级语言 Tril 与 `talc` 编译器（`crates/tril`）**：目标驱动 `TCIM-MIR` 及跨基本块优化器（`opt`，含精确区间活跃性、`BranchCmp`/`BRCMP` 与 `BranchSign`/`BRS` 比较分支融合/特化、循环常量外提 LICM、循环旋转、循环内小叶函数内联、fallthrough `JMP` 省略、常量传播、死函数及虚表裁剪、单次使用临时槽转发与栈帧压缩）、多文件源码级高亮诊断（含次级对照 `note:` 标签与多错误聚合）、TASM 源码行号注释（`--emit=tasm`）、基于 `(PackageId, ModulePath)` 的包命名空间隔离与库模式（`--kind bin|lib`、`--lib`）、明确 `Move`/`Borrow`/`Drop` 与编译期 RAII、元组/区间/上下文 `type` 别名、54T 胖指针一等函数与闭包、全量单态化泛型、`interface` 超接口继承/默认方法/静态与动态双态多态、运算符重载（`std.cmp`/`std.ops`/`Clone`）、栈打包可变参数与 `Display`、内建诊断原语（`panic`/`assert`/`assert_eq`）、完整 `list<T>` 方法与高阶函数、完整标准库（`std.{sys,io,fs,env,dyna,parallel,option,cmp,ops,time,rand,math,str,collections,algo,test,json}`，含双模式字节/5T 块流与 `BufReader`/`BufWriter`、泛型 `Map`/`Set`/`Queue`/`Deque`/`Heap`/`StringBuilder`、`Duration`/`Instant`、`Rng`、BTF 数学与三进制操作、`AtomicBool`/`Mutex`/`Barrier`/`Channel`/`parallel_for`、`std.test`、`std.json`），以及直通 BTVM 硬件的 `unsafe { asm { ... } }`，全编译器 0 外部依赖、0 `unsafe`。
 - **完整无损工具链与 `trit` 包管理管线**：`trit` 工程包管理器（类 Cargo 的 `trit.toml` 清单 + `trit.lock` v1 + pnpm/Nix 混合内容寻址 `Store`、SemVer 约束、多版本共存与隔离 `<target>/tril/dyna` 视图、`.tlib` 预编译静态库与 `.dyna` 运行时动态共享库——启动期原生装载器与 `SYS_DYNA_OPEN` 共用同一递归解析/SHA-256 校验/重定位/IAT 回填/`init`/`fini` 管线，亦支持 `std.dyna` 显式加载；内置模板 `template list|new` 与 `new`/`init`/`check`/`build`/`update`/`run`/`test`/`store path|list|add|verify|gc`/`ldd`，示例工程见 `examples/projects/`，规范见 [BTVM-Library-Specification.md](docs/BTVM-Library-Specification.md)）、`talc` 编译器（`check`/`build`/`--kind bin|lib|dyna`/`--pkg-name`/`--pkg-version`/`--lib`/`--tlib`/`--dyna`/`--emit-map`/`--help`/`--version`）、独立 `tasm` 工具箱（`--emit-map`、`--inspect` 支持 `.tef`/`.tlib`/`.dyna`、`--version`，严格满足 `assemble(disassemble(P)) == P`）、原生 TEF（`.tef`，兼容 `v1` 与携 `.meta`/动态链接表的 `v2`）可执行映像格式，以及支持 `--store`/`--no-local-dyna`/`--dyna-dir`、`--symbols` 符号化剖析、ATI v1 完整故障调用栈回溯（含主 `.tef` 与 `.dyna` 混合栈帧）、`--trace`/`--trace-limit` 与 `--max-steps` 的 `btvm run` 虚拟机 CLI。
 
 ---
@@ -62,7 +62,7 @@ examples/
     ternary_nn_parallel.tril # Tril 结构化并发（Scope + AtomicI27）三值神经元向量 TDOT 与 f54 激活
     matrix_reduction.tril    # 常量泛型定长向量融合计算、select3 与 Display 格式化输出
     sandbox_wordcount.tril   # Result<i27, Error> + std.env/std.fs 沙箱文本行/词/字节统计
-    expr_eval.tril           # std.str / Queue / StringMap 平衡三进制表达式解析求值与 0t 格式化输出
+    expr_eval.tril           # std.str / Queue / Map<string, i27> 平衡三进制表达式解析求值与 0t 格式化输出
   btvm_bench.rs             # Release 标量控制流、大向量与多 Bank 并行加速比基准
 tests/
   p0_acceptance.rs              # P0 全量验收（40 条指令、7 种异常、自修改代码、CLI）
@@ -125,7 +125,7 @@ cargo test --workspace --release
 cargo run --release --example btvm_bench
 ```
 
-当前全工作区共包含 **381 项测试**（158 项单元测试 + 223 项集成/验收/示范/压测：其中 `btvm` 178 项、`tasm` 18 项、`tril` 183 项、`trit` 2 项），全部零警告、零 Rust `unsafe` 通过。
+全工作区单元与集成/验收/示范/压测套件全部零警告、零 Rust `unsafe` 通过。
 
 ---
 

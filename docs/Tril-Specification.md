@@ -1,6 +1,6 @@
 # Tril v0.1 语言与 `talc` / `trit` 编译器与工程规范（P3 冻结版）
 
-**状态**：v0.1 正式冻结并完成全量实现与验收（P3-A1 ~ P3-B4 + 跨块 TCIM-MIR 优化（含精确区间活跃性、`BranchCmp`/`BRCMP` 与 `BranchSign`/`BRS` 比较分支融合/特化、循环常量外提 LICM、循环旋转、循环内小叶函数内联、fallthrough `JMP` 省略、死函数/虚表裁剪、临时拷贝转发与栈帧压缩）、语言人体工学增强、前端模块化、标准库扩充（含 `std.str` 切分/平衡三进制与浮点解析/格式化、`std.collections` `Queue`/`MinHeap`/`StringMap`/`IntMap`/`StringSet`/`IntSet` 与 `std.algo`）、次级诊断标签/多错误聚合、TASM 源码注释、`PackageId` 包隔离 / `--kind bin|lib` / `--lib`、`tric` → `talc` 改名及 `crates/trit` 工程系统（详见 [BTVM-Library-Specification.md](BTVM-Library-Specification.md)），183 项 `tril` + 2 项 `trit` 测试通过）
+**状态**：v0.1 正式冻结并完成全量实现与验收（P3-A1 ~ P3-B4 + 跨块 TCIM-MIR 优化（含精确区间活跃性、`BranchCmp`/`BRCMP` 与 `BranchSign`/`BRS` 比较分支融合/特化、循环常量外提 LICM、循环旋转、循环内小叶函数内联、fallthrough `JMP` 省略、死函数/虚表裁剪、临时拷贝转发与栈帧压缩）、语言与标准库强化三阶段（元组/区间/上下文 `type` 别名/54T 闭包/接口默认方法与超接口继承/运算符重载/内建诊断原语 `panic`·`assert`·`assert_eq`；`std.cmp`/`std.ops`/通用 `Clone`/泛型 `std.collections` 与 `std.algo`/完整 `list<T>` 方法集；双模式与缓冲 `std.io`、`std.time`、`std.rand`、`std.math` 扩充、`std.parallel` 同步原语与 `parallel_for`、`std.test`、`std.json`）、次级诊断标签/多错误聚合、TASM 源码注释、`PackageId` 包隔离 / `--kind bin|lib` / `--lib`、`tric` → `talc` 改名及 `crates/trit` 工程系统（详见 [BTVM-Library-Specification.md](BTVM-Library-Specification.md)））
 **语言名称**：Tril（`.tril`）  
 **编译器 CLI**：`talc`（仓库子 crate `crates/tril`，零第三方依赖、零 `unsafe`；配套工程管理 CLI `trit` 位于 `crates/trit`）  
 **执行目标**：BTVM v0.1.0（纯平衡三进制 TCIM 61 条原生指令 + 13 个原生系统调用 + ATI v1 分离调用帧；**不修改既有 ISA 或系统调用表**）
@@ -16,7 +16,7 @@ Tril 是专为 **BTVM 存算一体（TCIM）无通用寄存器架构**设计的*
    - **零 GC + 明确的所有权与编译期 RAII**：动态容器（`list<T>`、`string`）与系统句柄采用明确的 Copy / Move / Borrow / Drop 契约与固定 81T 布局，在词法作用域退出时确定性释放；
    - **现代精简语法**：模块与成员一律使用 `.`（语法中**不存在 `::`**）、全部声明默认 `val`（`val` 可省略或显式标注为无效果，仅可变处需显式 `var`）、字符串 `'...'`/`"..."` 支持 `${expr}` 插值、无参实例/扩展/接口方法支持省略 `()`、纯语法无歧义单参前缀与自动去点中缀调用、`as` vs `to` 转换分流、`interface` 静/动双态多态、栈打包变参，以及严格隔离的 `bool != trit` 与三路 `match`。
 2. **直通硬件的下潜层（`ptr<T>` + `unsafe` + 原生内联 `asm { ... }`）**：
-   - 编写标准库（`std.io`、`std.fs`、`std.env`、`std.parallel`、`std.option`、`std.math`、`std.str`、`std.collections`、`std.algo`、`list<T>`、`string`）或底层并发原语时，通过显式 27T 指针（`ptr<T>` / `var ptr<T>` / `ptr<T>?`，空指针为 `-H`）与原生内联 **`asm { ... }`** 直接书写 BTVM TASM 指令（Tril 内存槽直接绑定至 TASM `[slot]` 操作数），彻底消除冗余伪汇编包装层。
+   - 编写标准库（`std.sys`、`std.io`、`std.fs`、`std.env`、`std.dyna`、`std.parallel`、`std.option`、`std.cmp`、`std.ops`、`std.time`、`std.rand`、`std.math`、`std.str`、`std.collections`、`std.algo`、`std.test`、`std.json`、`list<T>`、`string`）或底层并发原语时，通过显式 27T 指针（`ptr<T>` / `var ptr<T>` / `ptr<T>?`，空指针为 `-H`）与原生内联 **`asm { ... }`** 直接书写 BTVM TASM 指令（Tril 内存槽直接绑定至 TASM `[slot]` 操作数），彻底消除冗余伪汇编包装层。
 
 ---
 
@@ -29,6 +29,7 @@ Tril 是专为 **BTVM 存算一体（TCIM）无通用寄存器架构**设计的*
 - **标识符**：`[A-Za-z_][A-Za-z0-9_]*`，严格区分大小写，不可与硬关键字同名。
 - **硬保留关键字（禁止用作变量、字段、类型或普通函数名）**：
   - 声明与控制：`val` `var` `func` `struct` `enum` `interface` `extend` `match` `if` `else` `while` `for` `in` `loop` `break` `continue` `return` `use` `pub` `const` `move` `unsafe` `asm`
+  - 上下文关键字（仅顶层声明识别，不占用通用标识符）：`type`（如 `type Pair<T> = (T, T)`）
   - 布尔与字面关键字：`true` `false` `null`
   - **保留文字运算符**：`add` `sub` `mul` `div` `mod` `and` `or` `not` `xor` `is` `is_not` `as` `to`（严禁两词连写 `is not`）。
 
@@ -145,6 +146,9 @@ Tril 是专为 **BTVM 存算一体（TCIM）无通用寄存器架构**设计的*
 | `unit` | 空单元 | `0T` | 仅可用于函数返回与空元组语义 |
 | `vec<T, N>` | 编译期定长向量 | `N × width(T)` | 按元素紧密连续排布（当 $N > 0$ 时要求 `width(T) > 0`） |
 | `Interface` | 接口借用胖指针 | `54T` | `(data_addr: 27T, vtable_addr: 27T)`（借用，不拥有对象） |
+| `func(A...) -> R` / `var func(A...) -> R` | 54T 一等函数与闭包 | `54T` | `(fn_ptr: 27T, env_ptr: 27T)`；无捕获时 `env_ptr = -H` 可自由返回存储；捕获闭包受防逃逸与借用约束 |
+| `(A, B, ...)` / `()` | 匿名元组 / 单元 | $\sum \text{width}(T_i)$ | `()` 等价 `unit`；支持 `.0`/`.1`、`val/var (a, b) = ...`、`for (a, b) in ...`、按字段所有权/逆序 Drop 与元素递归 `Eq`/`Ord`/`Hash`/`Clone` |
+| `a..b` / `a..=b` | 半开/闭区间 | `54T` | `(start: i27, end: i27)`，支持零开销 `for i in a..b` / `a..=b` 与 `.contains`/`.len`/`.is_empty` |
 | `ptr<T>` / `var ptr<T>` | 非空只读/可写指针 | `27T` | 有效非空地址（永不为 `-H`） |
 | `ptr<T>?` / `var ptr<T>?` | 可空指针 | `27T` | `null = -H`（`-3,812,798,742,493`）；`0` 是合法非空地址 |
 
@@ -315,4 +319,4 @@ Tril 是专为 **BTVM 存算一体（TCIM）无通用寄存器架构**设计的*
 | **P3-A2** | `struct`、`enum`、完整 `match`（常量/枚举/三向/谓词）、`var` 标量/复合形参（`27T` 地址槽）、显式 `self`/`var self`/扩展方法/自动中缀、**统一间接复合 ABI 与 `sret`（含别名临时槽）**、递归与基于保护区宽度的精确栈探针 | 编译运行复合结构体、方法/扩展中缀、谓词 `match` 与递归程序 |
 | **P3-A3** | 在既有 Place-based MIR 上扩展定长 `vec<T, N>`、向量目标传播与安全复用、静态临时槽活跃性分析、原生归约（`sum`/`dot`/`tdot`/`select3`，含 `N=0` 跳过与 `TDOT` 换序） | 验证 `d = (a + b) * c` 零临时复用、`eval_width` 分离与精确别名 |
 | **P3-A4** | 完整 `Move`/`Borrow`/`Drop`（含显式 `move` 与重赋值析构序）、`ptr<T>`/`ptr<T>?`（`-H` null）、`unsafe { asm { ... } }`（含间接字段预寻址与 `AsmBarrier`）、`Result<i27, Error>` 入口、固定 81T `string` 与 `list<T>`、最小沙箱 `std`（`env`/`fs`/`io.print_str`/`io.print_i27` 等具体函数） | **P3-A 闭环验收**：沙箱读写文件、`list<T>` + `vec<T, N>` 融合与 `tdot` 归约、RAII 释放并输出至 `STDOUT`（`btvm --schedule parallel` 通过） |
-| **P3-B** | 用户自定义全量单态化泛型、`interface` RO 虚表与 `SETFP` 前解址动态分发、栈打包同/异构可变参数（`...T` / `...Display` 完整 `println`）、结构化并发（`std.parallel` 与父控子栈回收）及完整 `std` | 编译并运行完整版 Tril 语言特性与标准库验收套件 |
+| **P3-B** | 用户自定义全量单态化泛型、`interface` RO 虚表与 `SETFP` 前解址动态分发、超接口继承与默认方法、`std.cmp`/`std.ops`/`Clone`/运算符重载、元组/区间/闭包/`type` 别名/诊断原语（`panic`/`assert`/`assert_eq`）、泛型容器与 `list<T>` 高阶函数、`std.{io,fs,time,rand,math,parallel,test,json}` 完整标准库（双模式字节/5T 块流与缓冲流、`AtomicBool`/`Mutex`/`Barrier`/`Channel`/`parallel_for`、纯 Tril JSON） | 编译并运行完整版 Tril 语言特性与标准库验收套件 |

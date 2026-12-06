@@ -4,6 +4,8 @@ pub I27_MIN: i27 = -3812798742493
 pub PI: f54 = 3.14159265358979323846
 pub TAU: f54 = 6.28318530717958647692
 pub E: f54 = 2.71828182845904523536
+pub LN2: f54 = 0.69314718055994530942
+pub LN10: f54 = 2.30258509299404568402
 
 pub func abs(x: i27) -> i27 {
     if x < 0 {
@@ -196,4 +198,459 @@ pub func ceil_f54(x: f54) -> f54 {
         return tf + 1.0
     }
     return tf
+}
+
+pub func round_f54(x: f54) -> f54 {
+    if !is_finite_f54(x) or abs_f54(x) >= 3812798742493.0 {
+        return x
+    }
+    val t = trunc_f54(x)
+    val frac = abs_f54(x - t)
+    if frac >= 0.5 {
+        if x >= 0.0 {
+            return t + 1.0
+        }
+        return t - 1.0
+    }
+    return t
+}
+
+pub func trunc_f54(x: f54) -> f54 {
+    if !is_finite_f54(x) or abs_f54(x) >= 3812798742493.0 {
+        return x
+    }
+    val t = x to i27
+    return t as f54
+}
+
+func scale_pow2_f54(val_x: f54, k: i27) -> f54 {
+    var base: f54 = 2.0
+    var e = k
+    if e < 0 {
+        base = 0.5
+        e = -e
+    }
+    var acc = val_x
+    while e > 0 {
+        if (e % 2) != 0 {
+            acc = acc * base
+        }
+        e /= 2
+        if e > 0 {
+            base = base * base
+        }
+    }
+    return acc
+}
+
+pub func exp_f54(x: f54) -> f54 {
+    if is_nan_f54(x) {
+        return x
+    }
+    val c = fclass_f54(x)
+    if c == 3 {
+        return x
+    }
+    if c == -3 {
+        return 0.0
+    }
+    if x > 4000.0 {
+        return 1.0 / 0.0
+    }
+    if x < -4000.0 {
+        return 0.0
+    }
+    val kf = round_f54(x / LN2)
+    val k = kf to i27
+    val r = x - kf * LN2
+    var sum: f54 = 1.0
+    var term: f54 = 1.0
+    var i: i27 = 1
+    while i <= 28 {
+        term = term * r / (i as f54)
+        sum = sum + term
+        if abs_f54(term) < 1.0e-22 {
+            break
+        }
+        i += 1
+    }
+    return scale_pow2_f54(sum, k)
+}
+
+pub func ln_f54(x: f54) -> f54 {
+    if is_nan_f54(x) {
+        return x
+    }
+    if x < 0.0 {
+        return 0.0 / 0.0
+    }
+    if x == 0.0 {
+        return -1.0 / 0.0
+    }
+    if fclass_f54(x) == 3 {
+        return x
+    }
+    val sqrt2: f54 = 1.41421356237309504880
+    val inv_sqrt2: f54 = 0.70710678118654752440
+    var m = x
+    var k: i27 = 0
+    while m >= sqrt2 {
+        m = m * 0.5
+        k += 1
+    }
+    while m < inv_sqrt2 {
+        m = m * 2.0
+        k -= 1
+    }
+    val t = (m - 1.0) / (m + 1.0)
+    val t2 = t * t
+    var term = t
+    var sum: f54 = 0.0
+    var denom: i27 = 1
+    var n: i27 = 0
+    while n < 40 {
+        sum = sum + term / (denom as f54)
+        if abs_f54(term) < 1.0e-22 {
+            break
+        }
+        term = term * t2
+        denom += 2
+        n += 1
+    }
+    return 2.0 * sum + (k as f54) * LN2
+}
+
+pub func log10_f54(x: f54) -> f54 {
+    return ln_f54(x) / LN10
+}
+
+pub func pow_f54(base: f54, exp: f54) -> f54 {
+    if exp == 0.0 {
+        return 1.0
+    }
+    if is_nan_f54(base) or is_nan_f54(exp) {
+        return 0.0 / 0.0
+    }
+    if base == 1.0 {
+        return 1.0
+    }
+    if is_finite_f54(exp) and abs_f54(exp) < 3812798742493.0 and trunc_f54(exp) == exp {
+        var n = exp to i27
+        var b = base
+        if n < 0 {
+            b = 1.0 / b
+            n = -n
+        }
+        var res: f54 = 1.0
+        while n > 0 {
+            if (n % 2) != 0 {
+                res = res * b
+            }
+            n /= 2
+            if n > 0 {
+                b = b * b
+            }
+        }
+        return res
+    }
+    if base < 0.0 {
+        return 0.0 / 0.0
+    }
+    if base == 0.0 {
+        if exp > 0.0 {
+            return 0.0
+        }
+        return 1.0 / 0.0
+    }
+    return exp_f54(exp * ln_f54(base))
+}
+
+func sin_poly(r: f54) -> f54 {
+    val r2 = r * r
+    var term = r
+    var sum = r
+    var i: i27 = 1
+    while i <= 12 {
+        val d1 = (2 * i) as f54
+        val d2 = (2 * i + 1) as f54
+        term = -term * r2 / (d1 * d2)
+        sum = sum + term
+        if abs_f54(term) < 1.0e-22 {
+            break
+        }
+        i += 1
+    }
+    return sum
+}
+
+func cos_poly(r: f54) -> f54 {
+    val r2 = r * r
+    var term: f54 = 1.0
+    var sum: f54 = 1.0
+    var i: i27 = 1
+    while i <= 12 {
+        val d1 = (2 * i - 1) as f54
+        val d2 = (2 * i) as f54
+        term = -term * r2 / (d1 * d2)
+        sum = sum + term
+        if abs_f54(term) < 1.0e-22 {
+            break
+        }
+        i += 1
+    }
+    return sum
+}
+
+pub func sin_f54(x: f54) -> f54 {
+    if !is_finite_f54(x) {
+        return 0.0 / 0.0
+    }
+    val half_pi = PI * 0.5
+    val qf = round_f54(x / half_pi)
+    val r = x - qf * half_pi
+    val qmod = (qf - floor_f54(qf * 0.25) * 4.0) to i27
+    if qmod == 0 {
+        return sin_poly(r)
+    }
+    if qmod == 1 {
+        return cos_poly(r)
+    }
+    if qmod == 2 {
+        return -sin_poly(r)
+    }
+    return -cos_poly(r)
+}
+
+pub func cos_f54(x: f54) -> f54 {
+    if !is_finite_f54(x) {
+        return 0.0 / 0.0
+    }
+    val half_pi = PI * 0.5
+    val qf = round_f54(x / half_pi)
+    val r = x - qf * half_pi
+    val qmod = (qf - floor_f54(qf * 0.25) * 4.0) to i27
+    if qmod == 0 {
+        return cos_poly(r)
+    }
+    if qmod == 1 {
+        return -sin_poly(r)
+    }
+    if qmod == 2 {
+        return -cos_poly(r)
+    }
+    return sin_poly(r)
+}
+
+pub func tan_f54(x: f54) -> f54 {
+    if !is_finite_f54(x) {
+        return 0.0 / 0.0
+    }
+    return sin_f54(x) / cos_f54(x)
+}
+
+pub func atan_f54(x: f54) -> f54 {
+    if is_nan_f54(x) {
+        return x
+    }
+    val half_pi = PI * 0.5
+    val c = fclass_f54(x)
+    if c == 3 {
+        return half_pi
+    }
+    if c == -3 {
+        return -half_pi
+    }
+    var neg = false
+    var a = x
+    if a < 0.0 {
+        a = -a
+        neg = true
+    }
+    var recip = false
+    if a > 1.0 {
+        a = 1.0 / a
+        recip = true
+    }
+    // Two half-angle reductions keep argument <= 0.1317 for rapid convergence.
+    a = a / (1.0 + sqrt_f54(1.0 + a * a))
+    a = a / (1.0 + sqrt_f54(1.0 + a * a))
+    val a2 = a * a
+    var term = a
+    var sum: f54 = 0.0
+    var denom: i27 = 1
+    var n: i27 = 0
+    while n < 24 {
+        sum = sum + term / (denom as f54)
+        if abs_f54(term) < 1.0e-22 {
+            break
+        }
+        term = -term * a2
+        denom += 2
+        n += 1
+    }
+    var res = 4.0 * sum
+    if recip {
+        res = half_pi - res
+    }
+    if neg {
+        res = -res
+    }
+    return res
+}
+
+pub func atan2_f54(y: f54, x: f54) -> f54 {
+    if is_nan_f54(y) or is_nan_f54(x) {
+        return 0.0 / 0.0
+    }
+    val half_pi = PI * 0.5
+    if x > 0.0 {
+        return atan_f54(y / x)
+    }
+    if x < 0.0 {
+        if y >= 0.0 {
+            return atan_f54(y / x) + PI
+        }
+        return atan_f54(y / x) - PI
+    }
+    if y > 0.0 {
+        return half_pi
+    }
+    if y < 0.0 {
+        return -half_pi
+    }
+    return 0.0
+}
+
+pub func trit_at(x: i27, pos: i27) -> trit {
+    if pos < 0 or pos >= 27 {
+        panic("math.trit_at position out of range 0..27")
+    }
+    var v = x
+    var i: i27 = 0
+    while true {
+        var rem = v % 3
+        var q = v / 3
+        if rem == 2 {
+            rem = -1
+            q += 1
+        } else if rem == -2 {
+            rem = 1
+            q -= 1
+        }
+        if i == pos {
+            if rem < 0 {
+                return 0t-
+            }
+            if rem > 0 {
+                return 0t+
+            }
+            return 0t0
+        }
+        v = q
+        i += 1
+    }
+    return 0t0
+}
+
+pub func set_trit(x: i27, pos: i27, t: trit) -> i27 {
+    if pos < 0 or pos >= 27 {
+        panic("math.set_trit position out of range 0..27")
+    }
+    val cur = trit_at(x, pos) as i27
+    val want = t as i27
+    val diff = want - cur
+    if diff == 0 {
+        return x
+    }
+    val unit = pow(3, pos)
+    if diff == 2 {
+        return (x + unit) + unit
+    }
+    if diff == -2 {
+        return (x - unit) - unit
+    }
+    return x + diff * unit
+}
+
+pub func to_trits(x: i27) -> vec<trit, 27> {
+    var out: vec<trit, 27> = [0t0; 27]
+    var v = x
+    var i: i27 = 0
+    while i < 27 {
+        var rem = v % 3
+        var q = v / 3
+        if rem == 2 {
+            rem = -1
+            q += 1
+        } else if rem == -2 {
+            rem = 1
+            q -= 1
+        }
+        if rem < 0 {
+            out[i] = 0t-
+        } else if rem > 0 {
+            out[i] = 0t+
+        }
+        v = q
+        i += 1
+    }
+    return out
+}
+
+pub func from_trits(trits: vec<trit, 27>) -> i27 {
+    var acc: i27 = 0
+    var i: i27 = 26
+    while i >= 0 {
+        acc = acc * 3 + (trits[i] as i27)
+        i -= 1
+    }
+    return acc
+}
+
+pub func trit_weight(x: i27) -> i27 {
+    var v = x
+    var w: i27 = 0
+    var i: i27 = 0
+    while i < 27 {
+        var rem = v % 3
+        var q = v / 3
+        if rem == 2 {
+            rem = -1
+            q += 1
+        } else if rem == -2 {
+            rem = 1
+            q -= 1
+        }
+        if rem != 0 {
+            w += 1
+        }
+        v = q
+        i += 1
+    }
+    return w
+}
+
+pub func trit_sum(x: i27) -> i27 {
+    var v = x
+    var s: i27 = 0
+    var i: i27 = 0
+    while i < 27 {
+        var rem = v % 3
+        var q = v / 3
+        if rem == 2 {
+            rem = -1
+            q += 1
+        } else if rem == -2 {
+            rem = 1
+            q -= 1
+        }
+        s += rem
+        v = q
+        i += 1
+    }
+    return s
+}
+
+pub func trit_neg(x: i27) -> i27 {
+    return -x
 }

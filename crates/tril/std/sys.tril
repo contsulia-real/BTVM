@@ -40,6 +40,9 @@ pub val FD_STDIN: i27 = 0
 pub val FD_STDOUT: i27 = 1
 pub val FD_STDERR: i27 = 2
 
+pub val IO_MODE_BYTE: i27 = 0
+pub val IO_MODE_TRIT: i27 = 1
+
 pub val ENOSYS: i27 = -1
 pub val EINVAL: i27 = -2
 pub val EFAULT: i27 = -3

@@ -1,0 +1,164 @@
+use std.sys
+
+pub val NANOS_PER_SEC: i27 = 1000000000
+pub val NANOS_PER_MILLI: i27 = 1000000
+pub val NANOS_PER_MICRO: i27 = 1000
+
+pub struct Duration : Eq + Ord + Add + Sub + Clone {
+    pub val secs: i27
+    pub val nanos: i27
+
+    pub func zero() -> Duration {
+        return Duration { secs: 0, nanos: 0 }
+    }
+
+    pub func new(secs: i27, nanos: i27) -> Duration {
+        var extra = nanos / NANOS_PER_SEC
+        var rem = nanos % NANOS_PER_SEC
+        if rem < 0 {
+            rem += NANOS_PER_SEC
+            extra -= 1
+        }
+        val total_secs = secs + extra
+        if total_secs < 0 {
+            return Duration.zero()
+        }
+        return Duration { secs: total_secs, nanos: rem }
+    }
+
+    pub func from_secs(secs: i27) -> Duration {
+        if secs <= 0 {
+            return Duration.zero()
+        }
+        return Duration { secs: secs, nanos: 0 }
+    }
+
+    pub func from_millis(millis: i27) -> Duration {
+        if millis <= 0 {
+            return Duration.zero()
+        }
+        return Duration.new(millis / 1000, (millis % 1000) * NANOS_PER_MILLI)
+    }
+
+    pub func from_micros(micros: i27) -> Duration {
+        if micros <= 0 {
+            return Duration.zero()
+        }
+        return Duration.new(micros / 1000000, (micros % 1000000) * NANOS_PER_MICRO)
+    }
+
+    pub func from_nanos(nanos: i27) -> Duration {
+        if nanos <= 0 {
+            return Duration.zero()
+        }
+        return Duration.new(nanos / NANOS_PER_SEC, nanos % NANOS_PER_SEC)
+    }
+
+    pub func is_zero(self) -> bool {
+        return self.secs == 0 and self.nanos == 0
+    }
+
+    pub func as_secs(self) -> i27 {
+        return self.secs
+    }
+
+    pub func subsec_nanos(self) -> i27 {
+        return self.nanos
+    }
+
+    pub func as_millis(self) -> i27 {
+        return self.secs * 1000 + (self.nanos / NANOS_PER_MILLI)
+    }
+
+    pub func as_micros(self) -> i27 {
+        return self.secs * 1000000 + (self.nanos / NANOS_PER_MICRO)
+    }
+
+    pub func as_nanos(self) -> i27 {
+        return self.secs * NANOS_PER_SEC + self.nanos
+    }
+
+    pub func as_secs_f54(self) -> f54 {
+        return (self.secs as f54) + (self.nanos as f54) / (NANOS_PER_SEC as f54)
+    }
+
+    func eq(self, other: Self) -> bool {
+        return self.secs == other.secs and self.nanos == other.nanos
+    }
+
+    func cmp(self, other: Self) -> trit {
+        if self.secs != other.secs {
+            return self.secs.cmp(other.secs)
+        }
+        return self.nanos.cmp(other.nanos)
+    }
+
+    func add(self, rhs: Self) -> Self {
+        return Duration.new(self.secs + rhs.secs, self.nanos + rhs.nanos)
+    }
+
+    func sub(self, rhs: Self) -> Self {
+        if self.cmp(rhs) != 0t+ {
+            return Duration.zero()
+        }
+        var s = self.secs - rhs.secs
+        var n = self.nanos - rhs.nanos
+        if n < 0 {
+            n += NANOS_PER_SEC
+            s -= 1
+        }
+        return Duration { secs: s, nanos: n }
+    }
+
+    func clone(self) -> Self {
+        return Duration { secs: self.secs, nanos: self.nanos }
+    }
+}
+
+pub struct Instant : Eq + Ord + Clone {
+    pub val sec: i27
+    pub val nsec: i27
+
+    pub func now() -> Result<Instant, Error> {
+        val ts = sys.clock(sys.CLOCK_MONOTONIC)?
+        return Ok(Instant { sec: ts.sec, nsec: ts.nsec })
+    }
+
+    pub func realtime() -> Result<Instant, Error> {
+        val ts = sys.clock(sys.CLOCK_REALTIME)?
+        return Ok(Instant { sec: ts.sec, nsec: ts.nsec })
+    }
+
+    pub func duration_since(self, earlier: Instant) -> Duration {
+        if self.cmp(earlier) != 0t+ {
+            return Duration.zero()
+        }
+        var s = self.sec - earlier.sec
+        var n = self.nsec - earlier.nsec
+        if n < 0 {
+            n += NANOS_PER_SEC
+            s -= 1
+        }
+        return Duration.new(s, n)
+    }
+
+    pub func elapsed(self) -> Result<Duration, Error> {
+        val cur = Instant.now()?
+        return Ok(cur.duration_since(self))
+    }
+
+    func eq(self, other: Self) -> bool {
+        return self.sec == other.sec and self.nsec == other.nsec
+    }
+
+    func cmp(self, other: Self) -> trit {
+        if self.sec != other.sec {
+            return self.sec.cmp(other.sec)
+        }
+        return self.nsec.cmp(other.nsec)
+    }
+
+    func clone(self) -> Self {
+        return Instant { sec: self.sec, nsec: self.nsec }
+    }
+}

@@ -632,11 +632,10 @@ impl<'a> LowerCtx<'a> {
                     args.iter().zip(callee_params).enumerate()
                 {
                     let is_indirect = is_var || pty.is_composite();
-                    // Composite `self` borrows the receiver's storage, including
-                    // when it is reached through a pointer.
-                    let borrow_self =
-                        i == 0 && callee_info.has_self && pty.is_composite() && !is_move;
-                    let mut p = if is_var || (borrow_self && expr_has_addr_place(arg)) {
+                    // Borrowed composite arguments (including `self` or `*ptr`) share
+                    // the target's storage without bitwise-copying when addressable.
+                    let borrow_composite = pty.is_composite() && !is_move;
+                    let mut p = if is_var || (borrow_composite && expr_has_addr_place(arg)) {
                         self.lower_expr_addr_place(arg)
                     } else if is_move && self.types.needs_drop(pty) {
                         let move_tmp = self.new_temp(pty);

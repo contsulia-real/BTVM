@@ -1,0 +1,627 @@
+use std.collections.{Map, StringBuilder}
+use std.math
+use std.option.Option
+use std.sys
+
+val MAX_DEPTH: i27 = 64
+
+pub enum JsonValue : Clone {
+    Null
+    Bool(val value: bool)
+    Number(val value: f54)
+    Str(val value: string)
+    Array(val items: list<JsonValue>)
+    Object(val entries: Map<string, JsonValue>)
+
+    pub func is_null(self) -> bool {
+        return match self {
+            JsonValue.Null -> true
+            _ -> false
+        }
+    }
+
+    pub func is_bool(self) -> bool {
+        return match self {
+            JsonValue.Bool(_) -> true
+            _ -> false
+        }
+    }
+
+    pub func is_number(self) -> bool {
+        return match self {
+            JsonValue.Number(_) -> true
+            _ -> false
+        }
+    }
+
+    pub func is_str(self) -> bool {
+        return match self {
+            JsonValue.Str(_) -> true
+            _ -> false
+        }
+    }
+
+    pub func is_array(self) -> bool {
+        return match self {
+            JsonValue.Array(_) -> true
+            _ -> false
+        }
+    }
+
+    pub func is_object(self) -> bool {
+        return match self {
+            JsonValue.Object(_) -> true
+            _ -> false
+        }
+    }
+
+    pub func as_bool(self) -> Option<bool> {
+        return match self {
+            JsonValue.Bool(b) -> Option<bool>.Some(b)
+            _ -> Option<bool>.None
+        }
+    }
+
+    pub func as_number(self) -> Option<f54> {
+        return match self {
+            JsonValue.Number(n) -> Option<f54>.Some(n)
+            _ -> Option<f54>.None
+        }
+    }
+
+    pub func as_str(self) -> Option<string> {
+        match self {
+            JsonValue.Str(_) -> {
+                val p = unsafe { (ptr_of(self).addr() + 3) as ptr<string> }
+                return Option<string>.Some(unsafe { (*p).clone() })
+            }
+            _ -> return Option<string>.None
+        }
+    }
+
+    pub func len(self) -> i27 {
+        match self {
+            JsonValue.Str(_) -> {
+                val p = unsafe { (ptr_of(self).addr() + 3) as ptr<string> }
+                return unsafe { (*p).len() }
+            }
+            JsonValue.Array(_) -> {
+                val p = unsafe { (ptr_of(self).addr() + 3) as ptr<list<JsonValue>> }
+                return unsafe { (*p).len() }
+            }
+            JsonValue.Object(_) -> {
+                val p = unsafe { (ptr_of(self).addr() + 3) as ptr<Map<string, JsonValue>> }
+                return unsafe { (*p).len() }
+            }
+            _ -> return 0
+        }
+    }
+
+    pub func at(self, index: i27) -> Option<JsonValue> {
+        match self {
+            JsonValue.Array(_) -> {
+                val p = unsafe { (ptr_of(self).addr() + 3) as ptr<list<JsonValue>> }
+                val n = unsafe { (*p).len() }
+                if index < 0 or index >= n {
+                    return Option<JsonValue>.None
+                }
+                return Option<JsonValue>.Some(unsafe { (*p)[index].clone() })
+            }
+            _ -> return Option<JsonValue>.None
+        }
+    }
+
+    pub func get(self, key: string) -> Option<JsonValue> {
+        match self {
+            JsonValue.Object(_) -> {
+                val p = unsafe { (ptr_of(self).addr() + 3) as ptr<Map<string, JsonValue>> }
+                return unsafe { (*p).get(key) }
+            }
+            _ -> return Option<JsonValue>.None
+        }
+    }
+
+    pub func keys(self) -> Result<list<string>, Error> {
+        match self {
+            JsonValue.Object(_) -> {
+                val p = unsafe { (ptr_of(self).addr() + 3) as ptr<Map<string, JsonValue>> }
+                return unsafe { (*p).keys() }
+            }
+            _ -> return Ok(list<string>.new())
+        }
+    }
+
+    pub func clone(self) -> JsonValue {
+        match self {
+            JsonValue.Null -> return JsonValue.Null
+            JsonValue.Bool(b) -> return JsonValue.Bool(b)
+            JsonValue.Number(n) -> return JsonValue.Number(n)
+            JsonValue.Str(_) -> {
+                val p = unsafe { (ptr_of(self).addr() + 3) as ptr<string> }
+                return JsonValue.Str(unsafe { (*p).clone() })
+            }
+            JsonValue.Array(_) -> {
+                val p = unsafe { (ptr_of(self).addr() + 3) as ptr<list<JsonValue>> }
+                return JsonValue.Array(unsafe { (*p).clone() })
+            }
+            JsonValue.Object(_) -> {
+                val p = unsafe { (ptr_of(self).addr() + 3) as ptr<Map<string, JsonValue>> }
+                return unsafe { clone_object_map(*p) }
+            }
+        }
+    }
+
+    pub func stringify(self) -> Result<string, Error> {
+        var sb = StringBuilder.new()
+        stringify_into(self, sb, 0)?
+        return sb.build()
+    }
+}
+
+func clone_object_map(entries: Map<string, JsonValue>) -> JsonValue {
+    var out = Map<string, JsonValue>.new()
+    match entries.keys() {
+        Ok(ks) -> {
+            for k in ks {
+                match entries.get(k) {
+                    Option.Some(v) -> {
+                        val _ins = out.insert(k.clone(), move v)
+                    }
+                    Option.None -> {}
+                }
+            }
+        }
+        Err(_e) -> {}
+    }
+    return JsonValue.Object(move out)
+}
+
+func push_escaped_str(s: string, var sb: StringBuilder) -> Result<unit, Error> {
+    sb.push_byte(34 to i9)?
+    val n = s.len()
+    var i: i27 = 0
+    while i < n {
+        val b = s.byte_at(i) as i27
+        if b == 34 {
+            sb.push_str("\\\"")?
+        } else if b == 92 {
+            sb.push_str("\\\\")?
+        } else if b == 8 {
+            sb.push_str("\\b")?
+        } else if b == 12 {
+            sb.push_str("\\f")?
+        } else if b == 10 {
+            sb.push_str("\\n")?
+        } else if b == 13 {
+            sb.push_str("\\r")?
+        } else if b == 9 {
+            sb.push_str("\\t")?
+        } else if b >= 0 and b < 32 {
+            sb.push_str("\\u00")?
+            sb.push_byte(hex_digit(b / 16))?
+            sb.push_byte(hex_digit(b % 16))?
+        } else {
+            sb.push_byte(b to i9)?
+        }
+        i += 1
+    }
+    return sb.push_byte(34 to i9)
+}
+
+func hex_digit(v: i27) -> i9 {
+    if v < 10 {
+        return (48 + v) to i9
+    }
+    return (87 + v) to i9
+}
+
+func stringify_array(items: list<JsonValue>, var sb: StringBuilder, depth: i27) -> Result<unit, Error> {
+    sb.push_byte(91 to i9)?
+    val n = items.len()
+    var i: i27 = 0
+    while i < n {
+        if i > 0 {
+            sb.push_byte(44 to i9)?
+        }
+        stringify_into(items[i], sb, depth + 1)?
+        i += 1
+    }
+    return sb.push_byte(93 to i9)
+}
+
+func stringify_object(entries: Map<string, JsonValue>, var sb: StringBuilder, depth: i27) -> Result<unit, Error> {
+    sb.push_byte(123 to i9)?
+    val ks = entries.keys()?
+    val n = ks.len()
+    var i: i27 = 0
+    while i < n {
+        if i > 0 {
+            sb.push_byte(44 to i9)?
+        }
+        push_escaped_str(ks[i], sb)?
+        sb.push_byte(58 to i9)?
+        match entries.get(ks[i]) {
+            Option.Some(v) -> stringify_into(v, sb, depth + 1)?
+            Option.None -> sb.push_str("null")?
+        }
+        i += 1
+    }
+    return sb.push_byte(125 to i9)
+}
+
+func stringify_into(v: JsonValue, var sb: StringBuilder, depth: i27) -> Result<unit, Error> {
+    if depth > MAX_DEPTH {
+        return Err(Error { code: sys.EINVAL })
+    }
+    match v {
+        JsonValue.Null -> return sb.push_str("null")
+        JsonValue.Bool(b) -> {
+            if b {
+                return sb.push_str("true")
+            }
+            return sb.push_str("false")
+        }
+        JsonValue.Number(n) -> {
+            if !math.is_finite_f54(n) {
+                return sb.push_str("null")
+            }
+            return sb.push_str("${n}")
+        }
+        JsonValue.Str(_) -> {
+            val p = unsafe { (ptr_of(v).addr() + 3) as ptr<string> }
+            return unsafe { push_escaped_str(*p, sb) }
+        }
+        JsonValue.Array(_) -> {
+            val p = unsafe { (ptr_of(v).addr() + 3) as ptr<list<JsonValue>> }
+            return unsafe { stringify_array(*p, sb, depth) }
+        }
+        JsonValue.Object(_) -> {
+            val p = unsafe { (ptr_of(v).addr() + 3) as ptr<Map<string, JsonValue>> }
+            return unsafe { stringify_object(*p, sb, depth) }
+        }
+    }
+}
+
+pub func stringify(value: JsonValue) -> Result<string, Error> {
+    return value.stringify()
+}
+
+struct Parser {
+    val src: string
+    val len: i27
+    var pos: i27
+
+    func new(s: string) -> Parser {
+        return Parser { src: s.clone(), len: s.len(), pos: 0 }
+    }
+
+    func skip_ws(var self) -> unit {
+        while self.pos < self.len {
+            val b = self.src.byte_at(self.pos) as i27
+            if b == 32 or b == 9 or b == 10 or b == 13 {
+                self.pos += 1
+            } else {
+                break
+            }
+        }
+    }
+
+    func peek(self) -> i27 {
+        if self.pos >= self.len {
+            return -1
+        }
+        return self.src.byte_at(self.pos) as i27
+    }
+
+    func expect_lit(var self, lit: string) -> Result<unit, Error> {
+        val ln = lit.len()
+        if self.pos + ln > self.len {
+            return Err(Error { code: sys.EINVAL })
+        }
+        var i: i27 = 0
+        while i < ln {
+            if self.src.byte_at(self.pos + i) != lit.byte_at(i) {
+                return Err(Error { code: sys.EINVAL })
+            }
+            i += 1
+        }
+        self.pos += ln
+        return Ok
+    }
+
+    func parse_hex4(var self) -> Result<i27, Error> {
+        if self.pos + 4 > self.len {
+            return Err(Error { code: sys.EINVAL })
+        }
+        var acc: i27 = 0
+        var i: i27 = 0
+        while i < 4 {
+            val b = self.src.byte_at(self.pos + i) as i27
+            var d: i27 = -1
+            if b >= 48 and b <= 57 {
+                d = b - 48
+            } else if b >= 65 and b <= 70 {
+                d = b - 55
+            } else if b >= 97 and b <= 102 {
+                d = b - 87
+            }
+            if d < 0 {
+                return Err(Error { code: sys.EINVAL })
+            }
+            acc = acc * 16 + d
+            i += 1
+        }
+        self.pos += 4
+        return Ok(acc)
+    }
+
+    func push_utf8(cp: i27, var sb: StringBuilder) -> Result<unit, Error> {
+        if cp < 128 {
+            return sb.push_byte(cp to i9)
+        }
+        if cp < 2048 {
+            val b0 = 192 + (cp / 64)
+            val b1 = 128 + (cp % 64)
+            sb.push_byte(b0 to i9)?
+            return sb.push_byte(b1 to i9)
+        }
+        if cp < 65536 {
+            val b0 = 224 + (cp / 4096)
+            val b1 = 128 + ((cp / 64) % 64)
+            val b2 = 128 + (cp % 64)
+            sb.push_byte(b0 to i9)?
+            sb.push_byte(b1 to i9)?
+            return sb.push_byte(b2 to i9)
+        }
+        val b0 = 240 + (cp / 262144)
+        val b1 = 128 + ((cp / 4096) % 64)
+        val b2 = 128 + ((cp / 64) % 64)
+        val b3 = 128 + (cp % 64)
+        sb.push_byte(b0 to i9)?
+        sb.push_byte(b1 to i9)?
+        sb.push_byte(b2 to i9)?
+        return sb.push_byte(b3 to i9)
+    }
+
+    func parse_str(var self) -> Result<string, Error> {
+        if self.peek() != 34 {
+            return Err(Error { code: sys.EINVAL })
+        }
+        self.pos += 1
+        var sb = StringBuilder.new()
+        while self.pos < self.len {
+            val b = self.src.byte_at(self.pos) as i27
+            self.pos += 1
+            if b == 34 {
+                return sb.build()
+            }
+            if b >= 0 and b < 32 {
+                return Err(Error { code: sys.EINVAL })
+            }
+            if b == 92 {
+                if self.pos >= self.len {
+                    return Err(Error { code: sys.EINVAL })
+                }
+                val esc = self.src.byte_at(self.pos) as i27
+                self.pos += 1
+                if esc == 34 or esc == 92 or esc == 47 {
+                    sb.push_byte(esc to i9)?
+                } else if esc == 98 {
+                    sb.push_byte(8 to i9)?
+                } else if esc == 102 {
+                    sb.push_byte(12 to i9)?
+                } else if esc == 110 {
+                    sb.push_byte(10 to i9)?
+                } else if esc == 114 {
+                    sb.push_byte(13 to i9)?
+                } else if esc == 116 {
+                    sb.push_byte(9 to i9)?
+                } else if esc == 117 {
+                    var cp = self.parse_hex4()?
+                    if cp >= 55296 and cp <= 56319 {
+                        if self.pos + 2 > self.len or self.src.byte_at(self.pos) != (92 to i9) or self.src.byte_at(self.pos + 1) != (117 to i9) {
+                            return Err(Error { code: sys.EINVAL })
+                        }
+                        self.pos += 2
+                        val low = self.parse_hex4()?
+                        if low < 56320 or low > 57343 {
+                            return Err(Error { code: sys.EINVAL })
+                        }
+                        cp = 65536 + (cp - 55296) * 1024 + (low - 56320)
+                    } else if cp >= 56320 and cp <= 57343 {
+                        return Err(Error { code: sys.EINVAL })
+                    }
+                    Parser.push_utf8(cp, sb)?
+                } else {
+                    return Err(Error { code: sys.EINVAL })
+                }
+            } else {
+                sb.push_byte(b to i9)?
+            }
+        }
+        return Err(Error { code: sys.EINVAL })
+    }
+
+    func parse_number(var self) -> Result<JsonValue, Error> {
+        var neg = false
+        if self.peek() == 45 {
+            neg = true
+            self.pos += 1
+        }
+        val first = self.peek()
+        if first < 48 or first > 57 {
+            return Err(Error { code: sys.EINVAL })
+        }
+        var acc: f54 = 0.0
+        if first == 48 {
+            self.pos += 1
+            val nx = self.peek()
+            if nx >= 48 and nx <= 57 {
+                return Err(Error { code: sys.EINVAL })
+            }
+        } else {
+            while self.pos < self.len {
+                val d = self.src.byte_at(self.pos) as i27
+                if d < 48 or d > 57 {
+                    break
+                }
+                acc = acc * 10.0 + ((d - 48) as f54)
+                self.pos += 1
+            }
+        }
+        if self.peek() == 46 {
+            self.pos += 1
+            val fd = self.peek()
+            if fd < 48 or fd > 57 {
+                return Err(Error { code: sys.EINVAL })
+            }
+            var scale: f54 = 0.1
+            while self.pos < self.len {
+                val d = self.src.byte_at(self.pos) as i27
+                if d < 48 or d > 57 {
+                    break
+                }
+                acc = acc + ((d - 48) as f54) * scale
+                scale = scale * 0.1
+                self.pos += 1
+            }
+        }
+        val ep = self.peek()
+        if ep == 101 or ep == 69 {
+            self.pos += 1
+            var exp_neg = false
+            val sign_ch = self.peek()
+            if sign_ch == 45 {
+                exp_neg = true
+                self.pos += 1
+            } else if sign_ch == 43 {
+                self.pos += 1
+            }
+            val ed = self.peek()
+            if ed < 48 or ed > 57 {
+                return Err(Error { code: sys.EINVAL })
+            }
+            var exp_val: i27 = 0
+            while self.pos < self.len {
+                val d = self.src.byte_at(self.pos) as i27
+                if d < 48 or d > 57 {
+                    break
+                }
+                if exp_val < 10000 {
+                    exp_val = exp_val * 10 + (d - 48)
+                }
+                self.pos += 1
+            }
+            if exp_val > 1500 {
+                return Err(Error { code: sys.EOVERFLOW })
+            }
+            if exp_neg {
+                exp_val = -exp_val
+            }
+            acc = acc * math.pow_f54(10.0, exp_val as f54)
+            if !math.is_finite_f54(acc) {
+                return Err(Error { code: sys.EOVERFLOW })
+            }
+        }
+        if neg {
+            acc = -acc
+        }
+        return Ok(JsonValue.Number(acc))
+    }
+
+    func parse_value(var self, depth: i27) -> Result<JsonValue, Error> {
+        if depth > MAX_DEPTH {
+            return Err(Error { code: sys.EINVAL })
+        }
+        self.skip_ws()
+        val ch = self.peek()
+        if ch < 0 {
+            return Err(Error { code: sys.EINVAL })
+        }
+        if ch == 110 {
+            self.expect_lit("null")?
+            return Ok(JsonValue.Null)
+        }
+        if ch == 116 {
+            self.expect_lit("true")?
+            return Ok(JsonValue.Bool(true))
+        }
+        if ch == 102 {
+            self.expect_lit("false")?
+            return Ok(JsonValue.Bool(false))
+        }
+        if ch == 34 {
+            val s = self.parse_str()?
+            return Ok(JsonValue.Str(move s))
+        }
+        if ch == 91 {
+            self.pos += 1
+            self.skip_ws()
+            var items = list<JsonValue>.new()
+            if self.peek() == 93 {
+                self.pos += 1
+                return Ok(JsonValue.Array(move items))
+            }
+            while true {
+                val item = self.parse_value(depth + 1)?
+                items.try_push(move item)?
+                self.skip_ws()
+                val sep = self.peek()
+                if sep == 44 {
+                    self.pos += 1
+                } else if sep == 93 {
+                    self.pos += 1
+                    break
+                } else {
+                    return Err(Error { code: sys.EINVAL })
+                }
+            }
+            return Ok(JsonValue.Array(move items))
+        }
+        if ch == 123 {
+            self.pos += 1
+            self.skip_ws()
+            var entries = Map<string, JsonValue>.new()
+            if self.peek() == 125 {
+                self.pos += 1
+                return Ok(JsonValue.Object(move entries))
+            }
+            while true {
+                self.skip_ws()
+                val k = self.parse_str()?
+                self.skip_ws()
+                if self.peek() != 58 {
+                    return Err(Error { code: sys.EINVAL })
+                }
+                self.pos += 1
+                val v = self.parse_value(depth + 1)?
+                val _ins = entries.insert(move k, move v)?
+                self.skip_ws()
+                val sep = self.peek()
+                if sep == 44 {
+                    self.pos += 1
+                } else if sep == 125 {
+                    self.pos += 1
+                    break
+                } else {
+                    return Err(Error { code: sys.EINVAL })
+                }
+            }
+            return Ok(JsonValue.Object(move entries))
+        }
+        if ch == 45 or (ch >= 48 and ch <= 57) {
+            return self.parse_number()
+        }
+        return Err(Error { code: sys.EINVAL })
+    }
+}
+
+pub func parse(input: string) -> Result<JsonValue, Error> {
+    var p = Parser.new(input)
+    val v = p.parse_value(0)?
+    p.skip_ws()
+    if p.pos != p.len {
+        return Err(Error { code: sys.EINVAL })
+    }
+    return Ok(move v)
+}

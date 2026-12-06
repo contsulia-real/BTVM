@@ -203,7 +203,7 @@ impl<'a, 'ast> FnChecker<'a, 'ast> {
                 true,
             ),
             ExprKind::Unary { .. } | ExprKind::Cast { .. } => {
-                self.check_unary_or_cast_expr(expr, hint)
+                self.check_unary_or_cast_expr(expr, hint, consume)
             }
             ExprKind::Binary { op, lhs, rhs } => self.check_binary(*op, lhs, rhs, expr.span),
             ExprKind::Call {

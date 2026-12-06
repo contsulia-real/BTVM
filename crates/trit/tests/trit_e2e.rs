@@ -334,3 +334,66 @@ fn trit_build_lib_tlib_delete_source_check_build_run_test() {
     let stdout = String::from_utf8(test_out.stdout).unwrap();
     assert!(stdout.contains("test app::tlib_test ... ok"), "{stdout}");
 }
+
+#[test]
+fn trit_test_with_std_test_reports_pass_and_failure_backtrace() {
+    let trit_exe = Path::new(env!("CARGO_BIN_EXE_trit"));
+    let scratch = TempDir::new("std-test");
+    let btvm_exe = ensure_btvm_binary(scratch.0.as_path());
+    let pkg_dir = scratch.0.join("suite");
+
+    assert!(
+        Command::new(trit_exe)
+            .current_dir(&scratch.0)
+            .args(["new", "suite", "--bin"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    fs::create_dir_all(pkg_dir.join("tests")).unwrap();
+    fs::write(
+        pkg_dir.join("tests").join("pass_case.tril"),
+        "use std.test.{assert_approx_eq, assert_ne}\nfunc main() -> i27 {\n    assert_ne(10, 20)\n    assert_approx_eq(1.0, 1.0001, 0.01)\n    return 0\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg_dir.join("tests").join("fail_case.tril"),
+        "use std.test.assert_ne\nfunc inner_boom() -> unit {\n    assert_ne(42, 42)\n}\nfunc main() -> i27 {\n    inner_boom()\n    return 0\n}\n",
+    )
+    .unwrap();
+
+    let pass_out = Command::new(trit_exe)
+        .current_dir(&pkg_dir)
+        .env("BTVM_BIN", &btvm_exe)
+        .args(["test", "pass_case"])
+        .output()
+        .unwrap();
+    assert!(
+        pass_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pass_out.stderr)
+    );
+    let pass_stdout = String::from_utf8_lossy(&pass_out.stdout);
+    assert!(
+        pass_stdout.contains("test suite::pass_case ... ok"),
+        "{pass_stdout}"
+    );
+
+    let fail_out = Command::new(trit_exe)
+        .current_dir(&pkg_dir)
+        .env("BTVM_BIN", &btvm_exe)
+        .args(["test", "fail_case"])
+        .output()
+        .unwrap();
+    assert!(!fail_out.status.success());
+    let fail_combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&fail_out.stdout),
+        String::from_utf8_lossy(&fail_out.stderr)
+    );
+    assert!(
+        fail_combined.contains("left != right") || fail_combined.contains("inner_boom"),
+        "expected std.test diagnostic in trit test output:\n{fail_combined}"
+    );
+}

@@ -14,7 +14,7 @@ struct RawBuf {
     }
 }
 
-pub struct File {
+pub struct File : io.Read + io.Write {
     var fd: i27
 
     func drop(var self) -> unit {
@@ -72,6 +72,35 @@ pub struct File {
             return Err(Error { code: sys.EBADF })
         }
         return io.write_fd(self.fd, s)
+    }
+
+    pub func read_bytes(var self, max_bytes: i27) -> Result<list<i9>, Error> {
+        if self.fd < 0 {
+            return Err(Error { code: sys.EBADF })
+        }
+        return io.read_bytes_fd(self.fd, max_bytes)
+    }
+
+    pub func write_bytes(var self, data: list<i9>) -> Result<i27, Error> {
+        if self.fd < 0 {
+            return Err(Error { code: sys.EBADF })
+        }
+        val n = data.len()
+        if n == 0 {
+            return Ok(0)
+        }
+        val resp = sys.syscall(sys.SYS_WRITE, self.fd, data.data_addr(), n, sys.IO_MODE_BYTE)
+        if resp.status != 0 {
+            return Err(Error { code: resp.status })
+        }
+        return Ok(resp.r0)
+    }
+
+    pub func flush(var self) -> Result<unit, Error> {
+        if self.fd < 0 {
+            return Err(Error { code: sys.EBADF })
+        }
+        return Ok
     }
 
     pub func close(var self) -> Result<unit, Error> {

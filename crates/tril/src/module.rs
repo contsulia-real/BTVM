@@ -211,10 +211,14 @@ pub fn builtin_std_source(path: &[String]) -> Option<&'static str> {
             "option" => Some(include_str!("../std/option.tril")),
             "cmp" => Some(include_str!("../std/cmp.tril")),
             "ops" => Some(include_str!("../std/ops.tril")),
+            "time" => Some(include_str!("../std/time.tril")),
+            "rand" => Some(include_str!("../std/rand.tril")),
             "math" => Some(include_str!("../std/math.tril")),
             "str" => Some(include_str!("../std/str.tril")),
             "collections" => Some(include_str!("../std/collections.tril")),
             "algo" => Some(include_str!("../std/algo.tril")),
+            "test" => Some(include_str!("../std/test.tril")),
+            "json" => Some(include_str!("../std/json.tril")),
             _ => None,
         }
     } else {

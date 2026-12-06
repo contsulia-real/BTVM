@@ -1,0 +1,54 @@
+use std.math
+use std.option.Option
+
+pub func assert_ne<T: Eq>(left: T, right: T) -> unit {
+    if left.eq(right) {
+        panic("assertion `left != right` failed")
+    }
+}
+
+pub func assert_ne_msg<T: Eq>(left: T, right: T, msg: string) -> unit {
+    if left.eq(right) {
+        panic(msg)
+    }
+}
+
+pub func assert_ok<T, E>(move res: Result<T, E>) -> T {
+    match move res {
+        Ok(v) -> return v
+        Err(_e) -> panic("assertion failed: expected Ok(...), got Err(...)")
+    }
+}
+
+pub func assert_err<T, E>(move res: Result<T, E>) -> E {
+    match move res {
+        Ok(_v) -> panic("assertion failed: expected Err(...), got Ok(...)")
+        Err(e) -> return e
+    }
+}
+
+pub func assert_some<T>(move opt: Option<T>) -> T {
+    match move opt {
+        Option.Some(v) -> return v
+        Option.None -> panic("assertion failed: expected Some(...), got None")
+    }
+}
+
+pub func assert_none<T>(opt: Option<T>) -> unit {
+    if opt.is_some() {
+        panic("assertion failed: expected None, got Some(...)")
+    }
+}
+
+pub func assert_approx_eq(left: f54, right: f54, eps: f54) -> unit {
+    if eps < 0.0 or math.is_nan_f54(eps) {
+        panic("assert_approx_eq requires non-negative epsilon")
+    }
+    if math.is_nan_f54(left) or math.is_nan_f54(right) {
+        panic("assert_approx_eq failed: NaN operand (left=${left}, right=${right})")
+    }
+    val diff = math.abs_f54(left - right)
+    if diff > eps {
+        panic("assert_approx_eq failed: left=${left}, right=${right}, diff=${diff}, eps=${eps}")
+    }
+}

@@ -1,3 +1,4 @@
+use std.option.Option
 use std.sys
 
 pub val GUARD_TRITS: i27 = 4096
@@ -225,4 +226,397 @@ pub struct Scope {
         }
         return Ok(move outcomes)
     }
+}
+
+pub struct AtomicBool {
+    var inner: AtomicI27
+
+    pub func new(initial: bool) -> AtomicBool {
+        val v: i27 = if initial { 1 } else { 0 }
+        return AtomicBool { inner: AtomicI27.new(v) }
+    }
+
+    pub func load(self) -> bool {
+        return self.inner.load() != 0
+    }
+
+    pub func store(var self, desired: bool) -> unit {
+        val v: i27 = if desired { 1 } else { 0 }
+        self.inner.store(v)
+    }
+
+    pub func swap(var self, desired: bool) -> bool {
+        val v: i27 = if desired { 1 } else { 0 }
+        return self.inner.swap(v) != 0
+    }
+
+    pub func compare_exchange(var self, expected: bool, desired: bool) -> bool {
+        val ev: i27 = if expected { 1 } else { 0 }
+        val dv: i27 = if desired { 1 } else { 0 }
+        return self.inner.compare_exchange(ev, dv)
+    }
+
+    pub func fetch_not(var self) -> bool {
+        var old = self.load()
+        while !self.compare_exchange(old, !old) {
+            old = self.load()
+        }
+        return old
+    }
+}
+
+pub struct MutexGuard<T> {
+    var lock_slot: var ptr<AtomicBool>
+    var data_slot: var ptr<T>
+    var active: bool
+
+    pub func data_ptr(var self) -> var ptr<T> {
+        return self.data_slot
+    }
+
+    pub func set(var self, move value: T) -> unit {
+        unsafe { *self.data_slot = move value }
+    }
+
+    pub func apply(var self, f: var func(var T) -> unit) -> unit {
+        unsafe { f(*self.data_slot) }
+    }
+
+    pub func unlock(var self) -> unit {
+        if self.active {
+            self.active = false
+            unsafe { (*self.lock_slot).store(false) }
+        }
+    }
+
+    func drop(var self) -> unit {
+        self.unlock()
+    }
+}
+
+pub struct Mutex<T> {
+    var locked: AtomicBool
+    var data: T
+
+    pub func new(move value: T) -> Mutex<T> {
+        return Mutex<T> {
+            locked: AtomicBool.new(false),
+            data: move value
+        }
+    }
+
+    pub func try_lock(var self) -> Option<MutexGuard<T>> {
+        if !self.locked.compare_exchange(false, true) {
+            return Option<MutexGuard<T>>.None
+        }
+        val lp = unsafe { var_ptr_of(self.locked) }
+        val dp = unsafe { var_ptr_of(self.data) }
+        return Option<MutexGuard<T>>.Some(MutexGuard<T> {
+            lock_slot: lp,
+            data_slot: dp,
+            active: true
+        })
+    }
+
+    pub func lock(var self) -> MutexGuard<T> {
+        while !self.locked.compare_exchange(false, true) {
+            yield_now()
+        }
+        val lp = unsafe { var_ptr_of(self.locked) }
+        val dp = unsafe { var_ptr_of(self.data) }
+        return MutexGuard<T> {
+            lock_slot: lp,
+            data_slot: dp,
+            active: true
+        }
+    }
+
+    pub func with_lock(var self, f: var func(var T) -> unit) -> unit {
+        var guard = self.lock()
+        guard.apply(f)
+    }
+}
+
+pub struct Barrier {
+    var lock: AtomicBool
+    var arrived: i27
+    var generation: AtomicI27
+    val parties: i27
+
+    pub func new(parties: i27) -> Result<Barrier, Error> {
+        if parties <= 0 {
+            return Err(Error { code: sys.EINVAL })
+        }
+        return Ok(Barrier {
+            lock: AtomicBool.new(false),
+            arrived: 0,
+            generation: AtomicI27.new(0),
+            parties: parties
+        })
+    }
+
+    pub func wait(var self) -> bool {
+        while !self.lock.compare_exchange(false, true) {
+            yield_now()
+        }
+        val gen = self.generation.load()
+        self.arrived += 1
+        if self.arrived >= self.parties {
+            self.arrived = 0
+            self.generation.store(gen + 1)
+            self.lock.store(false)
+            return true
+        }
+        self.lock.store(false)
+        while self.generation.load() == gen {
+            yield_now()
+        }
+        return false
+    }
+}
+
+pub struct Channel<T> {
+    var lock: AtomicBool
+    var slots: list<Option<T>>
+    var head: i27
+    var tail: i27
+    var count: i27
+    val capacity: i27
+    var closed: bool
+
+    pub func bounded(cap: i27) -> Result<Channel<T>, Error> {
+        if cap <= 0 {
+            return Err(Error { code: sys.EINVAL })
+        }
+        var slots = list<Option<T>>.with_capacity(cap + 1)?
+        var i: i27 = 0
+        while i < cap {
+            slots.try_push(Option<T>.None)?
+            i += 1
+        }
+        return Ok(Channel<T> {
+            lock: AtomicBool.new(false),
+            slots: move slots,
+            head: 0,
+            tail: 0,
+            count: 0,
+            capacity: cap,
+            closed: false
+        })
+    }
+
+    pub func cap(self) -> i27 {
+        return self.capacity
+    }
+
+    pub func len(var self) -> i27 {
+        while !self.lock.compare_exchange(false, true) {
+            yield_now()
+        }
+        val n = self.count
+        self.lock.store(false)
+        return n
+    }
+
+    pub func is_closed(var self) -> bool {
+        while !self.lock.compare_exchange(false, true) {
+            yield_now()
+        }
+        val c = self.closed
+        self.lock.store(false)
+        return c
+    }
+
+    pub func close(var self) -> unit {
+        while !self.lock.compare_exchange(false, true) {
+            yield_now()
+        }
+        self.closed = true
+        self.lock.store(false)
+    }
+
+    pub func try_send(var self, move value: T) -> Result<bool, Error> {
+        while !self.lock.compare_exchange(false, true) {
+            yield_now()
+        }
+        if self.closed {
+            self.lock.store(false)
+            return Err(Error { code: sys.EIO })
+        }
+        if self.count >= self.capacity {
+            self.lock.store(false)
+            return Ok(false)
+        }
+        self.slots[self.tail] = Option<T>.Some(move value)
+        self.tail = (self.tail + 1) % self.capacity
+        self.count += 1
+        self.lock.store(false)
+        return Ok(true)
+    }
+
+    pub func send(var self, move value: T) -> Result<unit, Error> {
+        while true {
+            while !self.lock.compare_exchange(false, true) {
+                yield_now()
+            }
+            if self.closed {
+                self.lock.store(false)
+                return Err(Error { code: sys.EIO })
+            }
+            if self.count < self.capacity {
+                self.slots[self.tail] = Option<T>.Some(move value)
+                self.tail = (self.tail + 1) % self.capacity
+                self.count += 1
+                self.lock.store(false)
+                return Ok
+            }
+            self.lock.store(false)
+            yield_now()
+        }
+        return Err(Error { code: sys.EIO })
+    }
+
+    pub func try_recv(var self) -> Option<T> {
+        while !self.lock.compare_exchange(false, true) {
+            yield_now()
+        }
+        if self.count == 0 {
+            self.lock.store(false)
+            return Option<T>.None
+        }
+        val cap = self.capacity
+        self.slots.push(Option<T>.None)
+        self.slots.swap(self.head, cap)
+        val taken = self.slots.pop()
+        self.head = (self.head + 1) % cap
+        self.count -= 1
+        self.lock.store(false)
+        match move taken {
+            Ok(opt) -> return opt
+            Err(_e) -> return Option<T>.None
+        }
+    }
+
+    pub func recv(var self) -> Option<T> {
+        while true {
+            while !self.lock.compare_exchange(false, true) {
+                yield_now()
+            }
+            if self.count > 0 {
+                val cap = self.capacity
+                self.slots.push(Option<T>.None)
+                self.slots.swap(self.head, cap)
+                val taken = self.slots.pop()
+                self.head = (self.head + 1) % cap
+                self.count -= 1
+                self.lock.store(false)
+                match move taken {
+                    Ok(opt) -> return opt
+                    Err(_e) -> return Option<T>.None
+                }
+            }
+            val done = self.closed
+            self.lock.store(false)
+            if done {
+                return Option<T>.None
+            }
+            yield_now()
+        }
+        return Option<T>.None
+    }
+}
+
+struct ParallelForTask : Task {
+    val start: i27
+    val end: i27
+    val body: func(i27) -> unit
+
+    func run(var self) -> i27 {
+        val f = self.body
+        for i in self.start..self.end {
+            f(i)
+        }
+        return 0
+    }
+}
+
+pub func parallel_for_workers(range: Range, workers: i27, f: func(i27) -> unit) -> Result<unit, Error> {
+    if workers <= 0 {
+        return Err(Error { code: sys.EINVAL })
+    }
+    val total = range.len()
+    if total <= 0 {
+        return Ok
+    }
+    if total == 1 or workers == 1 or controller_id() != 0 {
+        for i in range.start..range.end {
+            f(i)
+        }
+        return Ok
+    }
+    var n = if workers > 4 { 4 } else { workers }
+    if n > total {
+        n = total
+    }
+    val base = total / n
+    val rem = total % n
+
+    var cur = range.start
+    val w0 = base + (if rem > 0 { 1 } else { 0 })
+    val s0 = cur
+    val e0 = cur + w0
+    cur = e0
+
+    var s1 = cur
+    var e1 = cur
+    if n >= 2 {
+        val w1 = base + (if rem > 1 { 1 } else { 0 })
+        e1 = s1 + w1
+        cur = e1
+    }
+
+    var s2 = cur
+    var e2 = cur
+    if n >= 3 {
+        val w2 = base + (if rem > 2 { 1 } else { 0 })
+        e2 = s2 + w2
+        cur = e2
+    }
+
+    var s3 = cur
+    var e3 = cur
+    if n >= 4 {
+        e3 = range.end
+    }
+
+    var t1 = ParallelForTask { start: s1, end: e1, body: f }
+    var t2 = ParallelForTask { start: s2, end: e2, body: f }
+    var t3 = ParallelForTask { start: s3, end: e3, body: f }
+    var scope = Scope.new()
+    if n >= 2 {
+        scope.spawn(t1 as var Task)?
+    }
+    if n >= 3 {
+        scope.spawn(t2 as var Task)?
+    }
+    if n >= 4 {
+        scope.spawn(t3 as var Task)?
+    }
+
+    for i in s0..e0 {
+        f(i)
+    }
+
+    val outcomes = scope.join_all()?
+    for outcome in outcomes {
+        match outcome {
+            JoinOutcome.Completed(_v) -> {}
+            JoinOutcome.Faulted -> return Err(Error { code: sys.EIO })
+        }
+    }
+    return Ok
+}
+
+pub func parallel_for(range: Range, f: func(i27) -> unit) -> Result<unit, Error> {
+    return parallel_for_workers(range, 4, f)
 }

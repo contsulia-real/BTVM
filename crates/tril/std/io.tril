@@ -1,4 +1,110 @@
+use std.option.Option
 use std.sys
+
+pub interface Read {
+    func read_bytes(var self, max_bytes: i27) -> Result<list<i9>, Error>
+}
+
+pub interface Write {
+    func write_bytes(var self, data: list<i9>) -> Result<i27, Error>
+    func flush(var self) -> Result<unit, Error>
+}
+
+struct RawByteBuf {
+    var addr: i27
+    var cap: i27
+
+    func drop(var self) -> unit {
+        if self.cap > 0 {
+            val _u = sys.syscall(sys.SYS_MEM_UNMAP, self.addr, self.cap * 9, 0, 0)
+            self.addr = 0
+            self.cap = 0
+        }
+    }
+}
+
+struct RawTritBuf {
+    var addr: i27
+    var cap_trits: i27
+
+    func drop(var self) -> unit {
+        if self.cap_trits > 0 {
+            val _u = sys.syscall(sys.SYS_MEM_UNMAP, self.addr, self.cap_trits, 0, 0)
+            self.addr = 0
+            self.cap_trits = 0
+        }
+    }
+}
+
+func bytes_slice_to_string(bytes: list<i9>, count: i27) -> Result<string, Error> {
+    if count <= 0 {
+        return Ok("")
+    }
+    if count > sys.MAX_MAP_BYTES {
+        return Err(Error { code: sys.ENOMEM })
+    }
+    val out_addr = sys.mem_map(count * 9, sys.PERM_RW)?
+    val src_addr = bytes.data_addr()
+    val trits = count * 9
+    unsafe { asm { COPY [[out_addr]], [[src_addr]], [trits] } }
+    return Ok(unsafe { string.from_raw_parts(out_addr, count, count) })
+}
+
+func read_trit_stream(fd: i27, raw_trits: i27) -> Result<(RawTritBuf, i27), Error> {
+    val padded = ((raw_trits + 4) / 5) * 5
+    val addr = sys.mem_map(padded, sys.PERM_RW)?
+    var buf = RawTritBuf { addr: addr, cap_trits: padded }
+    var got: i27 = 0
+    while got < raw_trits {
+        val resp = sys.syscall(sys.SYS_READ, fd, buf.addr + got, padded - got, sys.IO_MODE_TRIT)
+        if resp.status != 0 {
+            return Err(Error { code: resp.status })
+        }
+        if resp.r0 <= 0 {
+            break
+        }
+        got += resp.r0
+    }
+    val avail = if got < raw_trits { got } else { raw_trits }
+    return Ok((move buf, avail))
+}
+
+func write_trit_stream(fd: i27, src_addr: i27, raw_trits: i27) -> Result<unit, Error> {
+    if raw_trits == 0 {
+        return Ok
+    }
+    val padded = ((raw_trits + 4) / 5) * 5
+    if padded == raw_trits {
+        var sent: i27 = 0
+        while sent < padded {
+            val resp = sys.syscall(sys.SYS_WRITE, fd, src_addr + sent, padded - sent, sys.IO_MODE_TRIT)
+            if resp.status != 0 {
+                return Err(Error { code: resp.status })
+            }
+            if resp.r0 <= 0 {
+                return Err(Error { code: sys.EIO })
+            }
+            sent += resp.r0
+        }
+        return Ok
+    }
+    val tmp_addr = sys.mem_map(padded, sys.PERM_RW)?
+    var buf = RawTritBuf { addr: tmp_addr, cap_trits: padded }
+    val dst = buf.addr
+    unsafe { asm { COPY [[dst]], [[src_addr]], [raw_trits] } }
+    var sent: i27 = 0
+    while sent < padded {
+        val resp = sys.syscall(sys.SYS_WRITE, fd, buf.addr + sent, padded - sent, sys.IO_MODE_TRIT)
+        if resp.status != 0 {
+            return Err(Error { code: resp.status })
+        }
+        if resp.r0 <= 0 {
+            return Err(Error { code: sys.EIO })
+        }
+        sent += resp.r0
+    }
+    return Ok
+}
 
 pub func write_fd(fd: i27, s: string) -> Result<unit, Error> {
     val total = s.len()
@@ -8,7 +114,7 @@ pub func write_fd(fd: i27, s: string) -> Result<unit, Error> {
     val base = s.data_addr()
     var written: i27 = 0
     while written < total {
-        val resp = sys.syscall(sys.SYS_WRITE, fd, base + written * 9, total - written, 0)
+        val resp = sys.syscall(sys.SYS_WRITE, fd, base + written * 9, total - written, sys.IO_MODE_BYTE)
         if resp.status != 0 {
             return Err(Error { code: resp.status })
         }
@@ -18,6 +124,546 @@ pub func write_fd(fd: i27, s: string) -> Result<unit, Error> {
         written += resp.r0
     }
     return Ok
+}
+
+pub func write_bytes_fd(fd: i27, data: list<i9>) -> Result<unit, Error> {
+    val total = data.len()
+    if total == 0 {
+        return Ok
+    }
+    val base = data.data_addr()
+    var written: i27 = 0
+    while written < total {
+        val resp = sys.syscall(sys.SYS_WRITE, fd, base + written * 9, total - written, sys.IO_MODE_BYTE)
+        if resp.status != 0 {
+            return Err(Error { code: resp.status })
+        }
+        if resp.r0 <= 0 {
+            return Err(Error { code: sys.EIO })
+        }
+        written += resp.r0
+    }
+    return Ok
+}
+
+pub func read_bytes_fd(fd: i27, max_bytes: i27) -> Result<list<i9>, Error> {
+    if max_bytes < 0 {
+        return Err(Error { code: sys.EINVAL })
+    }
+    if max_bytes == 0 {
+        return Ok(list<i9>.new())
+    }
+    val req = if max_bytes > 65536 { 65536 } else { max_bytes }
+    val first_addr = sys.mem_map(req * 9, sys.PERM_RW)?
+    var buf = RawByteBuf { addr: first_addr, cap: req }
+    val rd = sys.syscall(sys.SYS_READ, fd, buf.addr, req, sys.IO_MODE_BYTE)
+    if rd.status != 0 {
+        return Err(Error { code: rd.status })
+    }
+    val n = rd.r0
+    if n == 0 {
+        return Ok(list<i9>.new())
+    }
+    var out = list<i9>.with_capacity(n)?
+    val ptr_base = unsafe { buf.addr as ptr<i9> }
+    var i: i27 = 0
+    while i < n {
+        val b = unsafe { *(ptr_base.offset(i)) }
+        out.try_push(b)?
+        i += 1
+    }
+    return Ok(move out)
+}
+
+pub func read_fd(fd: i27, max_bytes: i27) -> Result<string, Error> {
+    if max_bytes < 0 {
+        return Err(Error { code: sys.EINVAL })
+    }
+    if max_bytes == 0 {
+        return Ok("")
+    }
+    val req = if max_bytes > 65536 { 65536 } else { max_bytes }
+    val first_addr = sys.mem_map(req * 9, sys.PERM_RW)?
+    var buf = RawByteBuf { addr: first_addr, cap: req }
+    val rd = sys.syscall(sys.SYS_READ, fd, buf.addr, req, sys.IO_MODE_BYTE)
+    if rd.status != 0 {
+        return Err(Error { code: rd.status })
+    }
+    if rd.r0 == 0 {
+        return Ok("")
+    }
+    val out_addr = buf.addr
+    val out_cap = buf.cap
+    buf.addr = 0
+    buf.cap = 0
+    return Ok(unsafe { string.from_raw_parts(out_addr, rd.r0, out_cap) })
+}
+
+pub func read_all_fd(fd: i27) -> Result<list<i9>, Error> {
+    var out = list<i9>.new()
+    while true {
+        val chunk = read_bytes_fd(fd, 4096)?
+        val n = chunk.len()
+        if n == 0 {
+            break
+        }
+        out.reserve(n)
+        out.extend(move chunk)
+    }
+    return Ok(move out)
+}
+
+pub func read_to_string_fd(fd: i27) -> Result<string, Error> {
+    var init_cap: i27 = 64
+    val first_addr = sys.mem_map(init_cap * 9, sys.PERM_RW)?
+    var buf = RawByteBuf { addr: first_addr, cap: init_cap }
+    var len: i27 = 0
+    while true {
+        if len == buf.cap {
+            if buf.cap >= sys.MAX_MAP_BYTES {
+                return Err(Error { code: sys.ENOMEM })
+            }
+            var new_cap = sys.MAX_MAP_BYTES
+            if buf.cap <= sys.MAX_MAP_BYTES / 2 {
+                new_cap = buf.cap * 2
+            }
+            val new_addr = sys.mem_map(new_cap * 9, sys.PERM_RW)?
+            val old_addr = buf.addr
+            val old_cap = buf.cap
+            val copy_trits = len * 9
+            unsafe { asm { COPY [[new_addr]], [[old_addr]], [copy_trits] } }
+            buf.addr = new_addr
+            buf.cap = new_cap
+            val _u = sys.syscall(sys.SYS_MEM_UNMAP, old_addr, old_cap * 9, 0, 0)
+        }
+        val rd = sys.syscall(sys.SYS_READ, fd, buf.addr + len * 9, buf.cap - len, sys.IO_MODE_BYTE)
+        if rd.status != 0 {
+            return Err(Error { code: rd.status })
+        }
+        if rd.r0 == 0 {
+            break
+        }
+        len += rd.r0
+    }
+    if len == 0 {
+        return Ok("")
+    }
+    val out_addr = buf.addr
+    val out_cap = buf.cap
+    buf.addr = 0
+    buf.cap = 0
+    return Ok(unsafe { string.from_raw_parts(out_addr, len, out_cap) })
+}
+
+pub func read_to_string() -> Result<string, Error> {
+    return read_to_string_fd(sys.FD_STDIN)
+}
+
+pub func read_line_fd(fd: i27) -> Result<Option<string>, Error> {
+    var bytes = list<i9>.new()
+    var b: i9 = 0
+    val b_addr = unsafe { var_ptr_of(b).addr() }
+    var saw_any = false
+    while true {
+        val resp = sys.syscall(sys.SYS_READ, fd, b_addr, 1, sys.IO_MODE_BYTE)
+        if resp.status != 0 {
+            return Err(Error { code: resp.status })
+        }
+        if resp.r0 == 0 {
+            break
+        }
+        saw_any = true
+        if b == (10 to i9) {
+            break
+        }
+        bytes.try_push(b)?
+    }
+    if !saw_any {
+        return Ok(Option<string>.None)
+    }
+    var end = bytes.len()
+    if end > 0 and bytes[end - 1] == (13 to i9) {
+        end -= 1
+    }
+    return Ok(Option<string>.Some(bytes_slice_to_string(bytes, end)?))
+}
+
+pub func read_line() -> Result<Option<string>, Error> {
+    return read_line_fd(sys.FD_STDIN)
+}
+
+pub func write_trits_fd(fd: i27, trits: list<trit>) -> Result<unit, Error> {
+    val n = trits.len()
+    if n == 0 {
+        return Ok
+    }
+    return write_trit_stream(fd, trits.data_addr(), n)
+}
+
+pub func read_trits_fd(fd: i27, count: i27) -> Result<list<trit>, Error> {
+    if count < 0 {
+        return Err(Error { code: sys.EINVAL })
+    }
+    if count == 0 {
+        return Ok(list<trit>.new())
+    }
+    if count > -sys.NULL_ADDR - 4 {
+        return Err(Error { code: sys.ENOMEM })
+    }
+    val (buf, avail) = read_trit_stream(fd, count)?
+    var out = list<trit>.with_capacity(avail)?
+    val ptr_base = unsafe { buf.addr as ptr<trit> }
+    var i: i27 = 0
+    while i < avail {
+        val v = unsafe { *(ptr_base.offset(i)) }
+        out.try_push(v)?
+        i += 1
+    }
+    return Ok(move out)
+}
+
+pub func write_trytes_fd(fd: i27, trytes: list<i9>) -> Result<unit, Error> {
+    val n = trytes.len()
+    if n == 0 {
+        return Ok
+    }
+    if n > sys.MAX_MAP_BYTES {
+        return Err(Error { code: sys.ENOMEM })
+    }
+    return write_trit_stream(fd, trytes.data_addr(), n * 9)
+}
+
+pub func read_trytes_fd(fd: i27, count: i27) -> Result<list<i9>, Error> {
+    if count < 0 {
+        return Err(Error { code: sys.EINVAL })
+    }
+    if count == 0 {
+        return Ok(list<i9>.new())
+    }
+    if count > sys.MAX_MAP_BYTES {
+        return Err(Error { code: sys.ENOMEM })
+    }
+    val (buf, avail) = read_trit_stream(fd, count * 9)?
+    val n = avail / 9
+    var out = list<i9>.with_capacity(n)?
+    val ptr_base = unsafe { buf.addr as ptr<i9> }
+    var i: i27 = 0
+    while i < n {
+        val v = unsafe { *(ptr_base.offset(i)) }
+        out.try_push(v)?
+        i += 1
+    }
+    return Ok(move out)
+}
+
+pub func write_words_fd(fd: i27, words: list<i27>) -> Result<unit, Error> {
+    val n = words.len()
+    if n == 0 {
+        return Ok
+    }
+    if n > sys.MAX_MAP_BYTES / 3 {
+        return Err(Error { code: sys.ENOMEM })
+    }
+    return write_trit_stream(fd, words.data_addr(), n * 27)
+}
+
+pub func read_words_fd(fd: i27, count: i27) -> Result<list<i27>, Error> {
+    if count < 0 {
+        return Err(Error { code: sys.EINVAL })
+    }
+    if count == 0 {
+        return Ok(list<i27>.new())
+    }
+    if count > sys.MAX_MAP_BYTES / 3 {
+        return Err(Error { code: sys.ENOMEM })
+    }
+    val (buf, avail) = read_trit_stream(fd, count * 27)?
+    val n = avail / 27
+    var out = list<i27>.with_capacity(n)?
+    val ptr_base = unsafe { buf.addr as ptr<i27> }
+    var i: i27 = 0
+    while i < n {
+        val v = unsafe { *(ptr_base.offset(i)) }
+        out.try_push(v)?
+        i += 1
+    }
+    return Ok(move out)
+}
+
+pub struct FdStream : Read + Write {
+    val fd: i27
+
+    pub func from_fd(fd: i27) -> FdStream {
+        return FdStream { fd: fd }
+    }
+
+    pub func stdin() -> FdStream {
+        return FdStream { fd: sys.FD_STDIN }
+    }
+
+    pub func stdout() -> FdStream {
+        return FdStream { fd: sys.FD_STDOUT }
+    }
+
+    pub func stderr() -> FdStream {
+        return FdStream { fd: sys.FD_STDERR }
+    }
+
+    pub func read_bytes(var self, max_bytes: i27) -> Result<list<i9>, Error> {
+        return read_bytes_fd(self.fd, max_bytes)
+    }
+
+    pub func write_bytes(var self, data: list<i9>) -> Result<i27, Error> {
+        write_bytes_fd(self.fd, data)?
+        return Ok(data.len())
+    }
+
+    pub func flush(var self) -> Result<unit, Error> {
+        return Ok
+    }
+}
+
+pub struct BufReader<R: Read> : Read {
+    var inner: R
+    var buf: list<i9>
+    var pos: i27
+    val chunk_size: i27
+
+    pub func new(move inner: R) -> BufReader<R> {
+        return BufReader<R> {
+            inner: move inner,
+            buf: list<i9>.new(),
+            pos: 0,
+            chunk_size: 4096
+        }
+    }
+
+    pub func with_capacity(move inner: R, cap: i27) -> Result<BufReader<R>, Error> {
+        if cap <= 0 {
+            return Err(Error { code: sys.EINVAL })
+        }
+        return Ok(BufReader<R> {
+            inner: move inner,
+            buf: list<i9>.new(),
+            pos: 0,
+            chunk_size: cap
+        })
+    }
+
+    func fill_buf(var self) -> Result<bool, Error> {
+        if self.pos < self.buf.len() {
+            return Ok(true)
+        }
+        self.buf.clear()
+        self.pos = 0
+        val chunk = self.inner.read_bytes(self.chunk_size)?
+        if chunk.len() == 0 {
+            return Ok(false)
+        }
+        self.buf = move chunk
+        return Ok(true)
+    }
+
+    pub func read_bytes(var self, max_bytes: i27) -> Result<list<i9>, Error> {
+        if max_bytes < 0 {
+            return Err(Error { code: sys.EINVAL })
+        }
+        if max_bytes == 0 {
+            return Ok(list<i9>.new())
+        }
+        if !self.fill_buf()? {
+            return Ok(list<i9>.new())
+        }
+        val avail = self.buf.len() - self.pos
+        val take = if max_bytes < avail { max_bytes } else { avail }
+        var out = list<i9>.with_capacity(take)?
+        var i: i27 = 0
+        while i < take {
+            out.try_push(self.buf[self.pos + i])?
+            i += 1
+        }
+        self.pos += take
+        return Ok(move out)
+    }
+
+    pub func read_until(var self, delim: i9) -> Result<Option<list<i9>>, Error> {
+        var out = list<i9>.new()
+        while true {
+            if !self.fill_buf()? {
+                if out.len() == 0 {
+                    return Ok(Option<list<i9>>.None)
+                }
+                return Ok(Option<list<i9>>.Some(move out))
+            }
+            val blen = self.buf.len()
+            while self.pos < blen {
+                val b = self.buf[self.pos]
+                self.pos += 1
+                out.try_push(b)?
+                if b == delim {
+                    return Ok(Option<list<i9>>.Some(move out))
+                }
+            }
+        }
+        return Ok(Option<list<i9>>.None)
+    }
+
+    pub func read_line(var self) -> Result<Option<string>, Error> {
+        match self.read_until(10 to i9)? {
+            Option.None -> return Ok(Option<string>.None)
+            Option.Some(raw) -> {
+                var end = raw.len()
+                if end > 0 and raw[end - 1] == (10 to i9) {
+                    end -= 1
+                }
+                if end > 0 and raw[end - 1] == (13 to i9) {
+                    end -= 1
+                }
+                return Ok(Option<string>.Some(bytes_slice_to_string(raw, end)?))
+            }
+        }
+    }
+
+    pub func read_to_string(var self) -> Result<string, Error> {
+        var all = list<i9>.new()
+        while self.fill_buf()? {
+            val blen = self.buf.len()
+            all.reserve(blen - self.pos)
+            while self.pos < blen {
+                all.try_push(self.buf[self.pos])?
+                self.pos += 1
+            }
+        }
+        return bytes_slice_to_string(all, all.len())
+    }
+}
+
+pub struct BufWriter<W: Write> : Write {
+    var inner: W
+    var buf: list<i9>
+    val cap: i27
+
+    pub func new(move inner: W) -> BufWriter<W> {
+        return BufWriter<W> {
+            inner: move inner,
+            buf: list<i9>.new(),
+            cap: 4096
+        }
+    }
+
+    pub func with_capacity(move inner: W, cap: i27) -> Result<BufWriter<W>, Error> {
+        if cap <= 0 {
+            return Err(Error { code: sys.EINVAL })
+        }
+        var buf = list<i9>.with_capacity(cap)?
+        return Ok(BufWriter<W> {
+            inner: move inner,
+            buf: move buf,
+            cap: cap
+        })
+    }
+
+    func flush_buf(var self) -> Result<unit, Error> {
+        val total = self.buf.len()
+        if total == 0 {
+            return Ok
+        }
+        var sent: i27 = 0
+        while sent < total {
+            if sent == 0 {
+                val n = self.inner.write_bytes(self.buf)?
+                if n <= 0 {
+                    return Err(Error { code: sys.EIO })
+                }
+                sent += n
+            } else {
+                var tail = list<i9>.with_capacity(total - sent)?
+                var i = sent
+                while i < total {
+                    tail.try_push(self.buf[i])?
+                    i += 1
+                }
+                val n = self.inner.write_bytes(tail)?
+                if n <= 0 {
+                    return Err(Error { code: sys.EIO })
+                }
+                sent += n
+            }
+        }
+        self.buf.clear()
+        return Ok
+    }
+
+    pub func flush(var self) -> Result<unit, Error> {
+        self.flush_buf()?
+        return self.inner.flush()
+    }
+
+    pub func write_bytes(var self, data: list<i9>) -> Result<i27, Error> {
+        val n = data.len()
+        if n == 0 {
+            return Ok(0)
+        }
+        if self.buf.len() + n > self.cap {
+            self.flush_buf()?
+        }
+        if n >= self.cap {
+            var sent: i27 = 0
+            while sent < n {
+                if sent == 0 {
+                    val w = self.inner.write_bytes(data)?
+                    if w <= 0 {
+                        return Err(Error { code: sys.EIO })
+                    }
+                    sent += w
+                } else {
+                    var tail = list<i9>.with_capacity(n - sent)?
+                    var i = sent
+                    while i < n {
+                        tail.try_push(data[i])?
+                        i += 1
+                    }
+                    val w = self.inner.write_bytes(tail)?
+                    if w <= 0 {
+                        return Err(Error { code: sys.EIO })
+                    }
+                    sent += w
+                }
+            }
+            return Ok(n)
+        }
+        var i: i27 = 0
+        while i < n {
+            self.buf.try_push(data[i])?
+            i += 1
+        }
+        return Ok(n)
+    }
+
+    pub func write_str(var self, s: string) -> Result<unit, Error> {
+        val n = s.len()
+        var i: i27 = 0
+        while i < n {
+            if self.buf.len() >= self.cap {
+                self.flush_buf()?
+            }
+            self.buf.try_push(s.byte_at(i))?
+            i += 1
+        }
+        return Ok
+    }
+
+    pub func write_line(var self, s: string) -> Result<unit, Error> {
+        self.write_str(s)?
+        if self.buf.len() >= self.cap {
+            self.flush_buf()?
+        }
+        return self.buf.try_push(10 to i9)
+    }
+
+    func drop(var self) -> unit {
+        val _f = self.flush()
+    }
 }
 
 pub func print_str(s: string) -> Result<unit, Error> {
