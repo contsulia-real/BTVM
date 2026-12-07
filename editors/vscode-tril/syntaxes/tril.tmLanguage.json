@@ -1,0 +1,131 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Tril",
+  "scopeName": "source.tril",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#numbers" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#functions" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.tril",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.tril",
+          "begin": "/\\*",
+          "end": "\\*/"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.tril",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.tril",
+              "match": "\\\\."
+            },
+            {
+              "name": "meta.embedded.line.tril",
+              "begin": "\\$\\{",
+              "end": "\\}",
+              "beginCaptures": {
+                "0": { "name": "punctuation.definition.template-expression.begin.tril" }
+              },
+              "endCaptures": {
+                "0": { "name": "punctuation.definition.template-expression.end.tril" }
+              },
+              "patterns": [{ "include": "$self" }]
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.single.tril",
+          "begin": "'",
+          "end": "'",
+          "patterns": [
+            {
+              "name": "constant.character.escape.tril",
+              "match": "\\\\."
+            }
+          ]
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.ternary.tril",
+          "match": "\\b0t[+\\-0](?:[+\\-0_]*[+\\-0])?\\b"
+        },
+        {
+          "name": "constant.numeric.float.tril",
+          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*(?:[eE][+\\-]?[0-9_]+)?\\b"
+        },
+        {
+          "name": "constant.numeric.integer.tril",
+          "match": "\\b[0-9][0-9_]*\\b"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.tril",
+          "match": "\\b(if|else|while|for|in|loop|break|continue|return|match)\\b"
+        },
+        {
+          "name": "keyword.other.tril",
+          "match": "\\b(val|var|func|struct|enum|interface|extend|type|use|pub|const|move|unsafe|asm)\\b"
+        },
+        {
+          "name": "keyword.operator.word.tril",
+          "match": "\\b(add|sub|mul|div|mod|and|or|not|xor|is|is_not|as|to)\\b"
+        },
+        {
+          "name": "constant.language.boolean.tril",
+          "match": "\\b(true|false|null|self)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "support.type.primitive.tril",
+          "match": "\\b(trit|bool|i3|i9|i27|f27|f54|unit|str|vec|list|slice|ptr|Result|Option|Error)\\b"
+        },
+        {
+          "name": "entity.name.type.tril",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "name": "entity.name.function.tril",
+          "match": "\\b([a-z_][A-Za-z0-9_]*)\\s*(?=(?:<[^>]*>)?\\()"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.tril",
+          "match": "(->|\\.\\.=|\\.\\.\\.|\\.\\.|==|!=|<=|>=|&&|\\|\\||\\+=|-=|\\*=|/=|%=|[+\\-*/%=<>!&|^~?])"
+        }
+      ]
+    }
+  }
+}

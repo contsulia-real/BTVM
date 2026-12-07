@@ -1,0 +1,41 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "BTVM TASM",
+  "scopeName": "source.tasm",
+  "patterns": [
+    {
+      "name": "comment.line.semicolon.tasm",
+      "match": ";.*$"
+    },
+    {
+      "name": "keyword.control.directive.tasm",
+      "match": "(?m)^\\s*\\.(entry|segment|reserve|data|trit|tryte|word27|utf8|f27|f54|dyna|import|export)\\b"
+    },
+    {
+      "name": "entity.name.function.label.tasm",
+      "match": "(?m)^\\s*[A-Za-z_][A-Za-z0-9_.]*:"
+    },
+    {
+      "name": "string.quoted.double.tasm",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [{ "name": "constant.character.escape.tasm", "match": "\\\\." }]
+    },
+    {
+      "name": "constant.numeric.ternary.tasm",
+      "match": "\\b0t[+\\-0]+\\b"
+    },
+    {
+      "name": "constant.numeric.tasm",
+      "match": "[+\\-]?\\b[0-9]+(?:\\.[0-9]+)?\\b"
+    },
+    {
+      "name": "keyword.mnemonic.tasm",
+      "match": "\\b(HALT|NOP|TRAP|SYSCALL|JMP|BR|CALL|RET|JAL|SETFP|SPAWN|JOIN|CAS|FENCE|FILL|COPY|NOT|AND|OR|XOR|LUT3|SHIFT|ROT|SETD|GETD|ADD|SUB|MUL|DIV|REM|NEG|ABS|SIGN|ADDO|SUBO|ADDC|SUBC|MULW|DIVR|CMP|SEL3|MIN|MAX|SUM|DOT|TDOT|FADD|FSUB|FMUL|FDIV|FSQRT|FNEG|FABS|FCMP|FCLASS|ITOF|FTOI|FCVT)(?:\\.(1|3|9|27|54))?\\b"
+    },
+    {
+      "name": "variable.language.register.tasm",
+      "match": "\\b(FP|PC)\\b"
+    }
+  ]
+}

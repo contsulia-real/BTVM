@@ -1,0 +1,136 @@
+{
+  "name": "tril",
+  "displayName": "Tril & TASM Language Support",
+  "description": "LSP diagnostics, hover, go-to-definition, completion, signature help, outline, and TextMate syntax for Tril & BTVM TASM in VSCodium / VS Code.",
+  "version": "0.1.0",
+  "publisher": "btvm",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/contsulia-real/BTVM"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Snippets"
+  ],
+  "activationEvents": [
+    "onLanguage:tril",
+    "workspaceContains:**/trit.toml"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "tril",
+        "aliases": ["Tril", "tril"],
+        "extensions": [".tril"],
+        "configuration": "./language-configuration.json"
+      },
+      {
+        "id": "tasm",
+        "aliases": ["TASM", "tasm"],
+        "extensions": [".tasm"],
+        "configuration": "./tasm-language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "tril",
+        "scopeName": "source.tril",
+        "path": "./syntaxes/tril.tmLanguage.json"
+      },
+      {
+        "language": "tasm",
+        "scopeName": "source.tasm",
+        "path": "./syntaxes/tasm.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "tril",
+        "path": "./snippets/tril.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "tril.restartServer",
+        "title": "Tril: Restart Language Server"
+      },
+      {
+        "command": "tril.checkProject",
+        "title": "Tril: Check Project (trit check)",
+        "icon": "$(check)"
+      },
+      {
+        "command": "tril.runProject",
+        "title": "Tril: Run Project (trit run)",
+        "icon": "$(play)"
+      },
+      {
+        "command": "tril.testProject",
+        "title": "Tril: Test Project (trit test)",
+        "icon": "$(beaker)"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "tril.runProject",
+          "when": "resourceLangId == tril",
+          "group": "navigation"
+        },
+        {
+          "command": "tril.testProject",
+          "when": "resourceLangId == tril",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Tril",
+      "properties": {
+        "tril.lsp.path": {
+          "type": ["string", "null"],
+          "default": null,
+          "description": "Explicit path to the `tril-lsp` executable. Leave null to auto-discover in the workspace target directory, ~/.cargo/bin, or PATH."
+        },
+        "tril.lsp.extraArgs": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Additional command-line arguments passed to `tril-lsp`."
+        },
+        "tril.lsp.trace.server": {
+          "type": "string",
+          "enum": ["off", "messages", "verbose"],
+          "default": "off",
+          "description": "Traces JSON-RPC communication between VSCodium / VS Code and `tril-lsp`."
+        },
+        "tril.trit.path": {
+          "type": ["string", "null"],
+          "default": null,
+          "description": "Explicit path to the `trit` CLI executable used by Run/Test/Check commands."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "compile": "esbuild src/extension.ts --bundle --outfile=out/extension.js --external:vscode --format=cjs --platform=node --sourcemap",
+    "watch": "esbuild src/extension.ts --bundle --outfile=out/extension.js --external:vscode --format=cjs --platform=node --sourcemap --watch",
+    "package": "npm run compile && vsce package --no-dependencies"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.85.0",
+    "esbuild": "^0.24.2",
+    "typescript": "^5.7.2"
+  }
+}

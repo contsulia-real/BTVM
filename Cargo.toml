@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/btvm-gpu", "crates/btvm-jit", "crates/btvm-simd", "crates/tasm", "crates/tril", "crates/trit"]
+members = [".", "crates/btvm-gpu", "crates/btvm-jit", "crates/btvm-simd", "crates/tasm", "crates/tril", "crates/tril-lsp", "crates/trit"]
 resolver = "3"
 
 [package]

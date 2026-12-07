@@ -1,0 +1,68 @@
+{
+  "main function": {
+    "prefix": "main",
+    "body": [
+      "func main() -> ${1:i27} {",
+      "\t${0:return 0}",
+      "}"
+    ],
+    "description": "Tril main entry function"
+  },
+  "function": {
+    "prefix": "func",
+    "body": [
+      "func ${1:name}(${2:x: i27}) -> ${3:i27} {",
+      "\t${0}",
+      "}"
+    ],
+    "description": "Declare a Tril function"
+  },
+  "struct": {
+    "prefix": "struct",
+    "body": [
+      "struct ${1:Name} {",
+      "\t${2:var value: i27}",
+      "}"
+    ],
+    "description": "Declare a Tril struct"
+  },
+  "enum": {
+    "prefix": "enum",
+    "body": [
+      "enum ${1:Kind} {",
+      "\t${2:First},",
+      "\t${3:Second(value: i27)}",
+      "}"
+    ],
+    "description": "Declare a Tril enum"
+  },
+  "interface": {
+    "prefix": "interface",
+    "body": [
+      "interface ${1:Name} {",
+      "\tfunc ${2:method}(self) -> ${3:unit}",
+      "}"
+    ],
+    "description": "Declare a Tril interface"
+  },
+  "match": {
+    "prefix": "match",
+    "body": [
+      "match ${1:expr} {",
+      "\t${2:_} => ${0}",
+      "}"
+    ],
+    "description": "Tril match expression/statement"
+  },
+  "unsafe asm": {
+    "prefix": "asm",
+    "body": [
+      "unsafe {",
+      "\tasm {",
+      "\t\t${0:NOP}",
+      "\t}",
+      "}"
+    ],
+    "description": "Unsafe inline BTVM TASM block"
+  }
+}
