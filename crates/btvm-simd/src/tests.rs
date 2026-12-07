@@ -85,7 +85,73 @@ fn simd_kernels_match_scalar_across_lengths_and_boundaries() {
             "tdot len={len}"
         );
         assert_eq!(sum_w27(&a_w), scalar::sum_w27_scalar(&a_w), "sum len={len}");
+
+        let mut mul_ref = vec![0i64; len];
+        let mut mul_simd = vec![0i64; len];
+        scalar::mul_w27_scalar(&mut mul_ref, &a_w, &b_w);
+        mul_w27(&mut mul_simd, &a_w, &b_w);
+        assert_eq!(mul_simd, mul_ref, "mul_w27 len={len}");
+
+        assert_eq!(
+            dot_w27(&a_w, &b_w),
+            scalar::dot_w27_scalar(&a_w, &b_w),
+            "dot_w27 len={len}"
+        );
     }
+}
+
+#[test]
+fn mul_and_dot_w27_match_exact_i128_across_extremes_and_large_chunks() {
+    let edges = [
+        0i64,
+        1,
+        -1,
+        2,
+        -2,
+        H,
+        -H,
+        H - 1,
+        -H + 1,
+        H / 2,
+        -(H / 2),
+        H / 3,
+        -(H / 3),
+        3_812_798_742_492,
+        -3_812_798_742_492,
+        2_761_445,
+        -2_761_445,
+        1_234_567_891,
+        -987_654_321,
+    ];
+    let mut a = Vec::new();
+    let mut b = Vec::new();
+    for &x in &edges {
+        for &y in &edges {
+            a.push(x);
+            b.push(y);
+        }
+    }
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    while a.len() < 2100 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let va = ((state >> 16) as i64 % M) - H;
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let vb = ((state >> 16) as i64 % M) - H;
+        a.push(va);
+        b.push(vb);
+    }
+
+    let mut mul_ref = vec![0i64; a.len()];
+    let mut mul_simd = vec![0i64; a.len()];
+    scalar::mul_w27_scalar(&mut mul_ref, &a, &b);
+    mul_w27(&mut mul_simd, &a, &b);
+    assert_eq!(mul_simd, mul_ref);
+
+    assert_eq!(dot_w27(&a, &b), scalar::dot_w27_scalar(&a, &b));
 }
 
 #[test]

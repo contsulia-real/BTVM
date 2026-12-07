@@ -358,3 +358,138 @@ pub(crate) unsafe fn sum_w27_avx2(lhs: &[i64]) -> i128 {
     }
     total
 }
+
+#[inline(always)]
+unsafe fn mul_lo64_avx2(x: __m256i, y: __m256i) -> __m256i {
+    // SAFETY: pure AVX2 register arithmetic inside `target_feature(enable = "avx2")`.
+    unsafe {
+        let p0 = _mm256_mul_epu32(x, y);
+        let p1 = _mm256_mul_epu32(x, _mm256_srli_epi64::<32>(y));
+        let p2 = _mm256_mul_epu32(_mm256_srli_epi64::<32>(x), y);
+        let hi = _mm256_slli_epi64::<32>(_mm256_add_epi64(p1, p2));
+        _mm256_add_epi64(p0, hi)
+    }
+}
+
+/// Branchless balanced-ternary `MUL.27` (`4 x i64` per iteration, zero divisions).
+///
+/// # Safety
+/// Caller must guarantee CPU supports AVX2 and all elements of `a`, `b` lie in `-H..=H`.
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn mul_w27_avx2(out: &mut [i64], a: &[i64], b: &[i64]) {
+    const BIAS_BITS: i64 = 0x4338_0000_0000_0000_u64 as i64;
+    const BIAS_F64: f64 = f64::from_bits(0x4338_0000_0000_0000);
+    let n = out.len().min(a.len()).min(b.len());
+    let vbias_i = _mm256_set1_epi64x(BIAS_BITS);
+    let vbias_f = _mm256_set1_pd(BIAS_F64);
+    let vinv_m = _mm256_set1_pd(1.0_f64 / (M as f64));
+    let vh = _mm256_set1_epi64x(H);
+    let vnh = _mm256_set1_epi64x(-H);
+    let vm = _mm256_set1_epi64x(M);
+
+    let out_ptr = out.as_mut_ptr();
+    let a_ptr = a.as_ptr();
+    let b_ptr = b.as_ptr();
+    let mut i = 0;
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`, so loading and storing 4 `i64` elements at offset `i` is in-bounds.
+        unsafe {
+            let va = _mm256_loadu_si256(a_ptr.add(i) as *const __m256i);
+            let vb = _mm256_loadu_si256(b_ptr.add(i) as *const __m256i);
+
+            let fa = _mm256_sub_pd(_mm256_castsi256_pd(_mm256_add_epi64(va, vbias_i)), vbias_f);
+            let fb = _mm256_sub_pd(_mm256_castsi256_pd(_mm256_add_epi64(vb, vbias_i)), vbias_f);
+            let qf = _mm256_mul_pd(_mm256_mul_pd(fa, fb), vinv_m);
+            let q = _mm256_sub_epi64(_mm256_castpd_si256(_mm256_add_pd(qf, vbias_f)), vbias_i);
+
+            let ab_lo = mul_lo64_avx2(va, vb);
+            let qm_lo = mul_lo64_avx2(q, vm);
+            let rem = _mm256_sub_epi64(ab_lo, qm_lo);
+
+            let gt_h = _mm256_cmpgt_epi64(rem, vh);
+            let lt_nh = _mm256_cmpgt_epi64(vnh, rem);
+            let r1 = _mm256_sub_epi64(rem, _mm256_and_si256(gt_h, vm));
+            let res = _mm256_add_epi64(r1, _mm256_and_si256(lt_nh, vm));
+            _mm256_storeu_si256(out_ptr.add(i) as *mut __m256i, res);
+        }
+        i += 4;
+    }
+    scalar::mul_w27_scalar(&mut out[i..n], &a[i..n], &b[i..n]);
+}
+
+/// Exact `DOT.27` reduction (`4 x i64` per iteration) using 3-limb 32-bit partial products.
+///
+/// # Safety
+/// Caller must guarantee CPU supports AVX2 and all elements of `lhs`, `rhs` lie in `-H..=H`.
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn dot_w27_avx2(lhs: &[i64], rhs: &[i64]) -> i128 {
+    let n = lhs.len().min(rhs.len());
+    let mut total = 0i128;
+    let zero = _mm256_setzero_si256();
+    let mask32 = _mm256_set1_epi64x(0xFFFF_FFFF);
+    let l_ptr = lhs.as_ptr();
+    let r_ptr = rhs.as_ptr();
+
+    let mut offset = 0;
+    while offset < n {
+        let end = (offset + 1024).min(n);
+        let mut acc0 = _mm256_setzero_si256();
+        let mut acc1 = _mm256_setzero_si256();
+        let mut acc2 = _mm256_setzero_si256();
+        let mut i = offset;
+        while i + 4 <= end {
+            // SAFETY: `i + 4 <= end <= n`, so loading 4 `i64` from each slice is in-bounds.
+            unsafe {
+                let va = _mm256_loadu_si256(l_ptr.add(i) as *const __m256i);
+                let vb = _mm256_loadu_si256(r_ptr.add(i) as *const __m256i);
+
+                let sign_neg = _mm256_cmpgt_epi64(zero, _mm256_xor_si256(va, vb));
+                let neg_a = _mm256_cmpgt_epi64(zero, va);
+                let neg_b = _mm256_cmpgt_epi64(zero, vb);
+                let ua = _mm256_sub_epi64(_mm256_xor_si256(va, neg_a), neg_a);
+                let ub = _mm256_sub_epi64(_mm256_xor_si256(vb, neg_b), neg_b);
+
+                let ua_hi = _mm256_srli_epi64::<32>(ua);
+                let ub_hi = _mm256_srli_epi64::<32>(ub);
+
+                let m00 = _mm256_mul_epu32(ua, ub);
+                let m01 = _mm256_mul_epu32(ua, ub_hi);
+                let m10 = _mm256_mul_epu32(ua_hi, ub);
+                let m11 = _mm256_mul_epu32(ua_hi, ub_hi);
+
+                let b0 = _mm256_and_si256(m00, mask32);
+                let b1 = _mm256_add_epi64(_mm256_add_epi64(_mm256_srli_epi64::<32>(m00), m01), m10);
+                let b2 = m11;
+
+                let s0 = _mm256_sub_epi64(_mm256_xor_si256(b0, sign_neg), sign_neg);
+                let s1 = _mm256_sub_epi64(_mm256_xor_si256(b1, sign_neg), sign_neg);
+                let s2 = _mm256_sub_epi64(_mm256_xor_si256(b2, sign_neg), sign_neg);
+
+                acc0 = _mm256_add_epi64(acc0, s0);
+                acc1 = _mm256_add_epi64(acc1, s1);
+                acc2 = _mm256_add_epi64(acc2, s2);
+            }
+            i += 4;
+        }
+        let mut l0 = [0i64; 4];
+        let mut l1 = [0i64; 4];
+        let mut l2 = [0i64; 4];
+        // SAFETY: `l0`, `l1`, `l2` each hold 32 bytes.
+        unsafe {
+            _mm256_storeu_si256(l0.as_mut_ptr() as *mut __m256i, acc0);
+            _mm256_storeu_si256(l1.as_mut_ptr() as *mut __m256i, acc1);
+            _mm256_storeu_si256(l2.as_mut_ptr() as *mut __m256i, acc2);
+        }
+        let sum0 = i128::from(l0[0] + l0[1] + l0[2] + l0[3]);
+        let sum1 = i128::from(l1[0] + l1[1] + l1[2] + l1[3]);
+        let sum2 = i128::from(l2[0] + l2[1] + l2[2] + l2[3]);
+        let mut chunk_total = sum0 + (sum1 << 32) + (sum2 << 64);
+        while i < end {
+            chunk_total += i128::from(lhs[i]) * i128::from(rhs[i]);
+            i += 1;
+        }
+        total += chunk_total;
+        offset = end;
+    }
+    total
+}

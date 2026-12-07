@@ -8,6 +8,7 @@ use super::{FLOAT_ELEMENT_CHUNK, INT_ELEMENT_CHUNK, MemoryAccess, Span, TRIT_CHU
 
 const GPU_INT_CHUNK: usize = 1 << 20;
 const GPU_TRIT_CHUNK: usize = 4 << 20;
+const GPU_FLOAT_CHUNK: usize = 65_536;
 
 pub(super) fn compare(a: i64, b: i64) -> Trit {
     a.cmp(&b) as Trit
@@ -569,9 +570,36 @@ pub(super) fn apply_float_batch(
         return;
     }
 
+    let w = format.total();
+    if matches!(opcode, FADD | FSUB | FMUL | FDIV | FSQRT)
+        && let Some(min_elems) = backend.gpu_min_elements(opcode)
+        && count as usize >= min_elems
+    {
+        let chunk_elems = (count as usize).min(GPU_FLOAT_CHUNK);
+        let mut a = vec![0; chunk_elems * w];
+        let mut b = if inputs.len() > 1 {
+            vec![0; chunk_elems * w]
+        } else {
+            Vec::new()
+        };
+        for i in (0..count).step_by(GPU_FLOAT_CHUNK) {
+            let len = (count - i).min(GPU_FLOAT_CHUNK as i64) as usize * w;
+            let output = &mut a[..len];
+            memory.read_into(inputs[0].element(i), output);
+            if let Some(input) = inputs.get(1) {
+                let rhs = &mut b[..len];
+                memory.read_into(input.element(i), rhs);
+                backend.float_binop_trits(opcode, format, output, rhs);
+            } else {
+                backend.float_unary_trits(opcode, format, output);
+            }
+            memory.write_trits(destination.element(i), output);
+        }
+        return;
+    }
+
     let mut a = [0; FLOAT_ELEMENT_CHUNK * 54];
     let mut b = [0; FLOAT_ELEMENT_CHUNK * 54];
-    let w = format.total();
     for i in (0..count).step_by(FLOAT_ELEMENT_CHUNK) {
         let len = (count - i).min(FLOAT_ELEMENT_CHUNK as i64) as usize * w;
         let (output, rhs) = (&mut a[..len], &mut b[..len]);

@@ -1,18 +1,63 @@
 //! Cross-instruction GPU VRAM resident buffer pool coherent with `BankResidency`.
 
+mod batch;
+mod interop;
+mod reduce;
+
+use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use wgpu::BufferUsages;
 
-use crate::ops::{
-    GPU_MAX_INT_ELEMS, SlotBuf, buf_entry, ensure_slot, ensure_uniform, fill_padded_i8,
-    readback_bytes,
-};
-use crate::{GpuEngine, WORKGROUP_SIZE};
+use crate::GpuEngine;
+use crate::ops::{GPU_MAX_INT_ELEMS, SlotBuf, ensure_slot, readback_bytes};
+use batch::PendingBatch;
 
-const MAX_RESIDENT_SPANS: usize = 32;
-const MAX_RESIDENT_BYTES: u64 = 128 << 20;
+pub const DEFAULT_MAX_RESIDENT_SPANS: usize = 32;
+pub const DEFAULT_MAX_RESIDENT_BYTES: u64 = 128 << 20;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResidentConfig {
+    pub max_spans: usize,
+    pub max_bytes: u64,
+    pub extra_usages: BufferUsages,
+}
+
+impl Default for ResidentConfig {
+    fn default() -> Self {
+        Self {
+            max_spans: DEFAULT_MAX_RESIDENT_SPANS,
+            max_bytes: DEFAULT_MAX_RESIDENT_BYTES,
+            extra_usages: BufferUsages::empty(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResidentLimits {
+    pub max_spans: usize,
+    pub max_bytes: u64,
+}
+
+impl Default for ResidentLimits {
+    fn default() -> Self {
+        Self {
+            max_spans: DEFAULT_MAX_RESIDENT_SPANS,
+            max_bytes: DEFAULT_MAX_RESIDENT_BYTES,
+        }
+    }
+}
+
+/// Borrowed GPU-resident buffer handle for zero-copy renderer/compute interop.
+#[derive(Clone, Debug)]
+pub struct ResidentBufferView {
+    pub buffer: wgpu::Buffer,
+    pub byte_len: u64,
+    pub count: usize,
+    pub dirty: bool,
+    pub submission: Option<wgpu::SubmissionIndex>,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum W27BinOp {
@@ -33,6 +78,8 @@ pub struct ResidentOutcome {
     pub uploaded: Vec<(i64, i64)>,
     pub flushed: Vec<(i64, i64)>,
     pub dst_dirty: (i64, i64),
+    pub resident_hit: bool,
+    pub resident_bytes: u64,
 }
 
 #[derive(Debug, Default)]
@@ -40,6 +87,8 @@ pub struct ReduceOutcome {
     pub total: i128,
     pub uploaded: Vec<(i64, i64)>,
     pub flushed: Vec<(i64, i64)>,
+    pub resident_hit: bool,
+    pub resident_bytes: u64,
 }
 
 struct ResidentSpan {
@@ -47,6 +96,7 @@ struct ResidentSpan {
     buf: wgpu::Buffer,
     bytes: u64,
     dirty: bool,
+    exported: bool,
     last_use: u64,
 }
 
@@ -54,12 +104,12 @@ struct ResidentSpan {
 struct ResidentState {
     spans: Vec<ResidentSpan>,
     free_pool: Vec<(u64, wgpu::Buffer)>,
+    pending: PendingBatch,
     total_bytes: u64,
     clock: u64,
     w_buf: Option<SlotBuf>,
     out_reduce: Option<SlotBuf>,
     staging: Option<SlotBuf>,
-    params: Option<wgpu::Buffer>,
     cpu_scratch: Vec<i64>,
     w_pack: Vec<u8>,
     read_bytes: Vec<u8>,
@@ -67,7 +117,11 @@ struct ResidentState {
 
 /// Manages GPU-resident `W27` vector spans across consecutive BTVM vector instructions.
 pub struct ResidentSession {
-    engine: &'static GpuEngine,
+    engine: Arc<GpuEngine>,
+    extra_usages: BufferUsages,
+    max_spans: AtomicUsize,
+    max_bytes: AtomicU64,
+    resident_bytes: AtomicU64,
     has_dirty: AtomicBool,
     has_any: AtomicBool,
     state: Mutex<ResidentState>,
@@ -79,13 +133,44 @@ fn spans_overlap(a_start: i64, a_len: i64, b_start: i64, b_len: i64) -> bool {
 }
 
 impl ResidentSession {
-    pub fn new(engine: &'static GpuEngine) -> Self {
+    pub fn new(engine: Arc<GpuEngine>) -> Self {
+        Self::with_config(engine, ResidentConfig::default())
+    }
+
+    pub fn with_config(engine: Arc<GpuEngine>, config: ResidentConfig) -> Self {
         Self {
             engine,
+            extra_usages: config.extra_usages,
+            max_spans: AtomicUsize::new(config.max_spans),
+            max_bytes: AtomicU64::new(config.max_bytes),
+            resident_bytes: AtomicU64::new(0),
             has_dirty: AtomicBool::new(false),
             has_any: AtomicBool::new(false),
             state: Mutex::new(ResidentState::default()),
         }
+    }
+
+    pub fn engine(&self) -> &Arc<GpuEngine> {
+        &self.engine
+    }
+
+    #[inline]
+    pub fn resident_bytes(&self) -> u64 {
+        self.resident_bytes.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn limits(&self) -> ResidentLimits {
+        ResidentLimits {
+            max_spans: self.max_spans.load(Ordering::Relaxed),
+            max_bytes: self.max_bytes.load(Ordering::Relaxed),
+        }
+    }
+
+    #[inline]
+    pub fn set_limits(&self, limits: ResidentLimits) {
+        self.max_spans.store(limits.max_spans, Ordering::Relaxed);
+        self.max_bytes.store(limits.max_bytes, Ordering::Relaxed);
     }
 
     #[inline]
@@ -112,6 +197,8 @@ impl ResidentSession {
             .store(!state.spans.is_empty(), Ordering::Release);
         self.has_dirty
             .store(state.spans.iter().any(|s| s.dirty), Ordering::Release);
+        self.resident_bytes
+            .store(state.total_bytes, Ordering::Release);
     }
 
     fn take_storage_buf(&self, state: &mut ResidentState, bytes: u64) -> wgpu::Buffer {
@@ -125,14 +212,23 @@ impl ResidentSession {
         self.engine.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("btvm_res_span"),
             size: bytes,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+            usage: BufferUsages::STORAGE
+                | BufferUsages::COPY_DST
+                | BufferUsages::COPY_SRC
+                | self.extra_usages,
             mapped_at_creation: false,
         })
     }
 
     fn recycle_buf(state: &mut ResidentState, bytes: u64, buf: wgpu::Buffer) {
-        if state.free_pool.len() < 8 {
-            state.free_pool.push((bytes, buf));
+        state
+            .pending
+            .defer_recycle(bytes, buf, &mut state.free_pool);
+    }
+
+    fn retire_span_buf(state: &mut ResidentState, span: ResidentSpan) {
+        if !span.exported {
+            Self::recycle_buf(state, span.bytes, span.buf);
         }
     }
 
@@ -145,28 +241,40 @@ impl ResidentSession {
     ) -> Result<(), String> {
         let (start, count) = state.spans[idx].key;
         let bytes = state.spans[idx].bytes;
-        let staging = ensure_slot(
+        ensure_slot(
             &self.engine.device,
             &mut state.staging,
             bytes,
             BufferUsages::MAP_READ | BufferUsages::COPY_DST,
             "btvm_res_staging",
         );
-        let mut enc = self
-            .engine
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        enc.copy_buffer_to_buffer(&state.spans[idx].buf, 0, staging, 0, bytes);
-        self.engine.queue.submit([enc.finish()]);
-        state.cpu_scratch.resize(count, 0);
+        let ResidentState {
+            spans,
+            staging,
+            pending,
+            free_pool,
+            cpu_scratch,
+            ..
+        } = state;
+        let staging_ref = &staging.as_ref().unwrap().buf;
+        let sub = pending.copy_and_submit(
+            &self.engine.device,
+            &self.engine.queue,
+            &spans[idx].buf,
+            staging_ref,
+            bytes,
+            free_pool,
+        );
+        cpu_scratch.resize(count, 0);
         readback_bytes(
             &self.engine.device,
-            staging,
+            staging_ref,
             bytes,
-            bytemuck::cast_slice_mut(&mut state.cpu_scratch[..count]),
+            bytemuck::cast_slice_mut(&mut cpu_scratch[..count]),
+            sub,
         )?;
-        write_cpu(start, &state.cpu_scratch[..count]);
-        state.spans[idx].dirty = false;
+        write_cpu(start, &cpu_scratch[..count]);
+        spans[idx].dirty = false;
         flushed.push((start, (count * 27) as i64));
         Ok(())
     }
@@ -191,7 +299,7 @@ impl ResidentSession {
                 }
                 let removed = state.spans.swap_remove(i);
                 state.total_bytes -= removed.bytes;
-                Self::recycle_buf(state, removed.bytes, removed.buf);
+                Self::retire_span_buf(state, removed);
             } else {
                 i += 1;
             }
@@ -207,9 +315,9 @@ impl ResidentSession {
         write_cpu: &mut impl FnMut(i64, &[i64]),
         flushed: &mut Vec<(i64, i64)>,
     ) -> Result<(), String> {
-        while state.spans.len() >= MAX_RESIDENT_SPANS
-            || state.total_bytes + extra_bytes > MAX_RESIDENT_BYTES
-        {
+        let max_spans = self.max_spans.load(Ordering::Relaxed);
+        let max_bytes = self.max_bytes.load(Ordering::Relaxed);
+        while state.spans.len() >= max_spans || state.total_bytes + extra_bytes > max_bytes {
             let clean_victim = state
                 .spans
                 .iter()
@@ -234,7 +342,7 @@ impl ResidentSession {
             }
             let removed = state.spans.swap_remove(idx);
             state.total_bytes -= removed.bytes;
-            Self::recycle_buf(state, removed.bytes, removed.buf);
+            Self::retire_span_buf(state, removed);
         }
         Ok(())
     }
@@ -261,6 +369,16 @@ impl ResidentSession {
                 return Ok(pos);
             }
             let bytes = state.spans[pos].bytes;
+            if state.pending.has_pending() {
+                let ResidentState {
+                    pending, free_pool, ..
+                } = &mut *state;
+                pending.submit(&self.engine.queue, free_pool);
+            }
+            if state.spans[pos].exported {
+                state.spans[pos].buf = self.take_storage_buf(state, bytes);
+                state.spans[pos].exported = false;
+            }
             state.cpu_scratch.resize(key.1, 0);
             read_cpu(key.0, &mut state.cpu_scratch[..key.1]);
             self.engine.queue.write_buffer(
@@ -288,6 +406,7 @@ impl ResidentSession {
             buf,
             bytes,
             dirty: false,
+            exported: false,
             last_use: tick,
         });
         uploaded.push((key.0, len_trits));
@@ -318,6 +437,11 @@ impl ResidentSession {
         let b_key = (b, count);
         let d_key = (dst, count);
         let protected = [a_key, b_key, d_key];
+        let had_hit = state
+            .spans
+            .iter()
+            .any(|s| s.key == a_key || s.key == b_key || s.key == d_key);
+        outcome.resident_hit = had_hit;
 
         let res = (|| -> Result<(), String> {
             self.ensure_input(
@@ -372,57 +496,42 @@ impl ResidentSession {
             };
 
             let out_buf = self.take_storage_buf(&mut state, bytes);
-            ensure_uniform(&self.engine.device, &mut state.params, 16, "btvm_params");
-            let params = state.params.as_ref().unwrap();
-            let p: [u32; 4] = [count as u32, 0, 0, 0];
-            self.engine
-                .queue
-                .write_buffer(params, 0, bytemuck::cast_slice(&p));
-
             let pipeline = match op {
                 W27BinOp::Add => &self.engine.add_w27,
                 W27BinOp::Sub => &self.engine.sub_w27,
                 W27BinOp::Mul => &self.engine.mul_w27,
             };
-            let bgl = pipeline.get_bind_group_layout(0);
-            let bg = self
-                .engine
-                .device
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: None,
-                    layout: &bgl,
-                    entries: &[
-                        buf_entry(0, &state.spans[idx_a].buf, bytes),
-                        buf_entry(1, &state.spans[idx_b].buf, bytes),
-                        buf_entry(2, &out_buf, bytes),
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: params.as_entire_binding(),
-                        },
-                    ],
-                });
-            let mut enc = self
-                .engine
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
             {
-                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: None,
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &bg, &[]);
-                pass.dispatch_workgroups((count as u32).div_ceil(WORKGROUP_SIZE), 1, 1);
+                let ResidentState {
+                    spans,
+                    pending,
+                    free_pool,
+                    ..
+                } = &mut *state;
+                pending.record_binop(
+                    &self.engine.device,
+                    &self.engine.queue,
+                    pipeline,
+                    &spans[idx_a].buf,
+                    &spans[idx_b].buf,
+                    &out_buf,
+                    bytes,
+                    count,
+                    free_pool,
+                );
             }
-            self.engine.queue.submit([enc.finish()]);
 
             state.clock += 1;
             let tick = state.clock;
             if let Some(pos) = state.spans.iter().position(|s| s.key == d_key) {
                 let old = std::mem::replace(&mut state.spans[pos].buf, out_buf);
+                let was_exported = state.spans[pos].exported;
+                state.spans[pos].exported = false;
                 state.spans[pos].dirty = true;
                 state.spans[pos].last_use = tick;
-                Self::recycle_buf(&mut state, bytes, old);
+                if !was_exported {
+                    Self::recycle_buf(&mut state, bytes, old);
+                }
             } else {
                 state.total_bytes += bytes;
                 state.spans.push(ResidentSpan {
@@ -430,6 +539,7 @@ impl ResidentSession {
                     buf: out_buf,
                     bytes,
                     dirty: true,
+                    exported: false,
                     last_use: tick,
                 });
             }
@@ -437,210 +547,8 @@ impl ResidentSession {
         })();
 
         self.sync_flags(&state);
+        outcome.resident_bytes = state.total_bytes;
         res.map(|()| outcome)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn exec_w27_reduce(
-        &self,
-        op: W27ReduceOp,
-        lhs: i64,
-        rhs: Option<i64>,
-        weights: Option<&[i8]>,
-        count: usize,
-        is_host_dirty: impl Fn(i64, i64) -> bool,
-        mut read_cpu: impl FnMut(i64, &mut [i64]),
-        mut write_cpu: impl FnMut(i64, &[i64]),
-    ) -> Result<ReduceOutcome, String> {
-        if count == 0 || count > GPU_MAX_INT_ELEMS {
-            return Err("count out of single-dispatch resident bounds".into());
-        }
-        let mut state = self.state.lock().map_err(|_| "gpu lock poisoned")?;
-        let mut uploaded = Vec::new();
-        let mut flushed = Vec::new();
-        let lhs_key = (lhs, count);
-        let rhs_key = rhs.map(|r| (r, count));
-
-        let res = (|| -> Result<i128, String> {
-            let protected: Vec<(i64, usize)> =
-                [Some(lhs_key), rhs_key].into_iter().flatten().collect();
-            self.ensure_input(
-                &mut state,
-                lhs_key,
-                &is_host_dirty,
-                &mut read_cpu,
-                &mut write_cpu,
-                &mut uploaded,
-                &mut flushed,
-                &protected,
-            )?;
-            if op == W27ReduceOp::Dot
-                && let Some(rk) = rhs_key
-                && rk != lhs_key
-            {
-                self.ensure_input(
-                    &mut state,
-                    rk,
-                    &is_host_dirty,
-                    &mut read_cpu,
-                    &mut write_cpu,
-                    &mut uploaded,
-                    &mut flushed,
-                    &protected,
-                )?;
-            }
-
-            let idx_a = state.spans.iter().position(|s| s.key == lhs_key).unwrap();
-            let groups = (count as u32).div_ceil(WORKGROUP_SIZE);
-            let in_bytes = (count * size_of::<i64>()) as u64;
-            let out_bytes = if op == W27ReduceOp::Dot {
-                (groups as usize * 16) as u64
-            } else {
-                (groups as usize * size_of::<i64>()) as u64
-            };
-
-            ensure_slot(
-                &self.engine.device,
-                &mut state.out_reduce,
-                out_bytes,
-                BufferUsages::STORAGE | BufferUsages::COPY_SRC,
-                "btvm_res_red_out",
-            );
-            ensure_slot(
-                &self.engine.device,
-                &mut state.staging,
-                out_bytes,
-                BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-                "btvm_res_staging",
-            );
-            ensure_uniform(&self.engine.device, &mut state.params, 16, "btvm_params");
-            let p: [u32; 4] = [count as u32, 0, 0, 0];
-            self.engine.queue.write_buffer(
-                state.params.as_ref().unwrap(),
-                0,
-                bytemuck::cast_slice(&p),
-            );
-
-            if op == W27ReduceOp::Tdot {
-                let wt = weights.ok_or("tdot missing weights")?;
-                fill_padded_i8(&mut state.w_pack, wt);
-                let w_bytes = state.w_pack.len() as u64;
-                ensure_slot(
-                    &self.engine.device,
-                    &mut state.w_buf,
-                    w_bytes,
-                    BufferUsages::STORAGE | BufferUsages::COPY_DST,
-                    "btvm_res_tdot_w",
-                );
-                self.engine.queue.write_buffer(
-                    &state.w_buf.as_ref().unwrap().buf,
-                    0,
-                    &state.w_pack,
-                );
-            }
-
-            let out_buf_ref = &state.out_reduce.as_ref().unwrap().buf;
-            let staging_ref = &state.staging.as_ref().unwrap().buf;
-            let params_ref = state.params.as_ref().unwrap();
-            match op {
-                W27ReduceOp::Sum => {
-                    let entries = [
-                        buf_entry(0, &state.spans[idx_a].buf, in_bytes),
-                        buf_entry(1, out_buf_ref, out_bytes),
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: params_ref.as_entire_binding(),
-                        },
-                    ];
-                    self.engine.submit_and_copy(
-                        &self.engine.sum_w27,
-                        &entries,
-                        groups,
-                        out_buf_ref,
-                        staging_ref,
-                        out_bytes,
-                    );
-                }
-                W27ReduceOp::Dot => {
-                    let rk = rhs_key.ok_or("dot missing rhs")?;
-                    let idx_b = state.spans.iter().position(|s| s.key == rk).unwrap();
-                    let entries = [
-                        buf_entry(0, &state.spans[idx_a].buf, in_bytes),
-                        buf_entry(1, &state.spans[idx_b].buf, in_bytes),
-                        buf_entry(2, out_buf_ref, out_bytes),
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: params_ref.as_entire_binding(),
-                        },
-                    ];
-                    self.engine.submit_and_copy(
-                        &self.engine.dot_w27,
-                        &entries,
-                        groups,
-                        out_buf_ref,
-                        staging_ref,
-                        out_bytes,
-                    );
-                }
-                W27ReduceOp::Tdot => {
-                    let w_bytes = state.w_pack.len() as u64;
-                    let w_buf_ref = &state.w_buf.as_ref().unwrap().buf;
-                    let entries = [
-                        buf_entry(0, &state.spans[idx_a].buf, in_bytes),
-                        buf_entry(1, w_buf_ref, w_bytes),
-                        buf_entry(2, out_buf_ref, out_bytes),
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: params_ref.as_entire_binding(),
-                        },
-                    ];
-                    self.engine.submit_and_copy(
-                        &self.engine.tdot_w27,
-                        &entries,
-                        groups,
-                        out_buf_ref,
-                        staging_ref,
-                        out_bytes,
-                    );
-                }
-            }
-
-            state.read_bytes.resize(out_bytes as usize, 0);
-            let ResidentState {
-                staging,
-                read_bytes,
-                ..
-            } = &mut *state;
-            readback_bytes(
-                &self.engine.device,
-                &staging.as_ref().unwrap().buf,
-                out_bytes,
-                read_bytes,
-            )?;
-            if op == W27ReduceOp::Dot {
-                let words: &[[u32; 4]] = bytemuck::cast_slice(&state.read_bytes);
-                Ok(words
-                    .iter()
-                    .map(|&[w0, w1, w2, w3]| {
-                        let raw = u128::from(w0)
-                            | (u128::from(w1) << 32)
-                            | (u128::from(w2) << 64)
-                            | (u128::from(w3) << 96);
-                        raw as i128
-                    })
-                    .sum())
-            } else {
-                let partials: &[i64] = bytemuck::cast_slice(&state.read_bytes);
-                Ok(partials.iter().copied().map(i128::from).sum())
-            }
-        })();
-
-        self.sync_flags(&state);
-        res.map(|total| ReduceOutcome {
-            total,
-            uploaded,
-            flushed,
-        })
     }
 
     pub fn flush_overlapping_trits(
@@ -664,7 +572,7 @@ impl ResidentSession {
                     }
                     let removed = state.spans.swap_remove(i);
                     state.total_bytes -= removed.bytes;
-                    Self::recycle_buf(&mut state, removed.bytes, removed.buf);
+                    Self::retire_span_buf(&mut state, removed);
                 } else {
                     i += 1;
                 }
@@ -713,7 +621,13 @@ impl ResidentSession {
             }
             for s in std::mem::take(&mut state.spans) {
                 state.total_bytes -= s.bytes;
-                Self::recycle_buf(&mut state, s.bytes, s.buf);
+                Self::retire_span_buf(&mut state, s);
+            }
+            if state.pending.has_pending() {
+                let ResidentState {
+                    pending, free_pool, ..
+                } = &mut *state;
+                pending.submit(&self.engine.queue, free_pool);
             }
             Ok(())
         })();

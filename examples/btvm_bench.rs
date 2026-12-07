@@ -824,6 +824,59 @@ fn gpu_offload_bench(gpu_active: bool) {
         millis(gpu_chain_dur),
         cpu_chain_dur.as_secs_f64() / gpu_chain_dur.as_secs_f64(),
     );
+
+    // GPU BTF Float54 offload benchmark (65,536 elems x 2 rounds of FADD.54 + FMUL.54 + FSQRT.54).
+    const FN: usize = 65_536;
+    const FTRITS: usize = FN * 54;
+    let f_body = format!(
+        "    FADD.54 [fout], [fa], [fb], {FN}\n    FMUL.54 [fout], [fout], [fb], {FN}\n    FSQRT.54 [fout], [fout], {FN}\n"
+    )
+    .repeat(2);
+    let f_prog = assemble(&format!(
+        ".entry 0\n.segment code, 0, rx\n{f_body}    HALT\n.segment data, {DATA}, rw\n\
+         fa: .reserve {FTRITS}\nfb: .reserve {FTRITS}\nfout: .reserve {FTRITS}\n"
+    ));
+    let init_float = |vm: &mut Vm| {
+        let mem = vm.memory_mut();
+        let mut buf = [0 as Trit; 54];
+        for i in 0..FN as i64 {
+            let va = btf::fdiv(
+                btf::itof((i % 10_000) + 100, Float54),
+                btf::itof(17, Float54),
+                Float54,
+            );
+            let vb = btf::fdiv(
+                btf::itof((i % 97) + 3, Float54),
+                btf::itof(5, Float54),
+                Float54,
+            );
+            Float54.encode_into(va, &mut buf);
+            mem.write_trits((DATA + i * 54).into(), &buf).unwrap();
+            Float54.encode_into(vb, &mut buf);
+            mem.write_trits((DATA + FTRITS as i64 + i * 54).into(), &buf)
+                .unwrap();
+        }
+    };
+    let mut cpu_float = Vm::load(&f_prog).unwrap();
+    cpu_float.set_backend_config(BackendConfig::from_policy(BackendPolicy::Simd));
+    init_float(&mut cpu_float);
+    let cpu_float_dur = timed_run(&mut cpu_float);
+
+    let mut gpu_float = Vm::load(&f_prog).unwrap();
+    gpu_float.set_backend_config(BackendConfig::from_policy(BackendPolicy::Gpu));
+    init_float(&mut gpu_float);
+    let gpu_float_dur = timed_run(&mut gpu_float);
+
+    assert_eq!(
+        cpu_float.inspect_memory(DATA.into(), 3 * FTRITS).unwrap(),
+        gpu_float.inspect_memory(DATA.into(), 3 * FTRITS).unwrap(),
+    );
+    println!(
+        "GPU BTF Float54 offload (2x [FADD+FMUL+FSQRT] {FN} elems): CPU {:.3} ms vs GPU {:.3} ms ({:.2}x speedup)",
+        millis(cpu_float_dur),
+        millis(gpu_float_dur),
+        cpu_float_dur.as_secs_f64() / gpu_float_dur.as_secs_f64(),
+    );
 }
 
 fn main() {

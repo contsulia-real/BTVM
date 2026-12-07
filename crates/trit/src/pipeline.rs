@@ -38,6 +38,10 @@ pub enum TargetSelector {
 #[derive(Clone, Debug, Default)]
 pub struct RunOptions {
     pub schedule: Option<String>,
+    pub backend: Option<String>,
+    pub no_simd: bool,
+    pub no_jit: bool,
+    pub no_gpu: bool,
     pub profile: bool,
     pub trace: bool,
     pub trace_limit: Option<usize>,
@@ -246,6 +250,19 @@ fn append_run_flags(args: &mut Vec<OsString>, artifact: &BuiltArtifact, opts: &R
     if let Some(ref sched) = opts.schedule {
         args.push(OsString::from("--schedule"));
         args.push(OsString::from(sched));
+    }
+    if let Some(ref backend) = opts.backend {
+        args.push(OsString::from("--backend"));
+        args.push(OsString::from(backend));
+    }
+    if opts.no_simd {
+        args.push(OsString::from("--no-simd"));
+    }
+    if opts.no_jit {
+        args.push(OsString::from("--no-jit"));
+    }
+    if opts.no_gpu {
+        args.push(OsString::from("--no-gpu"));
     }
     if opts.profile {
         args.push(OsString::from("--profile"));

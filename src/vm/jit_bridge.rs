@@ -1,27 +1,24 @@
 //! Safe bridge connecting `Vm` / `BlockCache` to `btvm_jit::JitEngine`.
 
-use std::collections::{HashSet, VecDeque};
+mod region;
 
-use btvm_jit::ir::{
-    JitAddr, JitBinOp, JitBlock, JitExitKind, JitFloatOpCode, JitHost, JitOp, JitOpKind, JitRegion,
-    JitRelOp, JitTier, JitTritOp, JitUnOp, JitWidth,
-};
-use btvm_jit::{JitEngine, is_supported};
+use btvm_jit::JitEngine;
+use btvm_jit::ir::{JitExitKind, JitFloatOpCode, JitHost, JitTier};
+use btvm_jit::is_supported;
 
 use crate::btf::{self, FloatFormat};
 use crate::core::{Trit, Width};
-use crate::isa::Opcode;
 use crate::memory::Memory;
-use crate::tcim::{BlockCache, FastAddr, FastOp, FastOpKind};
+use crate::tcim::BlockCache;
 
 use super::fast::FastExit;
 use super::region_cache::{RegionCache, disjoint_or_same, ranges_overlap, read_float, write_float};
 use super::{Controller, ExecState};
+use region::build_jit_region;
 
 const HIT_TABLE_SIZE: usize = 256;
-const MAX_REGION_BLOCKS: usize = 12;
-const MAX_REGION_OPS: usize = 96;
 const JIT_STEP_BUDGET: u64 = 1_000_000;
+const MAX_JIT_CHAIN: usize = 64;
 
 #[inline]
 fn hit_index(pc: i64) -> usize {
@@ -34,6 +31,7 @@ struct HitSlot {
     epoch: u64,
     count: u32,
     failed: bool,
+    from_call: bool,
 }
 
 pub(super) struct VmJitState {
@@ -59,12 +57,12 @@ impl VmJitState {
 
     #[inline]
     pub(super) fn tier1_threshold(&self) -> u32 {
-        self.threshold
+        self.threshold.max(1)
     }
 
     #[inline]
     pub(super) fn tier2_threshold(&self) -> u32 {
-        self.threshold.saturating_mul(4)
+        self.threshold.saturating_mul(4).max(1)
     }
 
     pub(super) fn reconfigure(&mut self, enabled: bool, threshold: u32, max_regions: usize) {
@@ -81,7 +79,7 @@ impl VmJitState {
     }
 
     #[inline]
-    pub(super) fn record_loop_backedge(&mut self, pc: i64, epoch: u64, delta: u32) {
+    pub(super) fn record_hot_target(&mut self, pc: i64, epoch: u64, delta: u32, from_call: bool) {
         let idx = hit_index(pc);
         let slot = &mut self.hits[idx];
         if slot.pc != pc || slot.epoch != epoch {
@@ -90,13 +88,20 @@ impl VmJitState {
                 epoch,
                 count: delta,
                 failed: false,
+                from_call,
             };
         } else {
             slot.count = slot.count.saturating_add(delta);
+            slot.from_call |= from_call;
         }
         if !slot.failed && slot.count >= self.tier1_threshold() {
             self.any_hot = true;
         }
+    }
+
+    #[inline]
+    pub(super) fn record_loop_backedge(&mut self, pc: i64, epoch: u64, delta: u32) {
+        self.record_hot_target(pc, epoch, delta, false);
     }
 
     #[inline]
@@ -107,6 +112,7 @@ impl VmJitState {
             epoch,
             count: 0,
             failed: true,
+            from_call: false,
         };
     }
 }
@@ -322,334 +328,6 @@ impl JitHost for VmJitHost<'_> {
     }
 }
 
-fn cvt_addr(a: FastAddr) -> JitAddr {
-    match a {
-        FastAddr::Abs(v) => JitAddr::Abs(v),
-        FastAddr::Fp(v) => JitAddr::Fp(v),
-        FastAddr::IndAbs(v) => JitAddr::IndAbs(v),
-        FastAddr::IndFp(v) => JitAddr::IndFp(v),
-    }
-}
-
-fn cvt_width(w: Width) -> JitWidth {
-    match w {
-        Width::W1 => JitWidth::W1,
-        Width::W3 => JitWidth::W3,
-        Width::W9 => JitWidth::W9,
-        Width::W27 => JitWidth::W27,
-    }
-}
-
-fn cvt_fmt(f: FloatFormat) -> u8 {
-    match f {
-        FloatFormat::Float27 => 0,
-        FloatFormat::Float54 => 1,
-    }
-}
-
-fn cvt_op(op: FastOp) -> JitOp {
-    let kind = match op.kind {
-        FastOpKind::IntBin1 {
-            op,
-            width,
-            dst,
-            a,
-            b,
-        } => JitOpKind::IntBin1 {
-            op: match op {
-                Opcode::ADD => JitBinOp::Add,
-                Opcode::SUB => JitBinOp::Sub,
-                Opcode::MUL => JitBinOp::Mul,
-                Opcode::DIV => JitBinOp::Div,
-                Opcode::REM => JitBinOp::Rem,
-                _ => unreachable!(),
-            },
-            width: cvt_width(width),
-            dst: cvt_addr(dst),
-            a: cvt_addr(a),
-            b: cvt_addr(b),
-        },
-        FastOpKind::IntUn1 { op, width, dst, a } => JitOpKind::IntUn1 {
-            op: match op {
-                Opcode::NEG => JitUnOp::Neg,
-                Opcode::ABS => JitUnOp::Abs,
-                Opcode::SIGN => JitUnOp::Sign,
-                _ => unreachable!(),
-            },
-            width: cvt_width(width),
-            dst: cvt_addr(dst),
-            a: cvt_addr(a),
-        },
-        FastOpKind::Rel1 {
-            op,
-            width,
-            dst,
-            a,
-            b,
-        } => JitOpKind::Rel1 {
-            op: match op {
-                Opcode::CMP => JitRelOp::Cmp,
-                Opcode::EQ => JitRelOp::Eq,
-                _ => unreachable!(),
-            },
-            width: cvt_width(width),
-            dst: cvt_addr(dst),
-            a: cvt_addr(a),
-            b: cvt_addr(b),
-        },
-        FastOpKind::Fill1 { width, dst, imm } => JitOpKind::Fill1 {
-            width: cvt_width(width),
-            dst: cvt_addr(dst),
-            imm,
-        },
-        FastOpKind::CopySmall { dst, src, len } => JitOpKind::CopySmall {
-            dst: cvt_addr(dst),
-            src: cvt_addr(src),
-            len,
-        },
-        FastOpKind::Not1 { dst, src } => JitOpKind::Not1 {
-            dst: cvt_addr(dst),
-            src: cvt_addr(src),
-        },
-        FastOpKind::TritBin1 { op, dst, a, b } => JitOpKind::TritBin1 {
-            op: match op {
-                Opcode::AND => JitTritOp::And,
-                Opcode::OR => JitTritOp::Or,
-                Opcode::XOR => JitTritOp::Xor,
-                _ => unreachable!(),
-            },
-            dst: cvt_addr(dst),
-            a: cvt_addr(a),
-            b: cvt_addr(b),
-        },
-        FastOpKind::FloatBin1 { op, fmt, dst, a, b } => JitOpKind::FloatOp {
-            op: match op {
-                Opcode::FADD => JitFloatOpCode::Fadd,
-                Opcode::FSUB => JitFloatOpCode::Fsub,
-                Opcode::FMUL => JitFloatOpCode::Fmul,
-                Opcode::FDIV => JitFloatOpCode::Fdiv,
-                _ => unreachable!(),
-            },
-            fmt_a: cvt_fmt(fmt),
-            fmt_b: cvt_fmt(fmt),
-            dst: cvt_addr(dst),
-            a: cvt_addr(a),
-            b: Some(cvt_addr(b)),
-        },
-        FastOpKind::FloatUn1 { op, fmt, dst, a } => JitOpKind::FloatOp {
-            op: match op {
-                Opcode::FNEG => JitFloatOpCode::Fneg,
-                Opcode::FABS => JitFloatOpCode::Fabs,
-                Opcode::FSQRT => JitFloatOpCode::Fsqrt,
-                _ => unreachable!(),
-            },
-            fmt_a: cvt_fmt(fmt),
-            fmt_b: cvt_fmt(fmt),
-            dst: cvt_addr(dst),
-            a: cvt_addr(a),
-            b: None,
-        },
-        FastOpKind::Fcmp1 {
-            fmt,
-            rel,
-            ord,
-            a,
-            b,
-        } => JitOpKind::Fcmp1 {
-            fmt: cvt_fmt(fmt),
-            rel: cvt_addr(rel),
-            ord: cvt_addr(ord),
-            a: cvt_addr(a),
-            b: cvt_addr(b),
-        },
-        FastOpKind::Itof1 { fmt, dst, src } => JitOpKind::FloatOp {
-            op: JitFloatOpCode::Itof,
-            fmt_a: cvt_fmt(fmt),
-            fmt_b: cvt_fmt(fmt),
-            dst: cvt_addr(dst),
-            a: cvt_addr(src),
-            b: None,
-        },
-        FastOpKind::Ftoi1 { fmt, dst, src } => JitOpKind::FloatOp {
-            op: JitFloatOpCode::Ftoi,
-            fmt_a: cvt_fmt(fmt),
-            fmt_b: cvt_fmt(fmt),
-            dst: cvt_addr(dst),
-            a: cvt_addr(src),
-            b: None,
-        },
-        FastOpKind::Fcvt1 { from, to, dst, src } => JitOpKind::FloatOp {
-            op: JitFloatOpCode::Fcvt,
-            fmt_a: cvt_fmt(from),
-            fmt_b: cvt_fmt(to),
-            dst: cvt_addr(dst),
-            a: cvt_addr(src),
-            b: None,
-        },
-        FastOpKind::Fclass1 { fmt, dst, src } => JitOpKind::FloatOp {
-            op: JitFloatOpCode::Fclass,
-            fmt_a: cvt_fmt(fmt),
-            fmt_b: cvt_fmt(fmt),
-            dst: cvt_addr(dst),
-            a: cvt_addr(src),
-            b: None,
-        },
-        FastOpKind::GetFp { dst } => JitOpKind::GetFp { dst: cvt_addr(dst) },
-        FastOpKind::Jmp { target } => JitOpKind::Jmp {
-            target: cvt_addr(target),
-        },
-        FastOpKind::Br3 { cond, targets } => JitOpKind::Br3 {
-            cond: cvt_addr(cond),
-            targets: targets.map(cvt_addr),
-        },
-        FastOpKind::Brs {
-            width,
-            cond,
-            targets,
-        } => JitOpKind::Brs {
-            width: cvt_width(width),
-            cond: cvt_addr(cond),
-            targets: targets.map(cvt_addr),
-        },
-        FastOpKind::BrCmp {
-            width,
-            a,
-            b,
-            targets,
-        } => JitOpKind::BrCmp {
-            width: cvt_width(width),
-            a: cvt_addr(a),
-            b: cvt_addr(b),
-            targets: targets.map(cvt_addr),
-        },
-        FastOpKind::Nop => JitOpKind::Nop,
-        FastOpKind::Halt => JitOpKind::Halt,
-        FastOpKind::SetFp { frame } => JitOpKind::SetFp {
-            frame: cvt_addr(frame),
-        },
-        FastOpKind::Jal { dst, target } => JitOpKind::Jal {
-            dst: cvt_addr(dst),
-            target: cvt_addr(target),
-        },
-        FastOpKind::Fallback => JitOpKind::Fallback,
-    };
-    JitOp {
-        pc: op.pc,
-        next_pc: op.next_pc,
-        kind,
-    }
-}
-
-fn region_has_backedge(blocks: &[JitBlock]) -> bool {
-    let has_back = |target_pc: i64, bb_idx: usize| -> bool {
-        blocks
-            .iter()
-            .position(|b| b.entry_pc == target_pc)
-            .is_some_and(|target_idx| target_idx <= bb_idx)
-    };
-    for (bb_idx, blk) in blocks.iter().enumerate() {
-        let Some(last) = blk.ops.last() else {
-            continue;
-        };
-        match last.kind {
-            JitOpKind::Jmp {
-                target: JitAddr::Abs(t),
-            } => {
-                if has_back(t, bb_idx) {
-                    return true;
-                }
-            }
-            JitOpKind::Br3 { targets, .. }
-            | JitOpKind::Brs { targets, .. }
-            | JitOpKind::BrCmp { targets, .. } => {
-                for t in targets {
-                    if let JitAddr::Abs(tpc) = t
-                        && has_back(tpc, bb_idx)
-                    {
-                        return true;
-                    }
-                }
-            }
-            JitOpKind::Halt
-            | JitOpKind::Fallback
-            | JitOpKind::SetFp { .. }
-            | JitOpKind::Jal { .. } => {}
-            _ => {
-                if has_back(last.next_pc, bb_idx) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn build_jit_region(
-    entry_pc: i64,
-    memory: &mut Memory,
-    block_cache: &mut BlockCache,
-) -> Option<JitRegion> {
-    let epoch = memory.code_epoch();
-    let mut visited = HashSet::new();
-    let mut queue = VecDeque::new();
-    let mut blocks = Vec::new();
-    let mut total_ops = 0usize;
-
-    visited.insert(entry_pc);
-    queue.push_back(entry_pc);
-
-    while let Some(bpc) = queue.pop_front() {
-        if blocks.len() >= MAX_REGION_BLOCKS || total_ops >= MAX_REGION_OPS {
-            break;
-        }
-        let Some(blk) = block_cache.get_or_compile(bpc, memory) else {
-            continue;
-        };
-        let ops: Vec<JitOp> = blk.ops.iter().copied().map(cvt_op).collect();
-        if ops.is_empty() {
-            continue;
-        }
-        total_ops += ops.len();
-        let last_kind = ops.last().unwrap().kind;
-        let last_next = ops.last().unwrap().next_pc;
-
-        let mut enqueue = |target_pc: i64| {
-            if visited.len() < MAX_REGION_BLOCKS && visited.insert(target_pc) {
-                queue.push_back(target_pc);
-            }
-        };
-        match last_kind {
-            JitOpKind::Jmp {
-                target: JitAddr::Abs(t),
-            } => enqueue(t),
-            JitOpKind::Br3 { targets, .. }
-            | JitOpKind::Brs { targets, .. }
-            | JitOpKind::BrCmp { targets, .. } => {
-                for t in targets {
-                    if let JitAddr::Abs(tpc) = t {
-                        enqueue(tpc);
-                    }
-                }
-            }
-            JitOpKind::Halt
-            | JitOpKind::Fallback
-            | JitOpKind::SetFp { .. }
-            | JitOpKind::Jal { .. } => {}
-            _ => enqueue(last_next),
-        }
-        blocks.push(JitBlock { entry_pc: bpc, ops });
-    }
-
-    if blocks.is_empty() || total_ops == 0 || !region_has_backedge(&blocks) {
-        return None;
-    }
-    Some(JitRegion {
-        entry_pc,
-        epoch,
-        blocks,
-    })
-}
-
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_run_jit(
@@ -666,99 +344,123 @@ pub(super) fn try_run_jit(
     if !jit_state.enabled || !jit_state.any_hot || mem.has_writable_exec() {
         return None;
     }
-    let entry_pc = *pc;
     let epoch = mem.code_epoch();
-    let idx = hit_index(entry_pc);
-    let slot = jit_state.hits[idx];
-    if slot.pc == entry_pc && slot.epoch == epoch && slot.failed {
-        return None;
-    }
-    let tier = jit_state
-        .engine
-        .as_ref()
-        .and_then(|e| e.compiled_tier(entry_pc, epoch));
     let tier1_threshold = jit_state.tier1_threshold();
     let tier2_threshold = jit_state.tier2_threshold();
-    let needs_compile = match tier {
-        Some(JitTier::Optimized) => None,
-        Some(JitTier::Baseline) => {
-            (slot.pc == entry_pc && slot.epoch == epoch && slot.count >= tier2_threshold)
-                .then_some(JitTier::Optimized)
+
+    for chain_iter in 0..MAX_JIT_CHAIN {
+        let entry_pc = *pc;
+        let idx = hit_index(entry_pc);
+        let slot = jit_state.hits[idx];
+        if slot.pc == entry_pc && slot.epoch == epoch && slot.failed {
+            return None;
         }
-        None => {
-            if slot.pc != entry_pc || slot.epoch != epoch || slot.count < tier1_threshold {
-                return None;
+        let tier = jit_state
+            .engine
+            .as_ref()
+            .and_then(|e| e.compiled_tier(entry_pc, epoch));
+        let needs_compile = match tier {
+            Some(JitTier::Optimized) => None,
+            Some(JitTier::Baseline) => {
+                (slot.pc == entry_pc && slot.epoch == epoch && slot.count >= tier2_threshold)
+                    .then_some(JitTier::Optimized)
             }
-            Some(if slot.count >= tier2_threshold {
-                JitTier::Optimized
-            } else {
-                JitTier::Baseline
-            })
-        }
-    };
-    if let Some(target_tier) = needs_compile {
-        if jit_state.engine.is_none() {
-            match JitEngine::try_new_with_limit(jit_state.max_regions) {
-                Ok(eng) => jit_state.engine = Some(eng),
-                Err(_) => {
-                    jit_state.enabled = false;
+            None => {
+                if chain_iter > 0
+                    || slot.pc != entry_pc
+                    || slot.epoch != epoch
+                    || slot.count < tier1_threshold
+                {
                     return None;
                 }
+                Some(if slot.count >= tier2_threshold {
+                    JitTier::Optimized
+                } else {
+                    JitTier::Baseline
+                })
             }
-        }
-        if let Some(region) = build_jit_region(entry_pc, mem, block_cache) {
-            if jit_state
-                .engine
-                .as_mut()
-                .unwrap()
-                .compile_with_tier(&region, target_tier)
-                .is_err()
-                && tier.is_none()
-            {
+        };
+        if let Some(target_tier) = needs_compile {
+            if jit_state.engine.is_none() {
+                match JitEngine::try_new_with_limit(jit_state.max_regions) {
+                    Ok(eng) => jit_state.engine = Some(eng),
+                    Err(_) => {
+                        jit_state.enabled = false;
+                        return None;
+                    }
+                }
+            }
+            let allow_acyclic = slot.pc == entry_pc
+                && slot.epoch == epoch
+                && slot.from_call
+                && slot.count >= tier2_threshold;
+            if let Some(region) = build_jit_region(entry_pc, mem, block_cache, allow_acyclic) {
+                if jit_state
+                    .engine
+                    .as_mut()
+                    .unwrap()
+                    .compile_with_tier(&region, target_tier)
+                    .is_err()
+                    && tier.is_none()
+                {
+                    jit_state.mark_failed(entry_pc, epoch);
+                    return None;
+                }
+            } else if tier.is_none() {
                 jit_state.mark_failed(entry_pc, epoch);
                 return None;
             }
-        } else if tier.is_none() {
+        }
+
+        let mut host = VmJitHost {
+            mem,
+            cache: reg_cache,
+        };
+        let engine = jit_state.engine.as_ref().unwrap();
+        let active_tier = engine
+            .compiled_tier(entry_pc, epoch)
+            .unwrap_or(JitTier::Baseline);
+        let step_budget = if active_tier == JitTier::Baseline {
+            u64::from(tier2_threshold).clamp(64, 32_768)
+        } else {
+            JIT_STEP_BUDGET
+        };
+        let res = engine.execute(entry_pc, epoch, *fp, step_budget, &mut host)?;
+        if res.kind == JitExitKind::Fallback && res.steps == 0 && res.exit_pc == entry_pc {
             jit_state.mark_failed(entry_pc, epoch);
             return None;
         }
-    }
-
-    let mut host = VmJitHost {
-        mem,
-        cache: reg_cache,
-    };
-    let engine = jit_state.engine.as_ref().unwrap();
-    let active_tier = engine
-        .compiled_tier(entry_pc, epoch)
-        .unwrap_or(JitTier::Baseline);
-    let step_budget = if active_tier == JitTier::Baseline {
-        u64::from(tier2_threshold).clamp(64, 32_768)
-    } else {
-        JIT_STEP_BUDGET
-    };
-    let res = engine.execute(entry_pc, epoch, *fp, step_budget, &mut host)?;
-    if res.kind == JitExitKind::Fallback && res.steps == 0 && res.exit_pc == entry_pc {
-        jit_state.mark_failed(entry_pc, epoch);
-        return None;
-    }
-    if active_tier == JitTier::Baseline && res.steps > 0 {
-        let hit = &mut jit_state.hits[idx];
-        if hit.pc == entry_pc && hit.epoch == epoch {
-            hit.count = hit
-                .count
-                .saturating_add(res.steps.min(u32::MAX as u64) as u32);
+        if active_tier == JitTier::Baseline && res.steps > 0 {
+            let hit = &mut jit_state.hits[idx];
+            if hit.pc == entry_pc && hit.epoch == epoch {
+                hit.count = hit
+                    .count
+                    .saturating_add(res.steps.min(u32::MAX as u64) as u32);
+            }
         }
-    }
-    *steps += res.steps;
-    *fp = res.fp;
-    *pc = res.exit_pc;
-    if res.kind == JitExitKind::Halt {
-        controllers[0].pc = res.exit_pc;
-        controllers[0].fp = res.fp;
-        controllers[0].exec = ExecState::Halted;
-        *executed_steps = *steps;
-        return Some(FastExit::Done);
+        *steps += res.steps;
+        *fp = res.fp;
+        *pc = res.exit_pc;
+        match res.kind {
+            JitExitKind::Halt => {
+                controllers[0].pc = res.exit_pc;
+                controllers[0].fp = res.fp;
+                controllers[0].exec = ExecState::Halted;
+                *executed_steps = *steps;
+                return Some(FastExit::Done);
+            }
+            JitExitKind::Branch => {
+                if jit_state
+                    .engine
+                    .as_ref()
+                    .is_some_and(|e| e.has_compiled(*pc, epoch))
+                {
+                    continue;
+                }
+                return None;
+            }
+            JitExitKind::Fallback | JitExitKind::StepBudget => return None,
+        }
     }
     None
 }

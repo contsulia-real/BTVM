@@ -42,6 +42,13 @@ pub(crate) struct SlotPlan {
 impl SlotPlan {
     pub fn analyze(region: &JitRegion) -> Self {
         let mut plan = Self::default();
+        let block_entries: BTreeSet<i64> = region.blocks.iter().map(|b| b.entry_pc).collect();
+        let has_in_region_set_fp = region.blocks.iter().any(|bb| {
+            bb.ops.iter().enumerate().any(|(idx, op)| {
+                matches!(op.kind, JitOpKind::SetFp { .. })
+                    && (idx + 1 < bb.ops.len() || block_entries.contains(&op.next_pc))
+            })
+        });
         let mut accesses: Vec<(SlotKey, i64, bool, bool)> = Vec::new();
         let mut count_uses: BTreeMap<SlotKey, usize> = BTreeMap::new();
 
@@ -216,10 +223,11 @@ impl SlotPlan {
             }
         }
 
-        // Poison any slot involved in non-W27 accesses or partial overlap within the same base.
+        // Poison any slot involved in non-W27 accesses, partial overlap, or `Fp` slots when an in-region `SetFp` exists.
         let mut poisoned: BTreeSet<SlotKey> = BTreeSet::new();
         for (i, &(ki, wi, _, _)) in accesses.iter().enumerate() {
-            if wi != JitWidth::W27.trits() {
+            if wi != JitWidth::W27.trits() || (has_in_region_set_fp && matches!(ki, SlotKey::Fp(_)))
+            {
                 poisoned.insert(ki);
             }
             for &(kj, wj, _, _) in accesses.iter().skip(i + 1) {

@@ -9,10 +9,15 @@ use crate::memory::Memory;
 
 #[cfg(any(feature = "simd", feature = "gpu"))]
 mod accel;
+mod budget;
 #[cfg(feature = "gpu")]
 pub use accel::GpuBackend;
 #[cfg(feature = "simd")]
 pub use accel::SimdBackend;
+pub use budget::{
+    DEFAULT_GPU_MAX_RESIDENT_SPANS, DEFAULT_GPU_VRAM_BUDGET_BYTES, GpuBudget, GpuLoadMode,
+    GpuStatsSnapshot,
+};
 
 pub type LogicTable = [[u8; 243]; 243];
 
@@ -43,6 +48,8 @@ pub struct BackendConfig {
     pub jit_threshold: u32,
     pub jit_max_regions: usize,
     pub gpu_min_elements: usize,
+    pub gpu_vram_budget_bytes: u64,
+    pub gpu_max_resident_spans: usize,
 }
 
 impl Default for BackendConfig {
@@ -65,6 +72,8 @@ impl BackendConfig {
             jit_threshold: Self::DEFAULT_JIT_THRESHOLD,
             jit_max_regions: Self::DEFAULT_JIT_MAX_REGIONS,
             gpu_min_elements: Self::DEFAULT_GPU_MIN_ELEMENTS,
+            gpu_vram_budget_bytes: DEFAULT_GPU_VRAM_BUDGET_BYTES,
+            gpu_max_resident_spans: DEFAULT_GPU_MAX_RESIDENT_SPANS,
         }
     }
 
@@ -77,6 +86,8 @@ impl BackendConfig {
             jit_threshold: Self::DEFAULT_JIT_THRESHOLD,
             jit_max_regions: Self::DEFAULT_JIT_MAX_REGIONS,
             gpu_min_elements: Self::DEFAULT_GPU_MIN_ELEMENTS,
+            gpu_vram_budget_bytes: DEFAULT_GPU_VRAM_BUDGET_BYTES,
+            gpu_max_resident_spans: DEFAULT_GPU_MAX_RESIDENT_SPANS,
         }
     }
 
@@ -92,6 +103,8 @@ impl BackendConfig {
                 jit_threshold: Self::DEFAULT_JIT_THRESHOLD,
                 jit_max_regions: Self::DEFAULT_JIT_MAX_REGIONS,
                 gpu_min_elements: Self::DEFAULT_GPU_MIN_ELEMENTS,
+                gpu_vram_budget_bytes: DEFAULT_GPU_VRAM_BUDGET_BYTES,
+                gpu_max_resident_spans: DEFAULT_GPU_MAX_RESIDENT_SPANS,
             },
             BackendPolicy::Jit => Self {
                 policy,
@@ -101,6 +114,8 @@ impl BackendConfig {
                 jit_threshold: Self::DEFAULT_JIT_THRESHOLD,
                 jit_max_regions: Self::DEFAULT_JIT_MAX_REGIONS,
                 gpu_min_elements: Self::DEFAULT_GPU_MIN_ELEMENTS,
+                gpu_vram_budget_bytes: DEFAULT_GPU_VRAM_BUDGET_BYTES,
+                gpu_max_resident_spans: DEFAULT_GPU_MAX_RESIDENT_SPANS,
             },
             BackendPolicy::Gpu => Self {
                 policy,
@@ -110,6 +125,8 @@ impl BackendConfig {
                 jit_threshold: Self::DEFAULT_JIT_THRESHOLD,
                 jit_max_regions: Self::DEFAULT_JIT_MAX_REGIONS,
                 gpu_min_elements: Self::DEFAULT_GPU_MIN_ELEMENTS,
+                gpu_vram_budget_bytes: DEFAULT_GPU_VRAM_BUDGET_BYTES,
+                gpu_max_resident_spans: DEFAULT_GPU_MAX_RESIDENT_SPANS,
             },
         }
     }
@@ -205,9 +222,21 @@ pub(crate) fn logic_table(opcode: Opcode) -> &'static LogicTable {
 pub trait VectorBackend: Send + Sync {
     fn name(&self) -> &'static str;
 
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
+
     fn gpu_min_elements(&self, _op: Opcode) -> Option<usize> {
         None
     }
+
+    fn gpu_budget(&self) -> Option<Arc<GpuBudget>> {
+        None
+    }
+
+    fn flush_gpu_commands(&self) {}
+
+    fn trim_gpu_vram(&self, _memory: &Memory, _target_bytes: u64) {}
 
     fn has_dirty_device_state(&self) -> bool {
         false
@@ -446,15 +475,16 @@ pub fn build_vector_backend(config: BackendConfig) -> Arc<dyn VectorBackend> {
     let cpu: Arc<dyn VectorBackend> = Arc::new(ScalarBackend);
 
     #[cfg(feature = "gpu")]
-    if config.enable_gpu
-        && let Some(engine) = btvm_gpu::try_global()
-    {
-        return Arc::new(GpuBackend::new(
+    if config.enable_gpu {
+        let budget = Arc::new(GpuBudget::new(
+            config.gpu_vram_budget_bytes,
+            config.gpu_max_resident_spans,
+        ));
+        return Arc::new(GpuBackend::new_lazy_standalone(
             cpu,
             config.gpu_min_elements,
             config.policy == BackendPolicy::Gpu,
-            engine.info().backend,
-            engine,
+            budget,
         ));
     }
     let _ = config;

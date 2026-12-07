@@ -641,10 +641,15 @@ fn run_fast_inner<const INSTRUMENTED: bool>(
                         }
                         #[cfg(feature = "jit")]
                         if !INSTRUMENTED
-                            && target <= op.pc
+                            && (target <= op.pc || op.opcode == Opcode::JAL)
                             && let Some(ref mut js) = jit_state
                         {
-                            js.record_loop_backedge(target, mem.code_epoch(), 1);
+                            js.record_hot_target(
+                                target,
+                                mem.code_epoch(),
+                                1,
+                                op.opcode == Opcode::JAL,
+                            );
                         }
                         break 'block_loop;
                     }

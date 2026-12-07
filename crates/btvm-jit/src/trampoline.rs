@@ -1,6 +1,6 @@
 //! Audited C-ABI trampolines connecting Cranelift JIT code to `JitHost`.
 
-use crate::ir::{JitHost, M};
+use crate::ir::JitHost;
 
 #[repr(C)]
 pub(crate) struct JitCtx {
@@ -22,7 +22,6 @@ pub(crate) struct HostVtable {
     pub copy_small_checked: unsafe extern "C" fn(*mut JitCtx, i64, i64, u8) -> u8,
     pub float_op: unsafe extern "C" fn(*mut JitCtx, u8, u8, u8, i64, i64, i64, u8) -> u8,
     pub fcmp_op: unsafe extern "C" fn(*mut JitCtx, u8, i64, i64, i64, i64) -> u8,
-    pub mul_mod_w27: unsafe extern "C" fn(i64, i64) -> i64,
     pub mul_mod_width: unsafe extern "C" fn(i64, i64, u8) -> i64,
 }
 
@@ -39,10 +38,6 @@ fn reduce_balanced(x: i128, modulus: i128) -> i64 {
     } else {
         residue as i64
     }
-}
-
-pub(crate) unsafe extern "C" fn mul_mod_w27(a: i64, b: i64) -> i64 {
-    reduce_balanced(i128::from(a) * i128::from(b), i128::from(M))
 }
 
 pub(crate) unsafe extern "C" fn mul_mod_width(a: i64, b: i64, width: u8) -> i64 {
@@ -155,7 +150,6 @@ pub(crate) const fn vtable_for<H: JitHost>() -> HostVtable {
         copy_small_checked: shim_copy_small_checked::<H>,
         float_op: shim_float_op::<H>,
         fcmp_op: shim_fcmp_op::<H>,
-        mul_mod_w27,
         mul_mod_width,
     }
 }

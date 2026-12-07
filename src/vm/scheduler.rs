@@ -34,6 +34,9 @@ impl Vm {
     }
 
     fn wake_joiners(&mut self) {
+        if !self.controllers.iter().any(|c| c.is_waiting()) {
+            return;
+        }
         if self.vector_backend.has_any_device_state() {
             self.vector_backend.invalidate_device_cache(&self.memory);
         }
@@ -125,6 +128,7 @@ impl Vm {
     fn execute_serial(&mut self, index: usize, plan: Result<tcim::Plan, Fault>) {
         if let Ok(ref p) = plan
             && !p.is_gpu_resident_candidate()
+            && p.opcode != crate::isa::Opcode::HALT
         {
             if self.vector_backend.has_dirty_device_state() {
                 self.sync_device_memory();

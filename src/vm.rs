@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::backend::{
-    BackendCaps, BackendConfig, VectorBackend, build_vector_backend, resolve_caps,
+    BackendCaps, BackendConfig, GpuBudget, VectorBackend, build_vector_backend, resolve_caps,
 };
 use crate::core::{H, Trit};
 use crate::host::{Host, MemoryHost};
@@ -438,6 +438,108 @@ impl Vm {
         resolve_caps(self.backend_config)
     }
 
+    /// Returns the shared cooperative GPU budget & telemetry controller if GPU acceleration is enabled.
+    pub fn gpu_budget(&self) -> Option<Arc<GpuBudget>> {
+        self.vector_backend.gpu_budget()
+    }
+
+    /// Submits any deferred GPU compute commands without waiting for readback.
+    pub fn flush_gpu_commands(&self) {
+        self.vector_backend.flush_gpu_commands();
+    }
+
+    /// Evicts resident GPU buffers down to `target_bytes` (`0` frees all resident & scratch VRAM).
+    pub fn trim_gpu_vram(&self, target_bytes: u64) {
+        self.vector_backend
+            .trim_gpu_vram(&self.memory, target_bytes);
+    }
+
+    /// Replaces the VM's vector backend directly while keeping device/host memory coherent.
+    pub fn set_vector_backend(&mut self, backend: Arc<dyn VectorBackend>) {
+        if self.vector_backend.has_any_device_state() {
+            self.vector_backend.invalidate_device_cache(&self.memory);
+        }
+        self.vector_backend = backend;
+    }
+
+    /// Attaches a host/game-engine-owned `GpuEngine` (shared `wgpu::Device` + `wgpu::Queue`) and
+    /// `GpuBudget` directly to this VM, avoiding duplicate GPU context creation.
+    #[cfg(feature = "gpu")]
+    pub fn attach_shared_gpu(
+        &mut self,
+        engine: Arc<btvm_gpu::GpuEngine>,
+        extra_usages: btvm_gpu::wgpu::BufferUsages,
+        budget: Arc<GpuBudget>,
+    ) -> Arc<crate::backend::GpuBackend> {
+        let mut cpu_cfg = self.backend_config;
+        cpu_cfg.enable_gpu = false;
+        let cpu = build_vector_backend(cpu_cfg);
+        self.backend_config.enable_gpu = true;
+        self.backend_config.gpu_vram_budget_bytes = budget.max_resident_bytes();
+        self.backend_config.gpu_max_resident_spans = budget.max_resident_spans();
+        let gpu = Arc::new(crate::backend::GpuBackend::with_shared_engine(
+            cpu,
+            self.backend_config.gpu_min_elements,
+            self.backend_config.policy == crate::backend::BackendPolicy::Gpu,
+            engine,
+            extra_usages,
+            budget,
+        ));
+        let handle = Arc::clone(&gpu);
+        self.set_vector_backend(gpu);
+        handle
+    }
+
+    /// Returns the underlying `GpuBackend` adapter if GPU acceleration is enabled on this VM.
+    #[cfg(feature = "gpu")]
+    pub fn gpu_backend(&self) -> Option<&crate::backend::GpuBackend> {
+        self.vector_backend
+            .as_any()
+            .and_then(|any| any.downcast_ref::<crate::backend::GpuBackend>())
+    }
+
+    /// Borrows an already GPU-resident `W27` span without flushing to CPU memory.
+    #[cfg(feature = "gpu")]
+    pub fn borrow_gpu_buffer(
+        &self,
+        start: i64,
+        count: usize,
+    ) -> Result<Option<btvm_gpu::ResidentBufferView>, String> {
+        let Some(gpu) = self.gpu_backend() else {
+            return Ok(None);
+        };
+        gpu.borrow_resident_buffer(&self.memory, start, count)
+    }
+
+    /// Ensures a `W27` span is uploaded/resident on the GPU and returns a zero-copy handle.
+    #[cfg(feature = "gpu")]
+    pub fn ensure_gpu_buffer(
+        &self,
+        start: i64,
+        count: usize,
+    ) -> Result<btvm_gpu::ResidentBufferView, String> {
+        let gpu = self
+            .gpu_backend()
+            .ok_or_else(|| "GPU backend is not enabled on this Vm".to_string())?;
+        gpu.ensure_resident_buffer(&self.memory, start, count)
+    }
+
+    /// Registers an externally produced `wgpu::Buffer` as a resident BTVM `W27` span without
+    /// downloading it through CPU memory.
+    #[cfg(feature = "gpu")]
+    pub fn import_gpu_buffer(
+        &self,
+        start: i64,
+        count: usize,
+        buffer: btvm_gpu::wgpu::Buffer,
+        dirty_on_device: bool,
+    ) -> Result<(), String> {
+        let gpu = self
+            .gpu_backend()
+            .ok_or_else(|| "GPU backend is not enabled on this Vm".to_string())?;
+        gpu.import_resident_buffer(&self.memory, start, count, buffer, dirty_on_device)
+    }
+
     pub fn controllers(&self) -> &[Controller] {
         &self.controllers
     }
@@ -540,7 +642,6 @@ impl Vm {
     /// Executes one ready controller's instruction in round-robin order.
     pub fn step(&mut self) -> ExecState {
         self.schedule(ScheduleMode::RoundRobin);
-        self.sync_device_memory();
         self.exec_state()
     }
 
@@ -574,7 +675,7 @@ impl Vm {
                 break;
             }
         }
-        self.sync_device_memory();
+        self.flush_gpu_commands();
         self.run_dyna_fini_all();
         self.exec_state()
     }

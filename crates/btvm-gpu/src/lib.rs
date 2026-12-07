@@ -1,15 +1,22 @@
 #![forbid(unsafe_code)]
 //! `wgpu`-backed data-parallel vector accelerator exposing 100% Safe Rust APIs to `btvm`.
 
+mod btf_ops;
 mod ops;
 mod resident;
 mod shaders;
+mod shaders_btf;
 #[cfg(test)]
 mod tests;
 
-pub use resident::{ReduceOutcome, ResidentOutcome, ResidentSession, W27BinOp, W27ReduceOp};
+pub use btf_ops::{GpuFloat, GpuFloatFormat, GpuFloatOp};
+pub use resident::{
+    DEFAULT_MAX_RESIDENT_BYTES, DEFAULT_MAX_RESIDENT_SPANS, ReduceOutcome, ResidentBufferView,
+    ResidentConfig, ResidentLimits, ResidentOutcome, ResidentSession, W27BinOp, W27ReduceOp,
+};
+pub use wgpu;
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ops::ScratchBuffers;
 
@@ -19,6 +26,23 @@ const WORKGROUP_SIZE: u32 = 256;
 pub struct GpuInfo {
     pub adapter_name: String,
     pub backend: &'static str,
+}
+
+impl GpuInfo {
+    pub fn new(adapter_name: impl Into<String>, backend: &'static str) -> Self {
+        Self {
+            adapter_name: adapter_name.into(),
+            backend,
+        }
+    }
+
+    pub fn from_adapter(adapter: &wgpu::Adapter) -> Self {
+        let info = adapter.get_info();
+        Self {
+            adapter_name: info.name,
+            backend: info.backend.to_str(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -41,10 +65,12 @@ pub struct GpuEngine {
     lut3: wgpu::ComputePipeline,
     packed_not: wgpu::ComputePipeline,
     packed_logic: wgpu::ComputePipeline,
+    pub(crate) btf_compute: wgpu::ComputePipeline,
     scratch: Mutex<ScratchBuffers>,
 }
 
-static GLOBAL_ENGINE: OnceLock<Option<GpuEngine>> = OnceLock::new();
+static GLOBAL_ENGINE: OnceLock<Option<Arc<GpuEngine>>> = OnceLock::new();
+static GLOBAL_PROBE: OnceLock<Option<GpuInfo>> = OnceLock::new();
 
 fn build_pipeline(device: &wgpu::Device, label: &str, source: &str) -> wgpu::ComputePipeline {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -62,24 +88,7 @@ fn build_pipeline(device: &wgpu::Device, label: &str, source: &str) -> wgpu::Com
 }
 
 impl GpuEngine {
-    fn try_init() -> Option<Self> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))
-        .ok()?;
-
-        let adapter_info = adapter.get_info();
-        let backend = adapter_info.backend.to_str();
-        let info = GpuInfo {
-            adapter_name: adapter_info.name,
-            backend,
-        };
-
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
-
+    fn from_device_queue(device: wgpu::Device, queue: wgpu::Queue, info: GpuInfo) -> Self {
         let add_w27 = build_pipeline(&device, "btvm_add_w27", &shaders::add_w27_wgsl());
         let sub_w27 = build_pipeline(&device, "btvm_sub_w27", &shaders::sub_w27_wgsl());
         let mul_w27 = build_pipeline(&device, "btvm_mul_w27", &shaders::mul_w27_wgsl());
@@ -90,8 +99,13 @@ impl GpuEngine {
         let packed_not = build_pipeline(&device, "btvm_packed_not", shaders::packed_not_wgsl());
         let packed_logic =
             build_pipeline(&device, "btvm_packed_logic", shaders::packed_logic_wgsl());
+        let btf_compute = build_pipeline(
+            &device,
+            "btvm_btf_compute",
+            &shaders_btf::btf_compute_wgsl(),
+        );
 
-        Some(Self {
+        Self {
             info,
             device,
             queue,
@@ -104,12 +118,50 @@ impl GpuEngine {
             lut3,
             packed_not,
             packed_logic,
+            btf_compute,
             scratch: Mutex::new(ScratchBuffers::default()),
-        })
+        }
+    }
+
+    /// Attaches BTVM compute pipelines directly to a host/game-engine-owned `wgpu::Device`
+    /// and `wgpu::Queue` without opening a second graphics context.
+    pub fn from_external(device: wgpu::Device, queue: wgpu::Queue, info: GpuInfo) -> Arc<Self> {
+        Arc::new(Self::from_device_queue(device, queue, info))
+    }
+
+    /// Lazily initializes an independent GPU context for standalone CLI / non-hosted workloads.
+    pub fn try_standalone() -> Option<Arc<Self>> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()?;
+
+        let info = GpuInfo::from_adapter(&adapter);
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+
+        Some(Arc::new(Self::from_device_queue(device, queue, info)))
     }
 
     pub fn info(&self) -> &GpuInfo {
         &self.info
+    }
+
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    /// Drops transient non-resident scratch and staging buffers to return VRAM to the host.
+    pub fn release_scratch(&self) {
+        if let Ok(mut scratch) = self.scratch.lock() {
+            *scratch = ScratchBuffers::default();
+        }
     }
 
     pub fn add_w27(&self, out: &mut [i64], a: &[i64], b: &[i64]) -> Result<(), String> {
@@ -149,14 +201,41 @@ impl GpuEngine {
     }
 }
 
+/// Probes adapter availability without creating a `wgpu::Device` or compiling pipelines.
 pub fn probe() -> Option<&'static GpuInfo> {
-    try_global().map(GpuEngine::info)
+    if let Some(Some(engine)) = GLOBAL_ENGINE.get() {
+        return Some(engine.info());
+    }
+    GLOBAL_PROBE
+        .get_or_init(|| {
+            let instance =
+                wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+            let adapter =
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    ..Default::default()
+                }))
+                .ok()?;
+            Some(GpuInfo::from_adapter(&adapter))
+        })
+        .as_ref()
 }
 
 pub fn is_available() -> bool {
     probe().is_some()
 }
 
+/// Returns `true` only if the standalone global `GpuEngine` has been lazily initialized.
+pub fn is_global_initialized() -> bool {
+    GLOBAL_ENGINE.get().is_some()
+}
+
+pub fn try_global_arc() -> Option<Arc<GpuEngine>> {
+    GLOBAL_ENGINE.get_or_init(GpuEngine::try_standalone).clone()
+}
+
 pub fn try_global() -> Option<&'static GpuEngine> {
-    GLOBAL_ENGINE.get_or_init(GpuEngine::try_init).as_ref()
+    GLOBAL_ENGINE
+        .get_or_init(GpuEngine::try_standalone)
+        .as_deref()
 }

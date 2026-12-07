@@ -11,17 +11,17 @@ const GPU_MAX_TRIT_BYTES: usize = 4 << 20;
 
 #[derive(Default)]
 pub(crate) struct ScratchBuffers {
-    in_a: Option<SlotBuf>,
-    in_b: Option<SlotBuf>,
-    in_c: Option<SlotBuf>,
-    out: Option<SlotBuf>,
-    staging: Option<SlotBuf>,
-    params: Option<wgpu::Buffer>,
-    lut_params: Option<wgpu::Buffer>,
-    pack_a: Vec<u8>,
-    pack_b: Vec<u8>,
-    pack_c: Vec<u8>,
-    pack_out: Vec<u8>,
+    pub(crate) in_a: Option<SlotBuf>,
+    pub(crate) in_b: Option<SlotBuf>,
+    pub(crate) in_c: Option<SlotBuf>,
+    pub(crate) out: Option<SlotBuf>,
+    pub(crate) staging: Option<SlotBuf>,
+    pub(crate) params: Option<wgpu::Buffer>,
+    pub(crate) lut_params: Option<wgpu::Buffer>,
+    pub(crate) pack_a: Vec<u8>,
+    pub(crate) pack_b: Vec<u8>,
+    pub(crate) pack_c: Vec<u8>,
+    pub(crate) pack_out: Vec<u8>,
 }
 
 pub(crate) struct SlotBuf {
@@ -53,15 +53,16 @@ pub(crate) fn ensure_slot<'a>(
 ) -> &'a wgpu::Buffer {
     let needed = min_bytes.max(4).next_multiple_of(4);
     let realloc = match slot {
-        Some(existing) => existing.capacity < needed,
+        Some(existing) => existing.capacity < needed || !existing.buf.usage().contains(usage),
         None => true,
     };
     if realloc {
         let cap = needed.next_power_of_two().max(4096);
+        let merged_usage = slot.as_ref().map_or(usage, |e| e.buf.usage() | usage);
         let buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
             size: cap,
-            usage,
+            usage: merged_usage,
             mapped_at_creation: false,
         });
         *slot = Some(SlotBuf { buf, capacity: cap });
@@ -104,6 +105,7 @@ pub(crate) fn readback_bytes(
     staging: &wgpu::Buffer,
     size: u64,
     dst: &mut [u8],
+    submission: Option<wgpu::SubmissionIndex>,
 ) -> Result<(), String> {
     let slice = staging.slice(..size);
     let (tx, rx) = mpsc::channel();
@@ -111,7 +113,10 @@ pub(crate) fn readback_bytes(
         let _ = tx.send(res);
     });
     device
-        .poll(wgpu::PollType::wait_indefinitely())
+        .poll(wgpu::PollType::Wait {
+            submission_index: submission,
+            timeout: None,
+        })
         .map_err(|e| format!("wgpu device poll error: {e:?}"))?;
     rx.recv()
         .map_err(|e| format!("wgpu map channel error: {e}"))?
@@ -135,7 +140,7 @@ impl GpuEngine {
         out_buf: &wgpu::Buffer,
         staging: &wgpu::Buffer,
         copy_bytes: u64,
-    ) {
+    ) -> Option<wgpu::SubmissionIndex> {
         let bgl = pipeline.get_bind_group_layout(0);
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
@@ -155,7 +160,7 @@ impl GpuEngine {
             pass.dispatch_workgroups(workgroups, 1, 1);
         }
         encoder.copy_buffer_to_buffer(out_buf, 0, staging, 0, copy_bytes);
-        self.queue.submit([encoder.finish()]);
+        self.queue.submit([encoder.finish()])
     }
 
     pub(crate) fn dispatch_w27_binop(
@@ -223,12 +228,13 @@ impl GpuEngine {
                 },
             ];
             let groups = (n as u32).div_ceil(WORKGROUP_SIZE);
-            self.submit_and_copy(pipeline, &entries, groups, buf_out, staging, bytes);
+            let sub = self.submit_and_copy(pipeline, &entries, groups, buf_out, staging, bytes);
             readback_bytes(
                 &self.device,
                 staging,
                 bytes,
                 bytemuck::cast_slice_mut(&mut out[start..start + n]),
+                sub,
             )?;
         }
         Ok(())
@@ -283,9 +289,10 @@ impl GpuEngine {
                     resource: params.as_entire_binding(),
                 },
             ];
-            self.submit_and_copy(&self.sum_w27, &entries, groups, buf_out, staging, out_bytes);
+            let sub =
+                self.submit_and_copy(&self.sum_w27, &entries, groups, buf_out, staging, out_bytes);
             sb.pack_out.resize(out_bytes as usize, 0);
-            readback_bytes(&self.device, staging, out_bytes, &mut sb.pack_out)?;
+            readback_bytes(&self.device, staging, out_bytes, &mut sb.pack_out, sub)?;
             let partials: &[i64] = bytemuck::cast_slice(&sb.pack_out);
             total += partials.iter().copied().map(i128::from).sum::<i128>();
         }
@@ -355,7 +362,7 @@ impl GpuEngine {
                     resource: params.as_entire_binding(),
                 },
             ];
-            self.submit_and_copy(
+            let sub = self.submit_and_copy(
                 &self.tdot_w27,
                 &entries,
                 groups,
@@ -364,7 +371,7 @@ impl GpuEngine {
                 out_bytes,
             );
             sb.pack_out.resize(out_bytes as usize, 0);
-            readback_bytes(&self.device, staging, out_bytes, &mut sb.pack_out)?;
+            readback_bytes(&self.device, staging, out_bytes, &mut sb.pack_out, sub)?;
             let partials: &[i64] = bytemuck::cast_slice(&sb.pack_out);
             total += partials.iter().copied().map(i128::from).sum::<i128>();
         }
@@ -433,9 +440,10 @@ impl GpuEngine {
                     resource: params.as_entire_binding(),
                 },
             ];
-            self.submit_and_copy(&self.dot_w27, &entries, groups, buf_out, staging, out_bytes);
+            let sub =
+                self.submit_and_copy(&self.dot_w27, &entries, groups, buf_out, staging, out_bytes);
             sb.pack_out.resize(out_bytes as usize, 0);
-            readback_bytes(&self.device, staging, out_bytes, &mut sb.pack_out)?;
+            readback_bytes(&self.device, staging, out_bytes, &mut sb.pack_out, sub)?;
             let words: &[[u32; 4]] = bytemuck::cast_slice(&sb.pack_out);
             for &[w0, w1, w2, w3] in words {
                 let raw = u128::from(w0)
@@ -531,9 +539,10 @@ impl GpuEngine {
                 },
             ];
             let groups = count_words.div_ceil(WORKGROUP_SIZE);
-            self.submit_and_copy(&self.lut3, &entries, groups, buf_out, staging, padded_bytes);
+            let sub =
+                self.submit_and_copy(&self.lut3, &entries, groups, buf_out, staging, padded_bytes);
             sb.pack_out.resize(padded_bytes as usize, 0);
-            readback_bytes(&self.device, staging, padded_bytes, &mut sb.pack_out)?;
+            readback_bytes(&self.device, staging, padded_bytes, &mut sb.pack_out, sub)?;
             let out_bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut out[start..start + n]);
             out_bytes.copy_from_slice(&sb.pack_out[..n]);
         }
@@ -588,7 +597,7 @@ impl GpuEngine {
                 },
             ];
             let groups = count_words.div_ceil(WORKGROUP_SIZE);
-            self.submit_and_copy(
+            let sub = self.submit_and_copy(
                 &self.packed_not,
                 &entries,
                 groups,
@@ -597,7 +606,7 @@ impl GpuEngine {
                 padded_bytes,
             );
             sb.pack_out.resize(padded_bytes as usize, 0);
-            readback_bytes(&self.device, staging, padded_bytes, &mut sb.pack_out)?;
+            readback_bytes(&self.device, staging, padded_bytes, &mut sb.pack_out, sub)?;
             bytes[start..start + n].copy_from_slice(&sb.pack_out[..n]);
         }
         Ok(())
@@ -674,7 +683,7 @@ impl GpuEngine {
                 },
             ];
             let groups = count_words.div_ceil(WORKGROUP_SIZE);
-            self.submit_and_copy(
+            let sub = self.submit_and_copy(
                 &self.packed_logic,
                 &entries,
                 groups,
@@ -683,7 +692,7 @@ impl GpuEngine {
                 padded_bytes,
             );
             sb.pack_out.resize(padded_bytes as usize, 0);
-            readback_bytes(&self.device, staging, padded_bytes, &mut sb.pack_out)?;
+            readback_bytes(&self.device, staging, padded_bytes, &mut sb.pack_out, sub)?;
             dst[start..start + n].copy_from_slice(&sb.pack_out[..n]);
         }
         Ok(())

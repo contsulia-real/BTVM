@@ -32,6 +32,9 @@ pub(crate) fn next_is_gpu_resident(memory: &mut Memory, cache: &mut DecodeCache,
         cache.insert(pc, epoch, decoded);
         decoded
     };
+    if instruction.opcode == Opcode::HALT {
+        return true;
+    }
     if instruction.mode != Int(Width::W27)
         || !matches!(
             instruction.opcode,

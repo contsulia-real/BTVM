@@ -400,3 +400,241 @@ fn jit_handles_quota_eviction_epoch_reclaim_and_setfp_jal_ret() {
     assert_eq!(ret_res.exit_pc, 530);
     assert_eq!(ret_res.steps, 1);
 }
+
+#[test]
+fn jit_inline_mul_and_in_region_leaf_call_return_dispatch() {
+    if !is_supported() {
+        return;
+    }
+    let mut engine = JitEngine::try_new().unwrap();
+
+    // 1. Verify inline MUL.27 across extreme boundaries (H, -H, H-1, H/2, half-integer edges).
+    let mul_region = JitRegion {
+        entry_pc: 0,
+        epoch: 10,
+        blocks: vec![JitBlock {
+            entry_pc: 0,
+            ops: vec![
+                JitOp {
+                    pc: 0,
+                    next_pc: 20,
+                    kind: JitOpKind::IntBin1 {
+                        op: JitBinOp::Mul,
+                        width: JitWidth::W27,
+                        dst: JitAddr::Fp(-81),
+                        a: JitAddr::Fp(-27),
+                        b: JitAddr::Fp(-54),
+                    },
+                },
+                JitOp {
+                    pc: 20,
+                    next_pc: 30,
+                    kind: JitOpKind::Halt,
+                },
+            ],
+        }],
+    };
+    engine.compile(&mul_region).unwrap();
+    let edges = [
+        0i64,
+        1,
+        -1,
+        2,
+        -2,
+        H,
+        -H,
+        H - 1,
+        -H + 1,
+        H / 2,
+        -(H / 2),
+        H / 3,
+        -(H / 3),
+        2_761_445,
+        -2_761_445,
+    ];
+    let mut host = MockHost::new(-270, 20, true);
+    for &va in &edges {
+        for &vb in &edges {
+            host.write_unchecked(-27, 27, va);
+            host.write_unchecked(-54, 27, vb);
+            let res = engine.execute(0, 10, 0, 100, &mut host).unwrap();
+            assert_eq!(res.kind, JitExitKind::Halt);
+            let prod = i128::from(va) * i128::from(vb);
+            let mut expected = (prod % i128::from(M)) as i64;
+            if expected > H {
+                expected -= M;
+            } else if expected < -H {
+                expected += M;
+            }
+            assert_eq!(host.read_unchecked(-81, 27), expected, "va={va} vb={vb}");
+        }
+    }
+
+    // 2. Verify in-region SetFp -> Jal -> callee -> JMP [[FP+0]] -> SetFp back -> loop!
+    // Main frame at fp=0: [0..27]=ret_slot_unused, [27..54]=sum, [54..81]=i, [81..108]=one.
+    // Child frame at fp=135: [135..162]=ret_pc, [162..189]=arg_copy/out.
+    // Global accumulator at Abs(216) receives return value across SetFp boundary.
+    let leaf_region = JitRegion {
+        entry_pc: 0,
+        epoch: 11,
+        blocks: vec![
+            JitBlock {
+                entry_pc: 0,
+                ops: vec![
+                    JitOp {
+                        pc: 0,
+                        next_pc: 20,
+                        kind: JitOpKind::SetFp {
+                            frame: JitAddr::Fp(135),
+                        },
+                    },
+                    JitOp {
+                        pc: 20,
+                        next_pc: 40,
+                        kind: JitOpKind::Jal {
+                            dst: JitAddr::Fp(0),
+                            target: JitAddr::Abs(200),
+                        },
+                    },
+                ],
+            },
+            JitBlock {
+                entry_pc: 40,
+                ops: vec![
+                    JitOp {
+                        pc: 40,
+                        next_pc: 60,
+                        kind: JitOpKind::SetFp {
+                            frame: JitAddr::Fp(-135),
+                        },
+                    },
+                    JitOp {
+                        pc: 60,
+                        next_pc: 80,
+                        kind: JitOpKind::IntBin1 {
+                            op: JitBinOp::Add,
+                            width: JitWidth::W27,
+                            dst: JitAddr::Fp(27),
+                            a: JitAddr::Fp(27),
+                            b: JitAddr::Abs(216),
+                        },
+                    },
+                    JitOp {
+                        pc: 80,
+                        next_pc: 100,
+                        kind: JitOpKind::IntBin1 {
+                            op: JitBinOp::Sub,
+                            width: JitWidth::W27,
+                            dst: JitAddr::Fp(54),
+                            a: JitAddr::Fp(54),
+                            b: JitAddr::Fp(81),
+                        },
+                    },
+                    JitOp {
+                        pc: 100,
+                        next_pc: 120,
+                        kind: JitOpKind::BrCmp {
+                            width: JitWidth::W27,
+                            a: JitAddr::Fp(54),
+                            b: JitAddr::Fp(108),
+                            targets: [JitAddr::Abs(120), JitAddr::Abs(120), JitAddr::Abs(0)],
+                        },
+                    },
+                ],
+            },
+            JitBlock {
+                entry_pc: 200,
+                ops: vec![
+                    JitOp {
+                        pc: 200,
+                        next_pc: 220,
+                        kind: JitOpKind::IntBin1 {
+                            op: JitBinOp::Add,
+                            width: JitWidth::W27,
+                            dst: JitAddr::Abs(216),
+                            a: JitAddr::Abs(216),
+                            b: JitAddr::Abs(243),
+                        },
+                    },
+                    JitOp {
+                        pc: 220,
+                        next_pc: 240,
+                        kind: JitOpKind::Jmp {
+                            target: JitAddr::IndFp(0),
+                        },
+                    },
+                ],
+            },
+        ],
+    };
+    engine.compile(&leaf_region).unwrap();
+
+    let mut host2 = MockHost::new(0, 12, true);
+    host2.write_unchecked(27, 27, 0);
+    host2.write_unchecked(54, 27, 5);
+    host2.write_unchecked(81, 27, 1);
+    host2.write_unchecked(108, 27, 0);
+    host2.write_unchecked(216, 27, 0);
+    host2.write_unchecked(243, 27, 2);
+
+    // 5 iterations * 8 ops/iter = 40 steps, exiting at pc=120 without ever leaving JIT!
+    let res = engine.execute(0, 11, 0, 10_000, &mut host2).unwrap();
+    assert_eq!(res.kind, JitExitKind::Branch);
+    assert_eq!(res.exit_pc, 120);
+    assert_eq!(res.fp, 0);
+    assert_eq!(res.steps, 40);
+    assert_eq!(host2.read_unchecked(27, 27), 2 + 4 + 6 + 8 + 10);
+
+    // 3. Indirect return miss (corrupted return PC outside ret_targets) falls back to Branch(target).
+    let miss_region = JitRegion {
+        entry_pc: 500,
+        epoch: 12,
+        blocks: vec![
+            JitBlock {
+                entry_pc: 500,
+                ops: vec![JitOp {
+                    pc: 500,
+                    next_pc: 520,
+                    kind: JitOpKind::Jal {
+                        dst: JitAddr::Fp(0),
+                        target: JitAddr::Abs(540),
+                    },
+                }],
+            },
+            JitBlock {
+                entry_pc: 520,
+                ops: vec![JitOp {
+                    pc: 520,
+                    next_pc: 530,
+                    kind: JitOpKind::Halt,
+                }],
+            },
+            JitBlock {
+                entry_pc: 540,
+                ops: vec![
+                    JitOp {
+                        pc: 540,
+                        next_pc: 560,
+                        kind: JitOpKind::Fill1 {
+                            width: JitWidth::W27,
+                            dst: JitAddr::Fp(0),
+                            imm: 999,
+                        },
+                    },
+                    JitOp {
+                        pc: 560,
+                        next_pc: 580,
+                        kind: JitOpKind::Jmp {
+                            target: JitAddr::IndFp(0),
+                        },
+                    },
+                ],
+            },
+        ],
+    };
+    engine.compile(&miss_region).unwrap();
+    let res_miss = engine.execute(500, 12, 0, 100, &mut host2).unwrap();
+    assert_eq!(res_miss.kind, JitExitKind::Branch);
+    assert_eq!(res_miss.exit_pc, 999);
+    assert_eq!(res_miss.steps, 3);
+}

@@ -136,6 +136,32 @@ pub(crate) mod scalar {
         total
     }
 
+    pub(crate) fn mul_w27_scalar(out: &mut [i64], a: &[i64], b: &[i64]) {
+        for ((dst, &va), &vb) in out.iter_mut().zip(a).zip(b) {
+            let prod = i128::from(va) * i128::from(vb);
+            let mut rem = (prod % i128::from(M)) as i64;
+            if rem > H {
+                rem -= M;
+            } else if rem < -H {
+                rem += M;
+            }
+            *dst = rem;
+        }
+    }
+
+    pub(crate) fn dot_w27_scalar(lhs: &[i64], rhs: &[i64]) -> i128 {
+        const CHUNK: usize = 1024;
+        let mut total = 0i128;
+        for (lc, rc) in lhs.chunks(CHUNK).zip(rhs.chunks(CHUNK)) {
+            let mut partial = 0i128;
+            for (&a, &b) in lc.iter().zip(rc) {
+                partial += i128::from(a) * i128::from(b);
+            }
+            total += partial;
+        }
+        total
+    }
+
     pub(crate) fn unpack_5trits_scalar(packed: &[u8], out: &mut [i8]) {
         let (chunks, _) = out.as_chunks_mut::<5>();
         for (&byte, chunk) in packed.iter().zip(chunks) {
@@ -276,6 +302,36 @@ pub fn sum_w27(lhs: &[i64]) -> i128 {
         return unsafe { neon::sum_w27_neon(lhs) };
     }
     scalar::sum_w27_scalar(lhs)
+}
+
+pub fn mul_w27(out: &mut [i64], a: &[i64], b: &[i64]) {
+    #[cfg(target_arch = "x86_64")]
+    if out.len().min(a.len()).min(b.len()) >= 4 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: `is_x86_feature_detected!("avx2")` just succeeded.
+        unsafe { x86_avx2::mul_w27_avx2(out, a, b) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if out.len().min(a.len()).min(b.len()) >= 2 && std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: `is_aarch64_feature_detected!("neon")` just succeeded.
+        unsafe { neon::mul_w27_neon(out, a, b) };
+        return;
+    }
+    scalar::mul_w27_scalar(out, a, b);
+}
+
+pub fn dot_w27(lhs: &[i64], rhs: &[i64]) -> i128 {
+    #[cfg(target_arch = "x86_64")]
+    if lhs.len().min(rhs.len()) >= 4 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: `is_x86_feature_detected!("avx2")` just succeeded.
+        return unsafe { x86_avx2::dot_w27_avx2(lhs, rhs) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if lhs.len().min(rhs.len()) >= 2 && std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: `is_aarch64_feature_detected!("neon")` just succeeded.
+        return unsafe { neon::dot_w27_neon(lhs, rhs) };
+    }
+    scalar::dot_w27_scalar(lhs, rhs)
 }
 
 pub fn unpack_5trits_batch(packed: &[u8], out: &mut [i8]) {

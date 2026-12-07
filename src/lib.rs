@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "gpu")]
+pub use btvm_gpu;
+
 pub mod backend;
 pub mod btf;
 #[cfg(feature = "std-host")]

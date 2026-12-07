@@ -192,12 +192,19 @@ pub(crate) fn emit_op(lctx: &mut LowerCtx<'_, '_>, bb_idx: usize, op: JitOp) -> 
         }
         JitOpKind::SetFp { frame } => {
             let new_fp = lctx.resolve_addr(frame, pc);
-            lctx.emit_flush_slots();
-            lctx.builder.def_var(lctx.fp_var, new_fp);
-            lctx.emit_step_inc();
-            let next_v = lctx.iconst64(op.next_pc);
-            lctx.emit_exit(JitExitKind::Branch, next_v, false);
-            true
+            lctx.check_address_bounds(new_fp, pc);
+            if lctx.slots.fp_bounds.is_none() {
+                lctx.builder.def_var(lctx.fp_var, new_fp);
+                lctx.emit_step_inc();
+                false
+            } else {
+                lctx.emit_flush_slots();
+                lctx.builder.def_var(lctx.fp_var, new_fp);
+                lctx.emit_step_inc();
+                let next_v = lctx.iconst64(op.next_pc);
+                lctx.emit_exit(JitExitKind::Branch, next_v, false);
+                true
+            }
         }
         JitOpKind::Fill1 { width, dst, imm } => {
             let val = lctx.iconst64(imm);

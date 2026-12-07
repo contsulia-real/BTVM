@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::mem::offset_of;
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::types::{I8, I64};
+use cranelift_codegen::ir::types::{F64, I8, I64};
 use cranelift_codegen::ir::{
     AbiParam, Block, InstBuilder, MemFlagsData, SigRef, Signature, StackSlot, StackSlotData,
     StackSlotKind, Value,
@@ -15,7 +15,7 @@ use cranelift_jit::JITModule;
 use cranelift_module::{Linkage, Module};
 
 use crate::compile_ops::emit_op;
-use crate::ir::{H, JitAddr, JitExitKind, JitRegion, JitWidth};
+use crate::ir::{H, JitAddr, JitExitKind, JitOpKind, JitRegion, JitWidth, M};
 use crate::slots::{AliasCheck, SlotKey, SlotPlan};
 use crate::trampoline::{HostVtable, JitCtx};
 
@@ -43,6 +43,7 @@ pub(crate) struct LowerCtx<'a, 'b> {
     pub ok_slot: StackSlot,
     pub block_map: HashMap<i64, usize>,
     pub cl_blocks: Vec<Block>,
+    pub ret_targets: Vec<(i64, usize)>,
     pub ptr_ty: cranelift_codegen::ir::Type,
     pub call_conv: CallConv,
     exit_flush_bb: Option<Block>,
@@ -375,15 +376,18 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
 
     pub fn mul_mod(&mut self, a: Value, b: Value, width: JitWidth) -> Value {
         if width == JitWidth::W27 {
-            let args = [a, b];
-            self.call_vtable(
-                "mul_mod_w27",
-                offset_of!(HostVtable, mul_mod_w27),
-                &[I64, I64],
-                Some(I64),
-                &args,
-            )
-            .unwrap()
+            let fa = self.builder.ins().fcvt_from_sint(F64, a);
+            let fb = self.builder.ins().fcvt_from_sint(F64, b);
+            let prod_f = self.builder.ins().fmul(fa, fb);
+            let inv_m = self.builder.ins().f64const(1.0_f64 / (M as f64));
+            let qf = self.builder.ins().fmul(prod_f, inv_m);
+            let qf_round = self.builder.ins().nearest(qf);
+            let q = self.builder.ins().fcvt_to_sint_sat(I64, qf_round);
+            let ab = self.builder.ins().imul(a, b);
+            let vm = self.iconst64(M);
+            let qm = self.builder.ins().imul(q, vm);
+            let rem = self.builder.ins().isub(ab, qm);
+            self.wrap_balanced(rem, JitWidth::W27)
         } else {
             let w8 = self.iconst8(width.trits());
             let args = [a, b, w8];
@@ -441,10 +445,38 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
             return;
         }
         // Fp/indirect jump target (e.g. function return `JMP [[FP+ret]]`):
-        // resolve and exit directly to target PC after flushing promoted slots.
+        // check against known in-region `Jal` return targets before falling back to `Branch`.
         let t = self.resolve_addr(target, op_pc);
         self.check_address_bounds(t, op_pc);
         self.emit_step_inc();
+        for idx_ret in 0..self.ret_targets.len() {
+            let (ret_pc, target_idx) = self.ret_targets[idx_ret];
+            let expected_v = self.iconst64(ret_pc);
+            let is_match = self.builder.ins().icmp(IntCC::Equal, t, expected_v);
+            let hit_bb = self.builder.create_block();
+            let miss_bb = self.builder.create_block();
+            self.builder.ins().brif(is_match, hit_bb, &[], miss_bb, &[]);
+
+            self.builder.switch_to_block(hit_bb);
+            self.builder.seal_block(hit_bb);
+            let cl_target = self.cl_blocks[target_idx];
+            let steps = self.builder.use_var(self.steps_var);
+            let budget_hit =
+                self.builder
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThanOrEqual, steps, self.budget_val);
+            let yield_bb = self.builder.create_block();
+            self.builder
+                .ins()
+                .brif(budget_hit, yield_bb, &[], cl_target, &[]);
+            self.builder.switch_to_block(yield_bb);
+            self.builder.seal_block(yield_bb);
+            let ret_pc_v = self.iconst64(ret_pc);
+            self.emit_exit(JitExitKind::StepBudget, ret_pc_v, true);
+
+            self.builder.switch_to_block(miss_bb);
+            self.builder.seal_block(miss_bb);
+        }
         self.emit_exit(JitExitKind::Branch, t, true);
     }
 }
@@ -513,6 +545,23 @@ pub(crate) fn compile_region(
             block_map.insert(bb.entry_pc, idx);
             cl_blocks.push(builder.create_block());
         }
+        let mut ret_targets = Vec::new();
+        for bb in &region.blocks {
+            for op in &bb.ops {
+                if matches!(op.kind, JitOpKind::Jal { .. })
+                    && let Some(&target_idx) = block_map.get(&op.next_pc)
+                    && !ret_targets.iter().any(|&(pc, _)| pc == op.next_pc)
+                {
+                    ret_targets.push((op.next_pc, target_idx));
+                    if ret_targets.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+            if ret_targets.len() >= 4 {
+                break;
+            }
+        }
 
         let mut lctx = LowerCtx {
             builder,
@@ -527,6 +576,7 @@ pub(crate) fn compile_region(
             ok_slot,
             block_map,
             cl_blocks,
+            ret_targets,
             ptr_ty,
             call_conv,
             exit_flush_bb: None,

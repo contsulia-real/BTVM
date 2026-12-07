@@ -2,6 +2,7 @@
 
 use super::*;
 
+mod asm;
 mod assign;
 mod control;
 mod match_stmt;

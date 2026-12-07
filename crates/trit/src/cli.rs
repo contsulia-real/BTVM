@@ -30,8 +30,8 @@ Usage:
   trit update [--manifest-path <path>]
   trit check [--manifest-path <path>] [--lib | --bin | --dyna | --example <name>]
   trit build [--manifest-path <path>] [--lib | --bin | --dyna | --example <name>] [--emit=tef|mir|tasm]
-  trit run [--manifest-path <path>] [--example <name>] [--schedule <round-robin|parallel>] [--profile] [--trace] [--trace-limit <N>] [--max-steps <N>] [--dir <path>]... [--ro-dir <path>]... [--store <dir>]... [--dyna-dir <path>]... [-- <args>...]
-  trit test [<filter>] [--manifest-path <path>] [--schedule <round-robin|parallel>] [--max-steps <N>] [--dir <path>]... [--ro-dir <path>]... [--store <dir>]... [--dyna-dir <path>]...
+  trit run [--manifest-path <path>] [--example <name>] [--schedule <round-robin|parallel>] [--backend <auto|interp|simd|jit|gpu>] [--no-simd] [--no-jit] [--no-gpu] [--profile] [--trace] [--trace-limit <N>] [--max-steps <N>] [--dir <path>]... [--ro-dir <path>]... [--store <dir>]... [--dyna-dir <path>]... [-- <args>...]
+  trit test [<filter>] [--manifest-path <path>] [--schedule <round-robin|parallel>] [--backend <auto|interp|simd|jit|gpu>] [--no-simd] [--no-jit] [--no-gpu] [--max-steps <N>] [--dir <path>]... [--ro-dir <path>]... [--store <dir>]... [--dyna-dir <path>]...
   trit --help | -h
   trit --version | -V
 ";
@@ -54,6 +54,12 @@ fn parse_positive_u64(arg: &OsStr, flag: &str) -> Result<u64, String> {
 fn parse_positive_usize(arg: &OsStr, flag: &str) -> Result<usize, String> {
     let v = parse_positive_u64(arg, flag)?;
     usize::try_from(v).map_err(|_| format!("{flag} value is too large"))
+}
+
+fn parse_backend_flag(arg: Option<OsString>) -> Result<String, CliErr> {
+    arg.and_then(|s| s.into_string().ok())
+        .filter(|s| matches!(s.as_str(), "auto" | "interp" | "simd" | "jit" | "gpu"))
+        .ok_or_else(|| usage_err("--backend requires <auto|interp|simd|jit|gpu>"))
 }
 
 fn set_target(slot: &mut TargetSelector, next: TargetSelector) -> Result<(), String> {
@@ -432,6 +438,10 @@ fn handle_run(
                     .ok_or_else(|| usage_err("--schedule requires <round-robin|parallel>"))?;
                 opts.schedule = Some(val);
             }
+            Some("--backend") => opts.backend = Some(parse_backend_flag(it.next())?),
+            Some("--no-simd") => opts.no_simd = true,
+            Some("--no-jit") => opts.no_jit = true,
+            Some("--no-gpu") => opts.no_gpu = true,
             Some("--profile") => opts.profile = true,
             Some("--trace") => opts.trace = true,
             Some("--trace-limit") => {
@@ -529,6 +539,10 @@ fn handle_test(
                     .ok_or_else(|| usage_err("--schedule requires <round-robin|parallel>"))?;
                 opts.schedule = Some(val);
             }
+            Some("--backend") => opts.backend = Some(parse_backend_flag(it.next())?),
+            Some("--no-simd") => opts.no_simd = true,
+            Some("--no-jit") => opts.no_jit = true,
+            Some("--no-gpu") => opts.no_gpu = true,
             Some("--max-steps") => {
                 let v = it
                     .next()

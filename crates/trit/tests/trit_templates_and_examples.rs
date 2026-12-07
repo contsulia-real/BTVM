@@ -585,3 +585,54 @@ fn trit_store_lockfile_ldd_and_multiversion_closure() {
         "tampered store must fail verification"
     );
 }
+
+#[test]
+fn trit_run_and_test_forward_backend_flags() {
+    let tmp = TempDir::new("backend-flags");
+    let btvm_exe = ensure_btvm_binary(&tmp.0);
+    let proj_dir = tmp.0.join("flag_app");
+
+    let scaffold = run_trit(&tmp.0, &btvm_exe, &["new", proj_dir.to_str().unwrap()]);
+    assert!(
+        scaffold.status.success(),
+        "trit new failed: {}",
+        String::from_utf8_lossy(&scaffold.stderr)
+    );
+    fs::create_dir_all(proj_dir.join("tests")).unwrap();
+    fs::write(
+        proj_dir.join("tests/basic.tril"),
+        "func main() -> i27 {\n    return 0\n}\n",
+    )
+    .unwrap();
+
+    let run_interp = run_trit(
+        &proj_dir,
+        &btvm_exe,
+        &[
+            "run",
+            "--backend",
+            "interp",
+            "--no-jit",
+            "--no-simd",
+            "--no-gpu",
+        ],
+    );
+    assert!(
+        run_interp.status.success(),
+        "trit run --backend interp failed: {}",
+        String::from_utf8_lossy(&run_interp.stderr)
+    );
+    assert!(String::from_utf8_lossy(&run_interp.stdout).contains("Hello from Tril!"));
+
+    let test_simd = run_trit(&proj_dir, &btvm_exe, &["test", "--backend", "simd"]);
+    assert!(
+        test_simd.status.success(),
+        "trit test --backend simd failed: {}",
+        String::from_utf8_lossy(&test_simd.stderr)
+    );
+
+    let bad_run = run_trit(&proj_dir, &btvm_exe, &["run", "--backend", "foo"]);
+    assert_eq!(bad_run.status.code(), Some(2));
+    let bad_test = run_trit(&proj_dir, &btvm_exe, &["test", "--backend", "foo"]);
+    assert_eq!(bad_test.status.code(), Some(2));
+}
