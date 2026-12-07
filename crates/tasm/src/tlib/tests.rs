@@ -139,11 +139,13 @@ __start:
             archive: main_arc.clone(),
             labels: main_labels.clone(),
             source_lines: main_lines.clone(),
+            vars: vec![],
         },
         LinkUnit {
             archive: lib_arc.clone(),
             labels: lib_labels.clone(),
             source_lines: lib_lines.clone(),
+            vars: vec![],
         },
     ];
 
@@ -213,11 +215,13 @@ __start:
             archive: bad_main_arc.clone(),
             labels: main_labels.clone(),
             source_lines: main_lines.clone(),
+            vars: vec![],
         },
         LinkUnit {
             archive: lib_arc.clone(),
             labels: lib_labels.clone(),
             source_lines: lib_lines.clone(),
+            vars: vec![],
         },
     ];
     let (tef, _) = link_to_tef(&units, "__start").unwrap();
@@ -245,11 +249,13 @@ __start:
             archive: bad_main_arc,
             labels: main_labels,
             source_lines: main_lines,
+            vars: vec![],
         },
         LinkUnit {
             archive: lib_arc,
             labels: lib_labels,
             source_lines: lib_lines,
+            vars: vec![],
         },
     ];
     assert!(matches!(

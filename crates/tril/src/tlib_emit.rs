@@ -5,7 +5,9 @@ use std::fmt::Write;
 
 use btvm::pkg_meta::{ContentHash, PackageMeta, SemVer};
 use btvm::tef::TefProgram;
-use tasm::tlib::{LinkUnit, TlibArchive, assemble_object, link_to_tef_with_meta};
+use tasm::tlib::{
+    LinkUnit, TlibArchive, assemble_object, assemble_object_with_vars, link_to_tef_with_meta,
+};
 
 use crate::ast::TopItem;
 use crate::check::{CompileKind, check_loaded_graph_with_kind};
@@ -26,7 +28,7 @@ mod stub;
 
 pub use dyna::{compile_graph_to_dyna, compile_graph_to_dyna_with_meta};
 use reloc::{emit_reloc_tasm_for_bin, emit_reloc_tasm_for_lib};
-use stub::build_tlib_stubs;
+use stub::{build_tlib_stubs, collect_module_stub_deps};
 
 pub(crate) struct FuncExportSpec {
     pub export_name: String,
@@ -54,12 +56,18 @@ pub(super) fn collect_exported_ast_spans(graph: &LoadedGraph) -> (SpanSet, SpanS
         if lmod.pkg_id != root_pkg {
             continue;
         }
+        let stub_deps = collect_module_stub_deps(lmod);
         for item in &lmod.program.items {
             match item {
-                TopItem::Struct(s) if s.is_pub && s.generics.is_empty() => {
+                TopItem::Struct(s)
+                    if s.generics.is_empty()
+                        && (s.is_pub || stub_deps.needed_types.contains(&s.name)) =>
+                {
                     for m in &s.methods {
                         if m.generics.is_empty()
-                            && (m.is_pub || m.name == "drop" || !s.implements.is_empty())
+                            && ((s.is_pub
+                                && (m.is_pub || m.name == "drop" || !s.implements.is_empty()))
+                                || stub_deps.needed_priv_fns.contains(&m.span))
                         {
                             fn_spans.insert((lmod.id, m.span));
                         }
@@ -72,10 +80,15 @@ pub(super) fn collect_exported_ast_spans(graph: &LoadedGraph) -> (SpanSet, SpanS
                         }
                     }
                 }
-                TopItem::Func(f) if f.is_pub && f.generics.is_empty() => {
+                TopItem::Func(f)
+                    if f.generics.is_empty()
+                        && (f.is_pub || stub_deps.needed_priv_fns.contains(&f.span)) =>
+                {
                     fn_spans.insert((lmod.id, f.span));
                 }
-                TopItem::Binding(b) if b.is_pub => {
+                TopItem::Binding(b)
+                    if b.is_pub || stub_deps.needed_priv_globals.contains(&b.span) =>
+                {
                     global_spans.insert((lmod.id, b.span));
                 }
                 _ => {}
@@ -223,7 +236,8 @@ pub fn compile_graph_to_tef_via_linker_with_meta(
     }
 
     let reloc_tasm = emit_reloc_tasm_for_bin(mir, &tlib_init_hooks, meta);
-    let (bin_archive, labels, source_lines) = assemble_object(&reloc_tasm).map_err(|err| {
+    let (bin_archive, labels, source_lines, vars) =
+        assemble_object_with_vars(&reloc_tasm).map_err(|err| {
         CompileError::new(
             Span::default(),
             format!(
@@ -237,12 +251,14 @@ pub fn compile_graph_to_tef_via_linker_with_meta(
         archive: bin_archive,
         labels,
         source_lines,
+        vars,
     });
     for archive in &graph.tlib_archives {
         units.push(LinkUnit {
             archive: (**archive).clone(),
             labels: Vec::new(),
             source_lines: Vec::new(),
+            vars: Vec::new(),
         });
     }
 

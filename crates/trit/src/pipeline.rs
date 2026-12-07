@@ -6,18 +6,24 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use tril::pkg_meta::{ContentHash, PackageMeta};
+use tril::pkg_meta::{ContentHash, PackageMeta, sha256};
 use tril::{CompileKind, diag::CompileError};
 
 mod build;
+mod extra;
 pub mod inspect;
 
-use crate::manifest::{
-    LoadedPackage, ProjectContext, TargetKind, build_package_graph_for_entry,
-    build_package_graph_with_report, collect_declared_dyna_dirs, find_lib_entry,
+use crate::cache::{
+    BuildOptions, CachedOutput, DepCache, TargetCacheRecord, check_target_fresh,
+    package_fingerprint, sanitize_cache_key, write_target_cache,
 };
-use build::{BuildClosure, build_lib_or_dyna_entry};
-pub use build::{build_context, update_context};
+use crate::manifest::{
+    LoadedPackage, ProjectContext, TargetKind, build_package_graph_cached_with_cache,
+    collect_declared_dyna_dirs, find_lib_entry,
+};
+use build::{BuildClosure, build_lib_or_dyna_entry, make_cache_ctx};
+pub use build::{build_context, build_context_with_build_options, update_context};
+pub use extra::{clean_context, debug_context, precompile_std_command};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EmitMode {
@@ -115,6 +121,80 @@ pub fn check_context(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), String> {
+    check_context_with_options(ctx, sel, BuildOptions::default(), out, err)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_single_target(
+    ctx: &ProjectContext,
+    pkg: &LoadedPackage,
+    entry: &Path,
+    entry_dir: PathBuf,
+    mount_self_lib: bool,
+    kind: CompileKind,
+    label: &str,
+    use_cache: bool,
+    cache_ctx: &mut crate::manifest::BuildCacheCtx<'_>,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let (graph, report) = build_package_graph_cached_with_cache(
+        pkg,
+        entry_dir,
+        mount_self_lib,
+        false,
+        None,
+        None,
+        Some(cache_ctx),
+    )?;
+    let mode_tag = format!("check:{label}:{}", entry.display());
+    let input_fp = package_fingerprint(
+        &pkg.dir,
+        &pkg.pkg_name,
+        pkg.semver,
+        &[entry],
+        &report.dep_fingerprints,
+        &cache_ctx.std_fp,
+        &mode_tag,
+    )?;
+    let cache_file = ctx
+        .target_dir
+        .join("tril")
+        .join("cache")
+        .join("targets")
+        .join(format!(
+            "{}.toml",
+            sanitize_cache_key(&format!("check__{label}__{}", pkg.pkg_name))
+        ));
+    if use_cache && check_target_fresh(&cache_file, &input_fp).is_some() {
+        let _ = writeln!(out, "   Fresh {} ({label})", pkg.pkg_name);
+        return Ok(());
+    }
+    tril::check_file_with_packages(entry, &graph, kind)
+        .map_err(|e| render_compile_error(entry, &e))?;
+    let _ = write_target_cache(
+        &cache_file,
+        &TargetCacheRecord {
+            version: 1,
+            input_fp,
+            outputs: Vec::new(),
+            locked: Vec::new(),
+            stored_dynas: Vec::new(),
+            extra_needs: Vec::new(),
+        },
+    );
+    let _ = writeln!(out, "   Checking {} ({label})", pkg.pkg_name);
+    Ok(())
+}
+
+pub fn check_context_with_options(
+    ctx: &ProjectContext,
+    sel: &TargetSelector,
+    opts: BuildOptions,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), String> {
+    let mut dep_cache = DepCache::default();
+    let mut cache_ctx = make_cache_ctx(ctx, opts.use_cache, opts.use_std_cache, &mut dep_cache)?;
     for pkg in &ctx.packages {
         match sel {
             TargetSelector::Lib => {
@@ -124,10 +204,18 @@ pub fn check_context(
                         pkg.pkg_name
                     ));
                 };
-                let graph = build_package_graph_for_entry(pkg, lib_root, false, false)?;
-                tril::check_file_with_packages(&lib_entry, &graph, CompileKind::Lib)
-                    .map_err(|e| render_compile_error(&lib_entry, &e))?;
-                let _ = writeln!(out, "   Checking {} (lib)", pkg.pkg_name);
+                check_single_target(
+                    ctx,
+                    pkg,
+                    &lib_entry,
+                    lib_root,
+                    false,
+                    CompileKind::Lib,
+                    "lib",
+                    opts.use_cache,
+                    &mut cache_ctx,
+                    out,
+                )?;
             }
             TargetSelector::Dyna => {
                 let Some((lib_root, lib_entry)) = find_lib_entry(&pkg.dir) else {
@@ -136,34 +224,66 @@ pub fn check_context(
                         pkg.pkg_name
                     ));
                 };
-                let graph = build_package_graph_for_entry(pkg, lib_root, false, false)?;
-                tril::check_file_with_packages(&lib_entry, &graph, CompileKind::Dyna)
-                    .map_err(|e| render_compile_error(&lib_entry, &e))?;
-                let _ = writeln!(out, "   Checking {} (dyna)", pkg.pkg_name);
+                check_single_target(
+                    ctx,
+                    pkg,
+                    &lib_entry,
+                    lib_root,
+                    false,
+                    CompileKind::Dyna,
+                    "dyna",
+                    opts.use_cache,
+                    &mut cache_ctx,
+                    out,
+                )?;
             }
             TargetSelector::Bin => {
                 let main_path = bin_entry(pkg)?;
-                let graph = build_package_graph_for_entry(pkg, pkg.dir.join("src"), true, false)?;
-                tril::check_file_with_packages(&main_path, &graph, CompileKind::Bin)
-                    .map_err(|e| render_compile_error(&main_path, &e))?;
-                let _ = writeln!(out, "   Checking {} (bin)", pkg.pkg_name);
+                check_single_target(
+                    ctx,
+                    pkg,
+                    &main_path,
+                    pkg.dir.join("src"),
+                    true,
+                    CompileKind::Bin,
+                    "bin",
+                    opts.use_cache,
+                    &mut cache_ctx,
+                    out,
+                )?;
             }
             TargetSelector::Example(name) => {
                 let ex_path = find_example_entry(pkg, name)?;
-                let graph =
-                    build_package_graph_for_entry(pkg, pkg.dir.join("examples"), true, false)?;
-                tril::check_file_with_packages(&ex_path, &graph, CompileKind::Bin)
-                    .map_err(|e| render_compile_error(&ex_path, &e))?;
-                let _ = writeln!(out, "   Checking {} (example '{name}')", pkg.pkg_name);
+                let label = format!("example '{name}'");
+                check_single_target(
+                    ctx,
+                    pkg,
+                    &ex_path,
+                    pkg.dir.join("examples"),
+                    true,
+                    CompileKind::Bin,
+                    &label,
+                    opts.use_cache,
+                    &mut cache_ctx,
+                    out,
+                )?;
             }
             TargetSelector::Default => {
                 let mut checked_any = false;
                 if pkg.kinds.contains(&TargetKind::Lib) {
                     if let Some((lib_root, lib_entry)) = find_lib_entry(&pkg.dir) {
-                        let graph = build_package_graph_for_entry(pkg, lib_root, false, false)?;
-                        tril::check_file_with_packages(&lib_entry, &graph, CompileKind::Lib)
-                            .map_err(|e| render_compile_error(&lib_entry, &e))?;
-                        let _ = writeln!(out, "   Checking {} (lib)", pkg.pkg_name);
+                        check_single_target(
+                            ctx,
+                            pkg,
+                            &lib_entry,
+                            lib_root,
+                            false,
+                            CompileKind::Lib,
+                            "lib",
+                            opts.use_cache,
+                            &mut cache_ctx,
+                            out,
+                        )?;
                         checked_any = true;
                     } else if pkg.kinds == [TargetKind::Lib] {
                         return Err(format!(
@@ -174,10 +294,18 @@ pub fn check_context(
                 }
                 if pkg.kinds.contains(&TargetKind::Dyna) {
                     if let Some((lib_root, lib_entry)) = find_lib_entry(&pkg.dir) {
-                        let graph = build_package_graph_for_entry(pkg, lib_root, false, false)?;
-                        tril::check_file_with_packages(&lib_entry, &graph, CompileKind::Dyna)
-                            .map_err(|e| render_compile_error(&lib_entry, &e))?;
-                        let _ = writeln!(out, "   Checking {} (dyna)", pkg.pkg_name);
+                        check_single_target(
+                            ctx,
+                            pkg,
+                            &lib_entry,
+                            lib_root,
+                            false,
+                            CompileKind::Dyna,
+                            "dyna",
+                            opts.use_cache,
+                            &mut cache_ctx,
+                            out,
+                        )?;
                         checked_any = true;
                     } else if pkg.kinds == [TargetKind::Dyna] {
                         return Err(format!(
@@ -189,11 +317,18 @@ pub fn check_context(
                 if pkg.kinds.contains(&TargetKind::Bin) {
                     let main_path = pkg.dir.join("src").join("main.tril");
                     if main_path.is_file() {
-                        let graph =
-                            build_package_graph_for_entry(pkg, pkg.dir.join("src"), true, false)?;
-                        tril::check_file_with_packages(&main_path, &graph, CompileKind::Bin)
-                            .map_err(|e| render_compile_error(&main_path, &e))?;
-                        let _ = writeln!(out, "   Checking {} (bin)", pkg.pkg_name);
+                        check_single_target(
+                            ctx,
+                            pkg,
+                            &main_path,
+                            pkg.dir.join("src"),
+                            true,
+                            CompileKind::Bin,
+                            "bin",
+                            opts.use_cache,
+                            &mut cache_ctx,
+                            out,
+                        )?;
                         checked_any = true;
                     } else if pkg.kinds == [TargetKind::Bin] {
                         return Err(format!(
@@ -355,6 +490,26 @@ pub fn run_context(
     err: &mut dyn Write,
     live_stdio: bool,
 ) -> Result<i32, String> {
+    run_context_with_options(
+        ctx,
+        sel,
+        opts,
+        BuildOptions::default(),
+        out,
+        err,
+        live_stdio,
+    )
+}
+
+pub fn run_context_with_options(
+    ctx: &ProjectContext,
+    sel: &TargetSelector,
+    opts: &RunOptions,
+    build_opts: BuildOptions,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    live_stdio: bool,
+) -> Result<i32, String> {
     if ctx.packages.len() > 1 {
         return Err(
             "`trit run` requires selecting a single package (`--manifest-path <pkg>/trit.toml`)"
@@ -365,8 +520,9 @@ pub fn run_context(
         TargetSelector::Default => TargetSelector::Bin,
         other => other.clone(),
     };
-    let artifact = build_context(ctx, &effective_sel, EmitMode::Tef, err)?
-        .ok_or_else(|| "no runnable binary target produced".to_string())?;
+    let artifact =
+        build_context_with_build_options(ctx, &effective_sel, EmitMode::Tef, build_opts, err)?
+            .ok_or_else(|| "no runnable binary target produced".to_string())?;
 
     let mut run_opts = opts.clone();
     run_opts.dyna_dirs = merged_dyna_dirs(ctx, &ctx.packages[0], false, &opts.dyna_dirs);
@@ -399,11 +555,29 @@ pub fn test_context(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<i32, String> {
+    test_context_with_options(ctx, filter, opts, BuildOptions::default(), out, err)
+}
+
+pub fn test_context_with_options(
+    ctx: &ProjectContext,
+    filter: Option<&str>,
+    opts: &RunOptions,
+    build_opts: BuildOptions,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<i32, String> {
     let tril_out = ctx.target_dir.join("tril");
     let tests_out = tril_out.join("tests");
     fs::create_dir_all(&tests_out)
         .map_err(|e| format!("failed to create '{}': {e}", tests_out.display()))?;
-    let mut test_acc = BuildClosure::default();
+    let mut dep_cache = DepCache::default();
+    let mut cache_ctx = make_cache_ctx(
+        ctx,
+        build_opts.use_cache,
+        build_opts.use_std_cache,
+        &mut dep_cache,
+    )?;
+    let mut test_acc = BuildClosure::new(build_opts.use_lockfile);
     for pkg in &ctx.packages {
         for d in collect_declared_dyna_dirs(pkg, true) {
             if !test_acc.search_dirs.contains(&d) {
@@ -421,6 +595,8 @@ pub fn test_context(
                 &tril_out,
                 EmitMode::Tef,
                 true,
+                build_opts.use_cache,
+                &mut cache_ctx,
                 &mut test_acc,
                 out,
             )?;
@@ -456,39 +632,80 @@ pub fn test_context(
                 continue;
             }
 
-            let (graph, report) = build_package_graph_with_report(
+            let (graph, report) = build_package_graph_cached_with_cache(
                 pkg,
                 tests_dir.clone(),
                 true,
                 true,
                 Some(&tril_out),
                 Some(&ctx.root_dir),
+                Some(&mut cache_ctx),
+            )?;
+            let input_fp = package_fingerprint(
+                &pkg.dir,
+                &pkg.pkg_name,
+                pkg.semver,
+                &[&test_path],
+                &report.dep_fingerprints,
+                &cache_ctx.std_fp,
+                &format!("test:{stem}"),
             )?;
             test_acc.absorb_report(report);
             test_acc.finalize(ctx, &tril_out)?;
-            let meta = PackageMeta::new(&pkg.pkg_name, pkg.semver, ContentHash::ZERO);
-            let compiled = tril::compile_file_to_tef_bytes_with_map_meta_and_packages(
-                &test_path,
-                Some(meta),
-                &graph,
-            );
-            let (bytes, map) = match compiled {
-                Ok(pair) => pair,
-                Err(e) => {
-                    let _ = writeln!(out, "test {test_name} ... FAILED (compile)");
-                    failed += 1;
-                    failures.push((test_name, render_compile_error(&test_path, &e)));
-                    continue;
-                }
-            };
-
             let artifact_stem = format!("{}__{stem}", pkg.pkg_name);
             let tef_path = tests_out.join(format!("{artifact_stem}.tef"));
             let map_path = tests_out.join(format!("{artifact_stem}.map"));
-            fs::write(&tef_path, bytes)
-                .map_err(|e| format!("failed to write '{}': {e}", tef_path.display()))?;
-            fs::write(&map_path, map)
-                .map_err(|e| format!("failed to write '{}': {e}", map_path.display()))?;
+            let cache_file = tril_out
+                .join("cache")
+                .join("targets")
+                .join(format!("test__{}.toml", sanitize_cache_key(&artifact_stem)));
+            let cached_fresh = build_opts.use_cache
+                && check_target_fresh(&cache_file, &input_fp).is_some()
+                && tef_path.is_file()
+                && map_path.is_file();
+            if !cached_fresh {
+                let meta = PackageMeta::new(&pkg.pkg_name, pkg.semver, ContentHash::ZERO);
+                let compiled = tril::compile_file_to_tef_bytes_with_map_meta_and_packages(
+                    &test_path,
+                    Some(meta),
+                    &graph,
+                );
+                let (bytes, map) = match compiled {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        let _ = writeln!(out, "test {test_name} ... FAILED (compile)");
+                        failed += 1;
+                        failures.push((test_name, render_compile_error(&test_path, &e)));
+                        continue;
+                    }
+                };
+                let tef_hash = sha256(&bytes).to_hex();
+                let map_hash = sha256(map.as_bytes()).to_hex();
+                fs::write(&tef_path, bytes)
+                    .map_err(|e| format!("failed to write '{}': {e}", tef_path.display()))?;
+                fs::write(&map_path, map)
+                    .map_err(|e| format!("failed to write '{}': {e}", map_path.display()))?;
+                let _ = write_target_cache(
+                    &cache_file,
+                    &TargetCacheRecord {
+                        version: 1,
+                        input_fp,
+                        outputs: vec![
+                            CachedOutput {
+                                path: tef_path.display().to_string(),
+                                sha256: tef_hash,
+                            },
+                            CachedOutput {
+                                path: map_path.display().to_string(),
+                                sha256: map_hash,
+                            },
+                        ],
+                        locked: Vec::new(),
+                        stored_dynas: Vec::new(),
+                        extra_needs: Vec::new(),
+                    },
+                );
+            }
 
             let mut run_opts = opts.clone();
             run_opts.dyna_dirs = merged_dyna_dirs(ctx, pkg, true, &opts.dyna_dirs);

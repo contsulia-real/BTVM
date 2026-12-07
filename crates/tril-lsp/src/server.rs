@@ -1,6 +1,7 @@
 //! Stateful JSON-RPC 2.0 request/notification dispatcher for `tril-lsp`.
 
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::index::{ProjectIndex, SEMANTIC_TOKEN_TYPES};
 use crate::transport::{read_message, write_message};
-use crate::uri::{LspPosition, normalize_path, uri_to_path};
+use crate::uri::{LineIndex, LspPosition, normalize_path, uri_to_path};
 use crate::workspace::{AnalysisSnapshot, analyze_document};
 
 pub struct LspServer {
@@ -86,6 +87,7 @@ impl LspServer {
                         "referencesProvider": true,
                         "documentSymbolProvider": true,
                         "workspaceSymbolProvider": true,
+                        "documentFormattingProvider": true,
                         "completionProvider": {
                             "triggerCharacters": [".", ":"]
                         },
@@ -177,6 +179,10 @@ impl LspServer {
                     .map(|path| self.ensure_index(&path).semantic_tokens(&path))
                     .unwrap_or_default();
                 Ok(json!({ "data": data }))
+            }
+            "textDocument/formatting" => {
+                let edits = self.format_document(params);
+                Ok(Value::Array(edits))
             }
             _ => Err((-32601, format!("method not supported: {method}"))),
         };
@@ -350,6 +356,34 @@ impl LspServer {
         self.published_diag_uris = next_published;
         self.cached = Some((snap, idx));
         Ok(())
+    }
+
+    fn format_document(&self, params: &Value) -> Vec<Value> {
+        let Some(path) = self.text_doc_path(params) else {
+            return Vec::new();
+        };
+        let Some(src) = self
+            .open_docs
+            .get(&path)
+            .cloned()
+            .or_else(|| fs::read_to_string(&path).ok())
+        else {
+            return Vec::new();
+        };
+        let Ok(formatted) = tril::fmt::format_source(&src) else {
+            return Vec::new();
+        };
+        if formatted == src {
+            return Vec::new();
+        }
+        let end_pos = LineIndex::new(&src).offset_to_position(&src, src.len());
+        vec![json!({
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": end_pos
+            },
+            "newText": formatted
+        })]
     }
 
     fn publish_diags<W: Write>(writer: &mut W, uri: &str, diags: &[Value]) -> io::Result<()> {

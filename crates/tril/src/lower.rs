@@ -276,6 +276,7 @@ fn compute_io_layout(
             i64::from(types.width_trits(pty))
         };
         params.push(MirParam {
+            name: String::new(),
             ty: pty,
             is_indirect,
             fp_offset: off,
@@ -378,7 +379,7 @@ fn lower_func(
         })
         .collect();
     let param_is_var: Vec<bool> = param_specs.iter().map(|&(_, iv, _)| iv).collect();
-    let (has_sret, params, io_size) = compute_io_layout(types, f.return_type, &param_specs);
+    let (has_sret, mut params, io_size) = compute_io_layout(types, f.return_type, &param_specs);
     if f.extern_link.is_some() {
         return MirFunc {
             id: f.id,
@@ -429,9 +430,10 @@ fn lower_func(
     };
 
     let mut entry_owned_params = Vec::new();
-    for (i, (pid, mp)) in f.params.iter().zip(&params).enumerate() {
+    for (i, (pid, mp)) in f.params.iter().zip(&mut params).enumerate() {
         ctx.param_info.insert(*pid, (i, mp.is_indirect));
         let v = &f.locals[pid.0];
+        mp.name = v.name.clone();
         ctx.local_tys.insert(*pid, v.ty);
         if v.is_move_param && types.needs_drop(v.ty) {
             let flag = ctx.alloc_local(format!("__drop_{}", v.name), Type::Bool);

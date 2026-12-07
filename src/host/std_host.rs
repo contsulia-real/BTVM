@@ -1,17 +1,22 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, File, OpenOptions};
 
 use super::{
-    ClockId, FileKind, Host, OpenFlags, SeekWhence, Stat, SysError, Timestamp,
-    pick_best_dyna_candidate, validate_relative_path,
+    ClockId, FileKind, Host, IoOpOutcome, OpenFlags, SeekWhence, Stat, SysError, Timestamp,
+    normalized_key, pick_best_dyna_candidate, validate_relative_path,
 };
 use crate::core::H;
+use crate::gui::{CursorKind, DrawCmd, GuiEvent, TextMetrics, TextureUpload, WindowConfig};
+use crate::perm::store::FilePermissionStore;
+use crate::perm::{
+    PermissionEnforcer, PermissionGrant, PermissionKind, PermissionRequest, ProgramIdentity,
+};
 use crate::pkg_meta::DynaNeed;
 
 const MAX_STD_DYNA_BYTES: u64 = 64 * 1024 * 1024;
@@ -56,6 +61,12 @@ pub struct StdHost {
     fds: BTreeMap<i64, StdFd>,
     args: Vec<String>,
     start: Instant,
+    perm_enforcer: PermissionEnforcer,
+    perm_store: Option<FilePermissionStore>,
+    session_in_use: bool,
+    manifest_fs_root: Option<Dir>,
+    #[cfg(feature = "gui")]
+    gui: Option<super::GuiBridge>,
 }
 
 impl StdHost {
@@ -77,7 +88,54 @@ impl StdHost {
             fds,
             args,
             start: Instant::now(),
+            perm_enforcer: PermissionEnforcer::new(false, false),
+            perm_store: None,
+            session_in_use: true,
+            manifest_fs_root: None,
+            #[cfg(feature = "gui")]
+            gui: None,
         }
+    }
+
+    #[cfg(feature = "gui")]
+    pub fn with_gui(mut self, gui: super::GuiBridge) -> Self {
+        self.gui = Some(gui);
+        self
+    }
+
+    pub fn with_sandbox_only(mut self, sandbox_only: bool) -> Self {
+        self.perm_enforcer.sandbox_only = sandbox_only;
+        self
+    }
+
+    pub fn with_interactive(mut self, interactive: bool) -> Self {
+        self.perm_enforcer.interactive = interactive;
+        self
+    }
+
+    pub fn with_permission_store(mut self, store: FilePermissionStore) -> Self {
+        self.perm_store = Some(store);
+        self
+    }
+
+    pub fn with_default_permission_store(mut self) -> Self {
+        self.perm_store = FilePermissionStore::open_default().ok();
+        self
+    }
+
+    pub fn set_manifest_fs_root(&mut self, root: &Path) -> io::Result<()> {
+        let dir = Dir::open_ambient_dir(root, ambient_authority())?;
+        self.manifest_fs_root = Some(dir);
+        Ok(())
+    }
+
+    pub fn with_manifest_fs_root(mut self, root: &Path) -> io::Result<Self> {
+        self.set_manifest_fs_root(root)?;
+        Ok(self)
+    }
+
+    pub fn set_session_in_use(&mut self, in_use: bool) {
+        self.session_in_use = in_use;
     }
 
     pub fn with_dyna_dirs(mut self, dyna_dirs: Vec<MountedDynaDir>) -> Self {
@@ -173,19 +231,34 @@ impl Host for StdHost {
     }
 
     fn open(&mut self, dir_id: i64, path: &str, flags: OpenFlags) -> Result<i64, SysError> {
-        let idx = usize::try_from(dir_id).map_err(|_| SysError::Enoent)?;
-        let mounted = self.dirs.get(idx).ok_or(SysError::Enoent)?;
         let rel = validate_relative_path(path)?;
-        if mounted.read_only && flags.needs_write_access() {
-            return Err(SysError::Eacces);
-        }
         let mut opts = OpenOptions::new();
         opts.read(flags.read)
             .write(flags.write)
             .create(flags.create)
             .truncate(flags.truncate)
             .append(flags.append);
-        let file = mounted.dir.open_with(&rel, &opts).map_err(map_io_error)?;
+        let file = if dir_id == -1 {
+            if self.manifest_fs_root.is_none() {
+                return Err(SysError::Enoent);
+            }
+            let key = normalized_key(path)?;
+            let kind = if flags.needs_write_access() {
+                PermissionKind::FsRw
+            } else {
+                PermissionKind::FsRead
+            };
+            self.authorize(kind, &key)?;
+            let root = self.manifest_fs_root.as_ref().ok_or(SysError::Enoent)?;
+            root.open_with(&rel, &opts).map_err(map_io_error)?
+        } else {
+            let idx = usize::try_from(dir_id).map_err(|_| SysError::Enoent)?;
+            let mounted = self.dirs.get(idx).ok_or(SysError::Enoent)?;
+            if mounted.read_only && flags.needs_write_access() {
+                return Err(SysError::Eacces);
+            }
+            mounted.dir.open_with(&rel, &opts).map_err(map_io_error)?
+        };
         let fd = self.alloc_fd();
         self.fds.insert(
             fd,
@@ -384,5 +457,225 @@ impl Host for StdHost {
                 .iter()
                 .map(|(k, b)| (k.clone(), b.as_slice())),
         )
+    }
+
+    fn set_program_identity(&mut self, identity: Option<ProgramIdentity>) {
+        self.perm_enforcer.set_identity(identity);
+    }
+
+    fn is_session_in_use(&self) -> bool {
+        #[cfg(feature = "gui")]
+        if let Some(gui) = &self.gui {
+            return self.session_in_use && gui.is_session_in_use();
+        }
+        self.session_in_use
+    }
+
+    fn request_permission(&mut self, req: &PermissionRequest<'_>) -> PermissionGrant {
+        if !self.perm_enforcer.interactive || self.perm_enforcer.sandbox_only {
+            return PermissionGrant::Deny;
+        }
+        #[cfg(feature = "gui")]
+        if let Some(gui) = &self.gui {
+            return gui.request_trusted_permission(req);
+        }
+        prompt_terminal_permission(req)
+    }
+
+    fn authorize(&mut self, kind: PermissionKind, target: &str) -> Result<(), SysError> {
+        let in_use = self.is_session_in_use();
+        #[cfg(feature = "gui")]
+        let gui_ref = self.gui.as_ref();
+        self.perm_enforcer
+            .authorize(kind, target, in_use, self.perm_store.as_mut(), |req| {
+                #[cfg(feature = "gui")]
+                if let Some(gui) = gui_ref {
+                    return gui.request_trusted_permission(req);
+                }
+                prompt_terminal_permission(req)
+            })
+    }
+
+    fn poll_waiters(&mut self, timeout_ms: u64) -> bool {
+        #[cfg(feature = "gui")]
+        if let Some(gui) = &self.gui {
+            return gui.wait_for_events(timeout_ms);
+        }
+        if timeout_ms > 0 {
+            std::thread::sleep(Duration::from_millis(timeout_ms.min(5)));
+        }
+        false
+    }
+
+    fn has_external_event_source(&self) -> bool {
+        #[cfg(feature = "gui")]
+        {
+            self.gui.is_some()
+        }
+        #[cfg(not(feature = "gui"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(feature = "gui")]
+    fn gui_open_window(&mut self, cfg: &WindowConfig) -> Result<i64, SysError> {
+        if self.gui.is_none() {
+            return Err(SysError::Enosys);
+        }
+        self.authorize(PermissionKind::GuiWindow, "")?;
+        if cfg.flags.fullscreen {
+            self.authorize(PermissionKind::GuiFullscreen, "")?;
+        }
+        self.gui.as_ref().ok_or(SysError::Enosys)?.open_window(cfg)
+    }
+
+    #[cfg(feature = "gui")]
+    fn gui_close_window(&mut self, win_id: i64) -> Result<(), SysError> {
+        self.gui
+            .as_ref()
+            .ok_or(SysError::Enosys)?
+            .close_window(win_id)
+    }
+
+    #[cfg(feature = "gui")]
+    fn gui_poll_events(
+        &mut self,
+        win_id: i64,
+        max_events: usize,
+        timeout_ms: i64,
+    ) -> IoOpOutcome<(Vec<GuiEvent>, usize)> {
+        let Some(gui) = &self.gui else {
+            return IoOpOutcome::Ready(Err(SysError::Enosys));
+        };
+        gui.poll_events(win_id, max_events, timeout_ms)
+    }
+
+    #[cfg(feature = "gui")]
+    fn gui_submit(
+        &mut self,
+        win_id: i64,
+        cmds: Vec<DrawCmd>,
+        _flags: i64,
+    ) -> Result<i64, SysError> {
+        self.gui
+            .as_ref()
+            .ok_or(SysError::Enosys)?
+            .submit(win_id, cmds)
+    }
+
+    #[cfg(feature = "gui")]
+    fn gui_texture_upload(&mut self, win_id: i64, upload: TextureUpload) -> Result<i64, SysError> {
+        self.gui
+            .as_ref()
+            .ok_or(SysError::Enosys)?
+            .texture_upload(win_id, upload)
+    }
+
+    #[cfg(feature = "gui")]
+    fn gui_texture_free(&mut self, win_id: i64, tex_id: i64) -> Result<(), SysError> {
+        self.gui
+            .as_ref()
+            .ok_or(SysError::Enosys)?
+            .texture_free(win_id, tex_id)
+    }
+
+    #[cfg(feature = "gui")]
+    fn gui_measure_text(
+        &mut self,
+        win_id: i64,
+        text: &str,
+        size_px: u32,
+        style: u32,
+    ) -> Result<TextMetrics, SysError> {
+        self.gui
+            .as_ref()
+            .ok_or(SysError::Enosys)?
+            .measure_text(win_id, text, size_px, style)
+    }
+
+    #[cfg(feature = "gui")]
+    fn gui_get_size(&self, win_id: i64) -> Result<(i64, i64), SysError> {
+        self.gui.as_ref().ok_or(SysError::Enosys)?.get_size(win_id)
+    }
+
+    #[cfg(feature = "gui")]
+    fn gui_get_scale_and_focus(&self, win_id: i64) -> Result<(i64, i64), SysError> {
+        self.gui
+            .as_ref()
+            .ok_or(SysError::Enosys)?
+            .get_scale_and_focus(win_id)
+    }
+
+    #[cfg(feature = "gui")]
+    fn gui_set_title(&mut self, win_id: i64, title: &str) -> Result<(), SysError> {
+        self.gui
+            .as_ref()
+            .ok_or(SysError::Enosys)?
+            .set_title(win_id, title)
+    }
+
+    #[cfg(feature = "gui")]
+    fn gui_set_cursor(&mut self, win_id: i64, cursor: CursorKind) -> Result<(), SysError> {
+        self.gui
+            .as_ref()
+            .ok_or(SysError::Enosys)?
+            .set_cursor(win_id, cursor)
+    }
+
+    #[cfg(feature = "gui")]
+    fn gui_set_fullscreen(&mut self, win_id: i64, enable: bool) -> Result<(), SysError> {
+        if self.gui.is_none() {
+            return Err(SysError::Enosys);
+        }
+        if enable {
+            self.authorize(PermissionKind::GuiFullscreen, "")?;
+        }
+        self.gui
+            .as_ref()
+            .ok_or(SysError::Enosys)?
+            .set_fullscreen(win_id, enable)
+    }
+
+    #[cfg(feature = "gui")]
+    fn gui_clipboard_get(&mut self, win_id: i64) -> Result<String, SysError> {
+        if self.gui.is_none() {
+            return Err(SysError::Enosys);
+        }
+        self.authorize(PermissionKind::GuiClipboardRead, "")?;
+        self.gui
+            .as_ref()
+            .ok_or(SysError::Enosys)?
+            .clipboard_get(win_id)
+    }
+
+    #[cfg(feature = "gui")]
+    fn gui_clipboard_set(&mut self, win_id: i64, text: &str) -> Result<(), SysError> {
+        if self.gui.is_none() {
+            return Err(SysError::Enosys);
+        }
+        self.authorize(PermissionKind::GuiClipboardWrite, "")?;
+        self.gui
+            .as_ref()
+            .ok_or(SysError::Enosys)?
+            .clipboard_set(win_id, text)
+    }
+}
+
+fn prompt_terminal_permission(req: &PermissionRequest<'_>) -> PermissionGrant {
+    let mut stderr = io::stderr();
+    let _ = stderr.write_all(req.format_objective_prompt().as_bytes());
+    let _ = stderr.flush();
+    let mut line = String::new();
+    let stdin = io::stdin();
+    let mut locked = stdin.lock();
+    if locked.read_line(&mut line).is_err() {
+        return PermissionGrant::Deny;
+    }
+    match line.trim() {
+        "1" => PermissionGrant::Always,
+        "2" => PermissionGrant::WhileInUse,
+        "3" => PermissionGrant::Once,
+        _ => PermissionGrant::Deny,
     }
 }

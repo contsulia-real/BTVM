@@ -3,12 +3,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use tril::perm::PermissionManifest;
 use tril::pkg_meta::{SemVer, VersionReq};
 
 mod graph;
 
 pub use graph::{
-    GraphBuildReport, build_package_graph_for_entry, build_package_graph_for_entry_with_emit,
+    BuildCacheCtx, GraphBuildReport, build_package_graph_cached_with_cache,
+    build_package_graph_for_entry, build_package_graph_for_entry_with_emit,
     build_package_graph_with_report,
 };
 
@@ -58,6 +60,51 @@ pub struct WorkspaceSection {
     pub members: Vec<String>,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum PermListField {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+#[derive(Clone, Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct PermissionsSection {
+    #[serde(default)]
+    pub net: Option<PermListField>,
+    #[serde(default)]
+    pub fs: Option<Vec<String>>,
+    #[serde(default)]
+    pub gui: Option<Vec<String>>,
+}
+
+impl PermissionsSection {
+    pub fn to_manifest(&self) -> Result<PermissionManifest, String> {
+        let mut rules = Vec::new();
+        if let Some(net) = &self.net {
+            match net {
+                PermListField::Single(s) => rules.push(format!("net:{s}")),
+                PermListField::Multiple(list) => {
+                    for s in list {
+                        rules.push(format!("net:{s}"));
+                    }
+                }
+            }
+        }
+        if let Some(fs_rules) = &self.fs {
+            for s in fs_rules {
+                rules.push(format!("fs:{s}"));
+            }
+        }
+        if let Some(gui_rules) = &self.gui {
+            for s in gui_rules {
+                rules.push(format!("gui:{s}"));
+            }
+        }
+        PermissionManifest::new(rules)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Default)]
 pub struct ManifestFile {
     pub package: Option<PackageSection>,
@@ -66,6 +113,7 @@ pub struct ManifestFile {
     #[serde(rename = "dev-dependencies", default)]
     pub dev_dependencies: BTreeMap<String, DepValue>,
     pub workspace: Option<WorkspaceSection>,
+    pub permissions: Option<PermissionsSection>,
 }
 
 #[derive(Clone, Debug)]
@@ -75,6 +123,7 @@ pub struct LoadedPackage {
     pub pkg_name: String,
     pub semver: SemVer,
     pub kinds: Vec<TargetKind>,
+    pub permissions: PermissionManifest,
 }
 
 #[derive(Clone, Debug)]
@@ -218,6 +267,15 @@ fn load_single_package(manifest_path: &Path) -> Result<LoadedPackage, String> {
         )
     })?;
     let kinds = parse_target_kinds(pkg, &dir)?;
+    let permissions = match &manifest.permissions {
+        Some(sec) => sec.to_manifest().map_err(|e| {
+            format!(
+                "invalid `[permissions]` in '{}': {e}",
+                manifest_path.display()
+            )
+        })?,
+        None => PermissionManifest::default(),
+    };
     let pkg_name = pkg.name.clone();
     Ok(LoadedPackage {
         dir,
@@ -225,6 +283,7 @@ fn load_single_package(manifest_path: &Path) -> Result<LoadedPackage, String> {
         pkg_name,
         semver,
         kinds,
+        permissions,
     })
 }
 

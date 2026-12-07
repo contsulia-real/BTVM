@@ -1,13 +1,23 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
+use std::sync::{Arc, Mutex};
 
 use crate::core::H;
-use crate::dyna::DynaImage;
+use crate::gui::{
+    CursorKind, DrawCmd, GuiEvent, MemoryDisplay, TextMetrics, TextureUpload, WindowConfig,
+};
+use crate::perm::{
+    MemoryPermissionStore, PermissionEnforcer, PermissionGrant, PermissionKind, PermissionRequest,
+    ProgramIdentity,
+};
 use crate::pkg_meta::DynaNeed;
 
 use super::{
-    ClockId, FileKind, Host, OpenFlags, SeekWhence, Stat, SysError, Timestamp, normalized_key,
-    pick_best_dyna_candidate,
+    ClockId, FileKind, Host, IoOpOutcome, OpenFlags, SeekWhence, Stat, SysError, Timestamp,
+    normalized_key, pick_best_dyna_candidate,
 };
+
+mod setup;
 
 #[derive(Clone, Debug)]
 struct MemDir {
@@ -15,6 +25,25 @@ struct MemDir {
     files: BTreeMap<String, Vec<u8>>,
     /// Optional synthetic file sizes for testing `SYS_STAT`/`SYS_SEEK` `EOVERFLOW`.
     synthetic_sizes: BTreeMap<String, u64>,
+}
+
+#[derive(Clone, Debug)]
+struct MemPipe {
+    buf: VecDeque<u8>,
+    closed_write: bool,
+    blocking: bool,
+    read_timeout_ms: Option<i64>,
+}
+
+type PermCallback = Box<dyn FnMut(&PermissionRequest<'_>) -> PermissionGrant + Send>;
+
+#[derive(Clone)]
+struct PermHandler(Arc<Mutex<PermCallback>>);
+
+impl fmt::Debug for PermHandler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PermHandler(..)")
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -31,6 +60,12 @@ enum MemFd {
         read: bool,
         write: bool,
         append: bool,
+    },
+    PipeRead {
+        pipe_id: usize,
+    },
+    PipeWrite {
+        pipe_id: usize,
     },
 }
 
@@ -56,6 +91,18 @@ pub struct MemoryHost {
     max_file_bytes: usize,
     /// Optional injected I/O failure for testing `EIO`.
     fail_next_io: bool,
+    perm_enforcer: PermissionEnforcer,
+    perm_store: Arc<Mutex<MemoryPermissionStore>>,
+    perm_handler: PermHandler,
+    session_in_use: bool,
+    prompt_count: usize,
+    last_prompt: Option<String>,
+    last_scope: Option<String>,
+    manifest_dir_id: Option<usize>,
+    pipes: BTreeMap<usize, MemPipe>,
+    next_pipe_id: usize,
+    poll_clock_step_ns: i128,
+    display: MemoryDisplay,
 }
 
 impl Default for MemoryHost {
@@ -86,137 +133,19 @@ impl MemoryHost {
             argv_len_overrides: BTreeMap::new(),
             max_file_bytes: DEFAULT_MEMORY_HOST_MAX_FILE_BYTES,
             fail_next_io: false,
+            perm_enforcer: PermissionEnforcer::new(false, true),
+            perm_store: Arc::new(Mutex::new(MemoryPermissionStore::new())),
+            perm_handler: PermHandler(Arc::new(Mutex::new(Box::new(|_| PermissionGrant::Deny)))),
+            session_in_use: true,
+            prompt_count: 0,
+            last_prompt: None,
+            last_scope: None,
+            manifest_dir_id: None,
+            pipes: BTreeMap::new(),
+            next_pipe_id: 0,
+            poll_clock_step_ns: 0,
+            display: MemoryDisplay::new(),
         }
-    }
-
-    pub fn set_max_file_bytes(&mut self, max_bytes: usize) {
-        self.max_file_bytes = max_bytes;
-    }
-
-    pub fn set_stdin(&mut self, data: impl Into<Vec<u8>>) {
-        self.stdin = data.into();
-        if let Some(MemFd::Stdin { pos }) = self.fds.get_mut(&0) {
-            *pos = 0;
-        }
-    }
-
-    pub fn stdout(&self) -> &[u8] {
-        &self.stdout
-    }
-
-    pub fn stderr(&self) -> &[u8] {
-        &self.stderr
-    }
-
-    pub fn set_args(&mut self, args: Vec<String>) {
-        self.args = args;
-    }
-
-    pub fn set_monotonic(&mut self, sec: i128, subsec_ns: i128, step_ns: i128) {
-        self.monotonic = (sec, subsec_ns);
-        self.monotonic_step_ns = step_ns;
-    }
-
-    pub fn set_realtime(&mut self, sec: i128, subsec_ns: i128) {
-        self.realtime = (sec, subsec_ns);
-    }
-
-    pub fn set_argc_override(&mut self, argc: Option<i128>) {
-        self.argc_override = argc;
-    }
-
-    pub fn set_argv_len_override(&mut self, index: usize, len: i128) {
-        self.argv_len_overrides.insert(index, len);
-    }
-
-    pub fn set_fail_next_io(&mut self, fail: bool) {
-        self.fail_next_io = fail;
-    }
-
-    pub fn mount_dyna_dir(&mut self) -> i64 {
-        let id = self.dyna_dirs.len() as i64;
-        self.dyna_dirs.push(BTreeMap::new());
-        id
-    }
-
-    pub fn mount_dyna_store(&mut self) -> i64 {
-        let id = self.dyna_stores.len() as i64;
-        self.dyna_stores.push(BTreeMap::new());
-        id
-    }
-
-    pub fn insert_store_dyna(
-        &mut self,
-        store_id: i64,
-        bytes: impl Into<Vec<u8>>,
-    ) -> Result<String, SysError> {
-        let idx = usize::try_from(store_id).map_err(|_| SysError::Enoent)?;
-        let store = self.dyna_stores.get_mut(idx).ok_or(SysError::Enoent)?;
-        let raw: Vec<u8> = bytes.into();
-        let mut img = DynaImage::from_bytes(&raw).map_err(|_| SysError::Einval)?;
-        if img.meta.content_hash.is_zero() {
-            img.meta.content_hash = img.compute_content_hash().map_err(|_| SysError::Einval)?;
-        }
-        let key = format!("{}/{}.dyna", img.meta.store_key(), img.meta.name);
-        store.insert(key.clone(), raw);
-        Ok(key)
-    }
-
-    pub fn insert_dyna(
-        &mut self,
-        dir_id: i64,
-        path: &str,
-        bytes: impl Into<Vec<u8>>,
-    ) -> Result<(), SysError> {
-        let idx = usize::try_from(dir_id).map_err(|_| SysError::Enoent)?;
-        let dir = self.dyna_dirs.get_mut(idx).ok_or(SysError::Enoent)?;
-        let key = normalized_key(path)?;
-        dir.insert(key, bytes.into());
-        Ok(())
-    }
-
-    pub fn mount_dyna(&mut self, path: &str, bytes: impl Into<Vec<u8>>) -> i64 {
-        if self.dyna_dirs.is_empty() {
-            self.mount_dyna_dir();
-        }
-        self.insert_dyna(0, path, bytes)
-            .expect("valid relative .dyna path in test mount");
-        0
-    }
-
-    pub fn mount_dir(&mut self, read_only: bool) -> i64 {
-        let id = self.dirs.len() as i64;
-        self.dirs.push(MemDir {
-            read_only,
-            files: BTreeMap::new(),
-            synthetic_sizes: BTreeMap::new(),
-        });
-        id
-    }
-
-    pub fn insert_file(
-        &mut self,
-        dir_id: i64,
-        path: &str,
-        data: impl Into<Vec<u8>>,
-    ) -> Result<(), SysError> {
-        let dir = self.dir_mut(dir_id)?;
-        let key = normalized_key(path)?;
-        dir.files.insert(key, data.into());
-        Ok(())
-    }
-
-    pub fn set_synthetic_file_size(
-        &mut self,
-        dir_id: i64,
-        path: &str,
-        size: u64,
-    ) -> Result<(), SysError> {
-        let dir = self.dir_mut(dir_id)?;
-        let key = normalized_key(path)?;
-        dir.files.entry(key.clone()).or_default();
-        dir.synthetic_sizes.insert(key, size);
-        Ok(())
     }
 
     pub fn read_file(&self, dir_id: i64, path: &str) -> Option<&[u8]> {
@@ -265,7 +194,21 @@ impl Host for MemoryHost {
                 *pos += n;
                 Ok(n)
             }
-            MemFd::Stdout | MemFd::Stderr => Err(SysError::Ebadf),
+            MemFd::Stdout | MemFd::Stderr | MemFd::PipeWrite { .. } => Err(SysError::Ebadf),
+            MemFd::PipeRead { pipe_id } => {
+                let pipe = self.pipes.get_mut(pipe_id).ok_or(SysError::Ebadf)?;
+                if pipe.buf.is_empty() {
+                    if pipe.closed_write {
+                        return Ok(0);
+                    }
+                    return Err(SysError::Eagain);
+                }
+                let n = pipe.buf.len().min(buf.len());
+                for slot in &mut buf[..n] {
+                    *slot = pipe.buf.pop_front().unwrap();
+                }
+                Ok(n)
+            }
             MemFd::File {
                 dir_id,
                 key,
@@ -301,7 +244,15 @@ impl Host for MemoryHost {
                 self.stderr.extend_from_slice(buf);
                 Ok(buf.len())
             }
-            MemFd::Stdin { .. } => Err(SysError::Ebadf),
+            MemFd::Stdin { .. } | MemFd::PipeRead { .. } => Err(SysError::Ebadf),
+            MemFd::PipeWrite { pipe_id } => {
+                let pipe = self.pipes.get_mut(pipe_id).ok_or(SysError::Ebadf)?;
+                if pipe.closed_write {
+                    return Err(SysError::Espipe);
+                }
+                pipe.buf.extend(buf);
+                Ok(buf.len())
+            }
             MemFd::File {
                 dir_id,
                 key,
@@ -339,9 +290,20 @@ impl Host for MemoryHost {
     }
 
     fn open(&mut self, dir_id: i64, path: &str, flags: OpenFlags) -> Result<i64, SysError> {
-        let idx = usize::try_from(dir_id).map_err(|_| SysError::Enoent)?;
-        let dir = self.dirs.get_mut(idx).ok_or(SysError::Enoent)?;
         let key = normalized_key(path)?;
+        let idx = if dir_id == -1 {
+            let manifest_idx = self.manifest_dir_id.ok_or(SysError::Enoent)?;
+            let kind = if flags.needs_write_access() {
+                PermissionKind::FsRw
+            } else {
+                PermissionKind::FsRead
+            };
+            self.authorize(kind, &key)?;
+            manifest_idx
+        } else {
+            usize::try_from(dir_id).map_err(|_| SysError::Enoent)?
+        };
+        let dir = self.dirs.get_mut(idx).ok_or(SysError::Enoent)?;
         if dir.read_only && flags.needs_write_access() {
             return Err(SysError::Eacces);
         }
@@ -371,12 +333,22 @@ impl Host for MemoryHost {
     }
 
     fn close(&mut self, fd: i64) -> Result<(), SysError> {
-        self.fds.remove(&fd).map(|_| ()).ok_or(SysError::Ebadf)
+        let removed = self.fds.remove(&fd).ok_or(SysError::Ebadf)?;
+        if let MemFd::PipeWrite { pipe_id } = removed
+            && let Some(pipe) = self.pipes.get_mut(&pipe_id)
+        {
+            pipe.closed_write = true;
+        }
+        Ok(())
     }
 
     fn seek(&mut self, fd: i64, offset: i64, whence: SeekWhence) -> Result<i64, SysError> {
         let (dir_id, key, cur) = match self.fds.get(&fd).ok_or(SysError::Ebadf)? {
-            MemFd::Stdin { .. } | MemFd::Stdout | MemFd::Stderr => return Err(SysError::Espipe),
+            MemFd::Stdin { .. }
+            | MemFd::Stdout
+            | MemFd::Stderr
+            | MemFd::PipeRead { .. }
+            | MemFd::PipeWrite { .. } => return Err(SysError::Espipe),
             MemFd::File {
                 dir_id, key, pos, ..
             } => (*dir_id, key.clone(), *pos),
@@ -401,7 +373,11 @@ impl Host for MemoryHost {
 
     fn stat(&mut self, fd: i64) -> Result<Stat, SysError> {
         match self.fds.get(&fd).ok_or(SysError::Ebadf)? {
-            MemFd::Stdin { .. } | MemFd::Stdout | MemFd::Stderr => Ok(Stat {
+            MemFd::Stdin { .. }
+            | MemFd::Stdout
+            | MemFd::Stderr
+            | MemFd::PipeRead { .. }
+            | MemFd::PipeWrite { .. } => Ok(Stat {
                 size: 0,
                 kind: FileKind::Stream,
             }),
@@ -479,5 +455,169 @@ impl Host for MemoryHost {
             }
         }
         pick_best_dyna_candidate(need, candidates)
+    }
+
+    fn set_program_identity(&mut self, identity: Option<ProgramIdentity>) {
+        self.perm_enforcer.set_identity(identity);
+    }
+
+    fn is_session_in_use(&self) -> bool {
+        self.session_in_use && self.display.any_window_focused_or_no_windows()
+    }
+
+    fn request_permission(&mut self, req: &PermissionRequest<'_>) -> PermissionGrant {
+        self.prompt_count += 1;
+        self.last_prompt = Some(req.format_objective_prompt());
+        self.last_scope = Some(req.display_scope());
+        let mut handler = self.perm_handler.0.lock().unwrap();
+        handler(req)
+    }
+
+    fn authorize(&mut self, kind: PermissionKind, target: &str) -> Result<(), SysError> {
+        let in_use = self.is_session_in_use();
+        let store_arc = Arc::clone(&self.perm_store);
+        let mut store = store_arc.lock().unwrap();
+        let prompt_count = &mut self.prompt_count;
+        let last_prompt = &mut self.last_prompt;
+        let last_scope = &mut self.last_scope;
+        let handler_arc = Arc::clone(&self.perm_handler.0);
+        self.perm_enforcer
+            .authorize(kind, target, in_use, Some(&mut *store), |req| {
+                *prompt_count += 1;
+                *last_prompt = Some(req.format_objective_prompt());
+                *last_scope = Some(req.display_scope());
+                let mut handler = handler_arc.lock().unwrap();
+                handler(req)
+            })
+    }
+
+    fn read_cooperative(&mut self, fd: i64, buf: &mut [u8]) -> IoOpOutcome<usize> {
+        if self.fail_next_io {
+            self.fail_next_io = false;
+            return IoOpOutcome::Ready(Err(SysError::Eio));
+        }
+        if let Some(&MemFd::PipeRead { pipe_id }) = self.fds.get(&fd) {
+            let Some(pipe) = self.pipes.get_mut(&pipe_id) else {
+                return IoOpOutcome::Ready(Err(SysError::Ebadf));
+            };
+            if !pipe.buf.is_empty() {
+                let n = pipe.buf.len().min(buf.len());
+                for slot in &mut buf[..n] {
+                    *slot = pipe.buf.pop_front().unwrap();
+                }
+                return IoOpOutcome::Ready(Ok(n));
+            }
+            if pipe.closed_write {
+                return IoOpOutcome::Ready(Ok(0));
+            }
+            if pipe.blocking {
+                return IoOpOutcome::WouldBlock {
+                    timeout_ms: pipe.read_timeout_ms,
+                };
+            }
+            return IoOpOutcome::Ready(Err(SysError::Eagain));
+        }
+        IoOpOutcome::Ready(self.read(fd, buf))
+    }
+
+    fn poll_waiters(&mut self, _timeout_ms: u64) -> bool {
+        if self.poll_clock_step_ns != 0 {
+            self.monotonic.1 += self.poll_clock_step_ns;
+        }
+        self.display.has_pending_events()
+            || self.fds.values().any(|fd| {
+                if let MemFd::PipeRead { pipe_id } = fd
+                    && let Some(pipe) = self.pipes.get(pipe_id)
+                {
+                    !pipe.buf.is_empty() || pipe.closed_write
+                } else {
+                    false
+                }
+            })
+    }
+
+    fn gui_open_window(&mut self, cfg: &WindowConfig) -> Result<i64, SysError> {
+        self.authorize(PermissionKind::GuiWindow, "")?;
+        if cfg.flags.fullscreen {
+            self.authorize(PermissionKind::GuiFullscreen, "")?;
+        }
+        self.display.open_window(cfg)
+    }
+
+    fn gui_close_window(&mut self, win_id: i64) -> Result<(), SysError> {
+        self.display.close_window(win_id)
+    }
+
+    fn gui_poll_events(
+        &mut self,
+        win_id: i64,
+        max_events: usize,
+        timeout_ms: i64,
+    ) -> IoOpOutcome<(Vec<GuiEvent>, usize)> {
+        self.display.poll_events(win_id, max_events, timeout_ms)
+    }
+
+    fn gui_submit(&mut self, win_id: i64, cmds: Vec<DrawCmd>, flags: i64) -> Result<i64, SysError> {
+        self.display.submit(win_id, cmds, flags)
+    }
+
+    fn gui_texture_upload(&mut self, win_id: i64, upload: TextureUpload) -> Result<i64, SysError> {
+        self.display.texture_upload(win_id, upload)
+    }
+
+    fn gui_texture_free(&mut self, win_id: i64, tex_id: i64) -> Result<(), SysError> {
+        self.display.texture_free(win_id, tex_id)
+    }
+
+    fn gui_measure_text(
+        &mut self,
+        win_id: i64,
+        text: &str,
+        size_px: u32,
+        style: u32,
+    ) -> Result<TextMetrics, SysError> {
+        self.display.measure_text(win_id, text, size_px, style)
+    }
+
+    fn gui_get_size(&self, win_id: i64) -> Result<(i64, i64), SysError> {
+        self.display.get_size(win_id)
+    }
+
+    fn gui_get_scale_and_focus(&self, win_id: i64) -> Result<(i64, i64), SysError> {
+        self.display.get_scale_and_focus(win_id)
+    }
+
+    fn gui_set_title(&mut self, win_id: i64, title: &str) -> Result<(), SysError> {
+        self.display.set_title(win_id, title)
+    }
+
+    fn gui_set_cursor(&mut self, win_id: i64, cursor: CursorKind) -> Result<(), SysError> {
+        self.display.set_cursor(win_id, cursor)
+    }
+
+    fn gui_set_fullscreen(&mut self, win_id: i64, enable: bool) -> Result<(), SysError> {
+        if self.display.window(win_id).is_none() {
+            return Err(SysError::Ebadf);
+        }
+        if enable {
+            self.authorize(PermissionKind::GuiFullscreen, "")?;
+        }
+        self.display.set_fullscreen(win_id, enable)
+    }
+
+    fn gui_clipboard_get(&mut self, win_id: i64) -> Result<String, SysError> {
+        if self.display.window(win_id).is_none() {
+            return Err(SysError::Ebadf);
+        }
+        self.authorize(PermissionKind::GuiClipboardRead, "")?;
+        self.display.clipboard_get(win_id)
+    }
+
+    fn gui_clipboard_set(&mut self, win_id: i64, text: &str) -> Result<(), SysError> {
+        if self.display.window(win_id).is_none() {
+            return Err(SysError::Ebadf);
+        }
+        self.authorize(PermissionKind::GuiClipboardWrite, "")?;
+        self.display.clipboard_set(win_id, text)
     }
 }

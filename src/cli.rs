@@ -3,7 +3,7 @@
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -12,6 +12,8 @@ use crate::host::{MountedDir, MountedDynaDir, StdHost};
 use crate::tef::TefProgram;
 use crate::vm::{ScheduleMode, Vm};
 
+pub mod debug;
+mod perm;
 mod report;
 mod symbols;
 #[cfg(test)]
@@ -25,19 +27,23 @@ const DEFAULT_TRACE_LIMIT: usize = 200;
 
 const HELP: &str = "\
 Usage:
-  btvm run <input.tef> [--schedule <round-robin|parallel>] [--backend <auto|interp|simd|jit|gpu>] [--no-simd] [--no-jit] [--no-gpu] [--profile] [--symbols <file.map>] [--trace] [--trace-limit <N>] [--max-steps <N>] [--dir <path>]... [--ro-dir <path>]... [--dyna-dir <path>]... [--store <path>]... [--no-local-dyna] [--memory <address>:<length>]... [-- <prog_args>...]
+  btvm run <input.tef> [--schedule <round-robin|parallel>] [--backend <auto|interp|simd|jit|gpu>] [--no-simd] [--no-jit] [--no-gpu] [--no-gui] [--sandbox] [--non-interactive] [--profile] [--symbols <file.map>] [--trace] [--trace-limit <N>] [--max-steps <N>] [--dir <path>]... [--ro-dir <path>]... [--dyna-dir <path>]... [--store <path>]... [--no-local-dyna] [--memory <address>:<length>]... [-- <prog_args>...]
+  btvm debug <input.tef> [--symbols <file.map> | --map <file.map>] [--cmd <command>]... [--sandbox] [--non-interactive] [--max-steps <N>] [--dir <path>]... [--ro-dir <path>]... [--dyna-dir <path>]... [--store <path>]... [--no-local-dyna] [-- <prog_args>...]
+  btvm perm <list | revoke <pkg_or_hash> [perm] | clear>
   btvm --help | -h
   btvm --version | -V
 ";
 
 enum Command {
     Run,
+    Debug,
 }
 
 enum CliAction {
     Help,
     Version,
     Run(Command, Box<Options>),
+    Perm(perm::PermAction),
 }
 
 struct Options {
@@ -45,6 +51,9 @@ struct Options {
     memory: Vec<(i128, usize)>,
     schedule: ScheduleMode,
     backend_config: BackendConfig,
+    no_gui: bool,
+    sandbox: bool,
+    non_interactive: bool,
     profile: bool,
     symbols: Option<PathBuf>,
     trace_limit: Option<usize>,
@@ -54,10 +63,11 @@ struct Options {
     dyna_stores: Vec<PathBuf>,
     no_local_dyna: bool,
     prog_args: Vec<String>,
+    debug_cmds: Vec<String>,
 }
 
 #[derive(Clone, Default)]
-struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
+pub struct SharedBuffer(pub(crate) Arc<Mutex<Vec<u8>>>);
 
 impl Write for SharedBuffer {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -90,6 +100,7 @@ impl Command {
     fn parse(arg: &OsStr) -> Result<Self, String> {
         match arg.to_str() {
             Some("run") => Ok(Self::Run),
+            Some("debug") => Ok(Self::Debug),
             _ => Err(format!("unknown command '{}'", arg.to_string_lossy())),
         }
     }
@@ -102,6 +113,9 @@ impl Command {
         let mut no_simd = false;
         let mut no_jit = false;
         let mut no_gpu = false;
+        let mut no_gui = false;
+        let mut sandbox = false;
+        let mut non_interactive = false;
         let mut profile = false;
         let mut symbols = None;
         let mut trace_enabled = false;
@@ -112,6 +126,7 @@ impl Command {
         let mut dyna_stores = Vec::new();
         let mut no_local_dyna = false;
         let mut prog_args = Vec::new();
+        let mut debug_cmds = Vec::new();
         while let Some(arg) = args.next() {
             if arg == "--" {
                 for rest in args {
@@ -184,16 +199,30 @@ impl Command {
                 Some("--no-simd") => no_simd = true,
                 Some("--no-jit") => no_jit = true,
                 Some("--no-gpu") => no_gpu = true,
+                Some("--no-gui") => no_gui = true,
+                Some("--sandbox") => sandbox = true,
+                Some("--non-interactive") => non_interactive = true,
                 Some("--profile") => profile = true,
-                Some("--symbols") => {
+                Some("--symbols" | "--map") => {
                     if symbols.is_some() {
-                        return Err("--symbols can only be specified once".into());
+                        return Err("--symbols/--map can only be specified once".into());
                     }
                     let path = args
                         .next()
                         .filter(|path| !looks_like_option(path))
                         .ok_or("--symbols requires a map file path")?;
                     symbols = Some(PathBuf::from(path));
+                }
+                Some("--cmd") => {
+                    if !matches!(self, Self::Debug) {
+                        return Err("--cmd is only supported with `btvm debug`".into());
+                    }
+                    let cmd = args
+                        .next()
+                        .ok_or("--cmd requires a debugger command string")?
+                        .into_string()
+                        .map_err(|_| "--cmd command must be valid UTF-8".to_string())?;
+                    debug_cmds.push(cmd);
                 }
                 Some("--trace") => trace_enabled = true,
                 Some("--trace-limit") => {
@@ -238,6 +267,9 @@ impl Command {
             memory,
             schedule: schedule.unwrap_or_default(),
             backend_config,
+            no_gui,
+            sandbox,
+            non_interactive,
             profile,
             symbols,
             trace_limit,
@@ -247,6 +279,7 @@ impl Command {
             dyna_stores,
             no_local_dyna,
             prog_args,
+            debug_cmds,
         })
     }
 
@@ -263,6 +296,9 @@ impl Command {
             memory,
             schedule,
             backend_config,
+            no_gui,
+            sandbox,
+            non_interactive,
             profile,
             symbols,
             trace_limit,
@@ -272,56 +308,79 @@ impl Command {
             dyna_stores,
             no_local_dyna,
             prog_args,
+            debug_cmds,
         } = options;
+        let auto_map = symbols.or_else(|| {
+            let candidate = input.with_extension("map");
+            candidate.is_file().then_some(candidate)
+        });
+        let symbols = match auto_map {
+            Some(path) => {
+                let text = fs::read_to_string(&path).map_err(|e| file_error("read", &path, e))?;
+                Some(SymbolMap::parse(&text)?)
+            }
+            None => None,
+        };
+        let program = TefProgram::from_bytes(&read_file(&input)?)?;
+
+        let interactive = live_stdio && !non_interactive && io::stdin().is_terminal();
+
         match self {
             Self::Run => {
-                let symbols = match symbols {
-                    Some(path) => {
-                        let text =
-                            fs::read_to_string(&path).map_err(|e| file_error("read", &path, e))?;
-                        Some(SymbolMap::parse(&text)?)
-                    }
-                    None => None,
-                };
-                let program = TefProgram::from_bytes(&read_file(&input)?)?;
-                let mut mounted = Vec::with_capacity(dirs.len());
-                for (path, read_only) in dirs {
-                    let dir = MountedDir::open(&path, read_only)
-                        .map_err(|e| file_error("open directory", &path, e))?;
-                    mounted.push(dir);
+                #[cfg(feature = "gui")]
+                if live_stdio && !no_gui && program.permissions.has_gui() {
+                    let gui_interactive = !non_interactive && !sandbox;
+                    let code = btvm_gui::run_gui_main_thread(move |gui_handle| {
+                        let mut stdout = io::stdout();
+                        let mut stderr = io::stderr();
+                        let res = (|| -> Result<i32, Box<dyn Error>> {
+                            let (mounted, mounted_dyna, mounted_stores) = mount_host_dirs(
+                                &input,
+                                dirs,
+                                dyna_dirs,
+                                dyna_stores,
+                                no_local_dyna,
+                            )?;
+                            let mut host = StdHost::stdio(mounted, prog_args)
+                                .with_dyna_dirs(mounted_dyna)
+                                .with_dyna_stores(mounted_stores)
+                                .with_default_permission_store()
+                                .with_sandbox_only(sandbox)
+                                .with_interactive(gui_interactive)
+                                .with_gui(crate::host::GuiBridge::new(gui_handle));
+                            let _ = host.set_manifest_fs_root(Path::new("."));
+                            run_vm_session(
+                                &program,
+                                host,
+                                schedule,
+                                backend_config,
+                                profile,
+                                trace_limit,
+                                max_steps,
+                                &memory,
+                                symbols.as_ref(),
+                                None,
+                                &mut stdout,
+                                &mut stderr,
+                                true,
+                            )
+                        })();
+                        match res {
+                            Ok(c) => c,
+                            Err(e) => {
+                                let _ = writeln!(stderr, "btvm: {e}");
+                                1
+                            }
+                        }
+                    })?;
+                    return Ok(code);
                 }
-                let mut mounted_dyna = Vec::with_capacity(dyna_dirs.len() + 1);
-                for path in dyna_dirs {
-                    let dir = MountedDynaDir::open(&path)
-                        .map_err(|e| file_error("open dyna directory", &path, e))?;
-                    mounted_dyna.push(dir);
-                }
-                let mut mounted_stores = Vec::with_capacity(dyna_stores.len() + 1);
-                for path in dyna_stores {
-                    let dir = MountedDynaDir::open(&path)
-                        .map_err(|e| file_error("open store directory", &path, e))?;
-                    mounted_stores.push(dir);
-                }
-                if !no_local_dyna {
-                    let parent = input
-                        .parent()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .unwrap_or_else(|| Path::new("."));
-                    if parent.is_dir()
-                        && let Ok(local_dir) = MountedDynaDir::open(parent)
-                    {
-                        mounted_dyna.push(local_dir);
-                    }
-                    let local_store = parent.join("dyna");
-                    if local_store.is_dir()
-                        && let Ok(store_dir) = MountedDynaDir::open(&local_store)
-                    {
-                        mounted_stores.push(store_dir);
-                    }
-                }
+                let _ = no_gui;
+                let (mounted, mounted_dyna, mounted_stores) =
+                    mount_host_dirs(&input, dirs, dyna_dirs, dyna_stores, no_local_dyna)?;
                 let guest_out = SharedBuffer::default();
                 let guest_err = SharedBuffer::default();
-                let host = if live_stdio {
+                let mut host = if live_stdio {
                     StdHost::stdio(mounted, prog_args)
                 } else {
                     StdHost::new(
@@ -333,70 +392,205 @@ impl Command {
                     )
                 }
                 .with_dyna_dirs(mounted_dyna)
-                .with_dyna_stores(mounted_stores);
+                .with_dyna_stores(mounted_stores)
+                .with_default_permission_store()
+                .with_sandbox_only(sandbox)
+                .with_interactive(interactive);
+                let _ = host.set_manifest_fs_root(Path::new("."));
+                run_vm_session(
+                    &program,
+                    host,
+                    schedule,
+                    backend_config,
+                    profile,
+                    trace_limit,
+                    max_steps,
+                    &memory,
+                    symbols.as_ref(),
+                    (!live_stdio).then_some((&guest_out, &guest_err)),
+                    out,
+                    err,
+                    live_stdio,
+                )
+            }
+            Self::Debug => {
+                let (mounted, mounted_dyna, mounted_stores) =
+                    mount_host_dirs(&input, dirs, dyna_dirs, dyna_stores, no_local_dyna)?;
+                let guest_out = SharedBuffer::default();
+                let guest_err = SharedBuffer::default();
+                let mut host = StdHost::new(
+                    Box::new(io::empty()),
+                    Box::new(guest_out.clone()),
+                    Box::new(guest_err.clone()),
+                    mounted,
+                    prog_args,
+                )
+                .with_dyna_dirs(mounted_dyna)
+                .with_dyna_stores(mounted_stores)
+                .with_default_permission_store()
+                .with_sandbox_only(sandbox)
+                .with_interactive(interactive);
+                let _ = host.set_manifest_fs_root(Path::new("."));
                 let mut vm = Vm::load_with_host(&program, Box::new(host))?;
-                vm.set_schedule_mode(schedule);
+                vm.set_schedule_mode(ScheduleMode::RoundRobin);
                 vm.set_backend_config(backend_config);
-                if profile {
-                    vm.enable_profiling(true);
-                }
-                if let Some(limit) = trace_limit {
-                    vm.enable_tracing(limit);
-                }
                 if let Some(limit) = max_steps {
                     vm.set_max_steps(Some(limit));
                 }
-                let state = vm.run();
-                if !live_stdio {
-                    out.write_all(&guest_out.0.lock().unwrap())?;
-                    err.write_all(&guest_err.0.lock().unwrap())?;
-                }
-                let used_syscall = vm.syscalls_executed() > 0;
-                // Keep Guest stdout strictly free of VM diagnostics when SYSCALL is used.
-                let mut memory_failed = false;
-                if used_syscall {
-                    if vm.any_faulted() {
-                        write_diagnostics(err, &vm, state, symbols.as_ref())?;
-                    }
-                    for (address, length) in memory {
-                        if !write_memory_view(err, None, &vm, address, length)? {
-                            memory_failed = true;
-                        }
-                    }
+                let code = if live_stdio {
+                    let stdin_lock = io::stdin();
+                    let mut reader = BufReader::new(stdin_lock.lock());
+                    debug::run_debug_session(
+                        vm,
+                        symbols,
+                        guest_out,
+                        guest_err,
+                        &debug_cmds,
+                        &mut reader,
+                        out,
+                        true,
+                    )?
                 } else {
-                    write_diagnostics(out, &vm, state, symbols.as_ref())?;
-                    for (address, length) in memory {
-                        if !write_memory_view(out, Some(err), &vm, address, length)? {
-                            memory_failed = true;
-                        }
-                    }
-                }
-                if let Some(prof) = vm.profile() {
-                    write_profile(err, &vm, prof, symbols.as_ref())?;
-                }
-                if trace_limit.is_some() {
-                    write_trace(err, &vm, symbols.as_ref())?;
-                }
-                if vm.step_limit_reached() {
-                    writeln!(
-                        err,
-                        "btvm: step limit exceeded after {} instructions",
-                        vm.executed_steps()
-                    )?;
-                }
-                if let Some(code) = vm.exit_code() {
-                    if code == 0 {
-                        return Ok(0);
-                    }
-                    let mapped = (code & 0xFF) as i32;
-                    return Ok(if mapped == 0 { 1 } else { mapped });
-                }
-                Ok(i32::from(
-                    vm.any_faulted() || vm.step_limit_reached() || memory_failed,
-                ))
+                    let mut reader = BufReader::new(stdin.unwrap_or_else(|| Box::new(io::empty())));
+                    debug::run_debug_session(
+                        vm,
+                        symbols,
+                        guest_out,
+                        guest_err,
+                        &debug_cmds,
+                        &mut reader,
+                        out,
+                        false,
+                    )?
+                };
+                Ok(code)
             }
         }
     }
+}
+
+type MountedHostDirs = (Vec<MountedDir>, Vec<MountedDynaDir>, Vec<MountedDynaDir>);
+
+#[allow(clippy::too_many_arguments)]
+fn run_vm_session(
+    program: &TefProgram,
+    host: StdHost,
+    schedule: ScheduleMode,
+    backend_config: BackendConfig,
+    profile: bool,
+    trace_limit: Option<usize>,
+    max_steps: Option<u64>,
+    memory: &[(i128, usize)],
+    symbols: Option<&SymbolMap>,
+    buffered_stdio: Option<(&SharedBuffer, &SharedBuffer)>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    live_stdio: bool,
+) -> Result<i32, Box<dyn Error>> {
+    let mut vm = Vm::load_with_host(program, Box::new(host))?;
+    vm.set_schedule_mode(schedule);
+    vm.set_backend_config(backend_config);
+    if profile {
+        vm.enable_profiling(true);
+    }
+    if let Some(limit) = trace_limit {
+        vm.enable_tracing(limit);
+    }
+    if let Some(limit) = max_steps {
+        vm.set_max_steps(Some(limit));
+    }
+    let state = vm.run();
+    if !live_stdio && let Some((guest_out, guest_err)) = buffered_stdio {
+        out.write_all(&guest_out.0.lock().unwrap())?;
+        err.write_all(&guest_err.0.lock().unwrap())?;
+    }
+    let used_syscall = vm.syscalls_executed() > 0;
+    let mut memory_failed = false;
+    if used_syscall {
+        if vm.any_faulted() {
+            write_diagnostics(err, &vm, state, symbols)?;
+        }
+        for &(address, length) in memory {
+            if !write_memory_view(err, None, &vm, address, length)? {
+                memory_failed = true;
+            }
+        }
+    } else {
+        write_diagnostics(out, &vm, state, symbols)?;
+        for &(address, length) in memory {
+            if !write_memory_view(out, Some(err), &vm, address, length)? {
+                memory_failed = true;
+            }
+        }
+    }
+    if let Some(prof) = vm.profile() {
+        write_profile(err, &vm, prof, symbols)?;
+    }
+    if trace_limit.is_some() {
+        write_trace(err, &vm, symbols)?;
+    }
+    if vm.step_limit_reached() {
+        writeln!(
+            err,
+            "btvm: step limit exceeded after {} instructions",
+            vm.executed_steps()
+        )?;
+    }
+    if let Some(code) = vm.exit_code() {
+        if code == 0 {
+            return Ok(0);
+        }
+        let mapped = (code & 0xFF) as i32;
+        return Ok(if mapped == 0 { 1 } else { mapped });
+    }
+    Ok(i32::from(
+        vm.any_faulted() || vm.step_limit_reached() || memory_failed,
+    ))
+}
+
+fn mount_host_dirs(
+    input: &Path,
+    dirs: Vec<(PathBuf, bool)>,
+    dyna_dirs: Vec<PathBuf>,
+    dyna_stores: Vec<PathBuf>,
+    no_local_dyna: bool,
+) -> Result<MountedHostDirs, Box<dyn Error>> {
+    let mut mounted = Vec::with_capacity(dirs.len());
+    for (path, read_only) in dirs {
+        let dir = MountedDir::open(&path, read_only)
+            .map_err(|e| file_error("open directory", &path, e))?;
+        mounted.push(dir);
+    }
+    let mut mounted_dyna = Vec::with_capacity(dyna_dirs.len() + 1);
+    for path in dyna_dirs {
+        let dir =
+            MountedDynaDir::open(&path).map_err(|e| file_error("open dyna directory", &path, e))?;
+        mounted_dyna.push(dir);
+    }
+    let mut mounted_stores = Vec::with_capacity(dyna_stores.len() + 1);
+    for path in dyna_stores {
+        let dir = MountedDynaDir::open(&path)
+            .map_err(|e| file_error("open store directory", &path, e))?;
+        mounted_stores.push(dir);
+    }
+    if !no_local_dyna {
+        let parent = input
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if parent.is_dir()
+            && let Ok(local_dir) = MountedDynaDir::open(parent)
+        {
+            mounted_dyna.push(local_dir);
+        }
+        let local_store = parent.join("dyna");
+        if local_store.is_dir()
+            && let Ok(store_dir) = MountedDynaDir::open(&local_store)
+        {
+            mounted_stores.push(store_dir);
+        }
+    }
+    Ok((mounted, mounted_dyna, mounted_stores))
 }
 
 fn looks_like_option(arg: &OsStr) -> bool {
@@ -438,6 +632,13 @@ where
     }
     if first == "--version" || first == "-V" {
         return Ok(CliAction::Version);
+    }
+    if first == "perm" {
+        let rest: Vec<_> = args.collect();
+        if rest.iter().any(|arg| arg == "--help" || arg == "-h") {
+            return Ok(CliAction::Help);
+        }
+        return perm::parse_perm_args(rest).map(CliAction::Perm);
     }
     let command = Command::parse(&first)?;
     let rest: Vec<_> = args.collect();
@@ -485,6 +686,13 @@ where
                 }
             }
         }
+        Ok(CliAction::Perm(action)) => match perm::run_perm_command(action, out) {
+            Ok(status) => status,
+            Err(error) => {
+                let _ = writeln!(err, "btvm: {error}");
+                1
+            }
+        },
         Err(error) => {
             if error.is_empty() {
                 let _ = err.write_all(HELP.as_bytes());

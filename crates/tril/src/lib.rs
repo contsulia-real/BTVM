@@ -5,6 +5,7 @@ pub mod btf_lit;
 pub mod check;
 pub mod codegen;
 pub mod diag;
+pub mod fmt;
 pub mod hir;
 pub mod lexer;
 pub mod lower;
@@ -13,6 +14,7 @@ pub mod module;
 pub mod opt;
 pub mod parser;
 pub mod span;
+pub mod stdlib;
 pub mod tlib_abi;
 pub mod tlib_emit;
 pub mod tlib_source;
@@ -30,7 +32,7 @@ use crate::diag::CompileError;
 use crate::mir::MirProgram;
 pub use crate::module::{PackageGraph, PackageId, PackageSpec};
 pub use btvm::dyna::DynaImage;
-pub use btvm::{pkg_meta, tef};
+pub use btvm::{perm, pkg_meta, tef};
 pub use tasm::tlib::TlibArchive;
 
 /// Precompiled `.tlib` package input for package graph construction.
@@ -125,6 +127,7 @@ pub fn build_simple_package_graph_with_deps(
     PackageGraph {
         root: PackageId(0),
         packages,
+        std_tlib: None,
     }
 }
 
@@ -427,6 +430,21 @@ pub fn compile_file_to_tef_bytes_with_map_meta_and_packages(
     meta: Option<btvm::pkg_meta::PackageMeta>,
     packages: &PackageGraph,
 ) -> Result<(Vec<u8>, String), CompileError> {
+    compile_file_to_tef_bytes_with_map_meta_perms_and_packages(
+        entry_path,
+        meta,
+        &btvm::perm::PermissionManifest::default(),
+        packages,
+    )
+}
+
+/// Like `compile_file_to_tef_bytes_with_map_meta_and_packages`, also embedding a `PermissionManifest`.
+pub fn compile_file_to_tef_bytes_with_map_meta_perms_and_packages(
+    entry_path: &Path,
+    meta: Option<btvm::pkg_meta::PackageMeta>,
+    permissions: &btvm::perm::PermissionManifest,
+    packages: &PackageGraph,
+) -> Result<(Vec<u8>, String), CompileError> {
     let (entry_src, stem, entry_file) = read_entry_parts(entry_path)?;
     let graph =
         module::load_program_with_packages(&entry_src, stem.as_deref(), &entry_file, packages)?;
@@ -439,6 +457,12 @@ pub fn compile_file_to_tef_bytes_with_map_meta_and_packages(
     } else {
         tlib_emit::compile_graph_to_tef_via_linker_with_meta(&graph, &mir, meta.as_ref())?
     };
+    if !permissions.is_empty() {
+        program.permissions = permissions.clone();
+        if program.meta.is_none() {
+            program.meta = Some(meta.unwrap_or_else(btvm::pkg_meta::PackageMeta::default_unnamed));
+        }
+    }
     if program.meta.is_some() {
         program.finalize_hash().map_err(|err| {
             CompileError::new(span::Span::default(), format!("TEF hash error: {err}"))

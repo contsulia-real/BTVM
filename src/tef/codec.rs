@@ -1,5 +1,6 @@
 use crate::core::{Trit, decode_balanced_i64, encode_balanced_i64, pack_5trits, unpack_5trits};
 use crate::memory::{MemoryError, Permissions};
+use crate::perm::PermissionManifest;
 use crate::pkg_meta::{ContentHash, DynaImport, DynaNeed, PackageMeta, SemVer};
 
 use super::{
@@ -240,19 +241,47 @@ pub(super) fn decode_tef(bytes: &[u8]) -> Result<TefProgram, TefError> {
         });
     }
 
-    let (meta, dyna_needs, dyna_imports) = if version == TEF_VERSION_V2 {
+    let (meta, permissions, dyna_needs, dyna_imports) = if version == TEF_VERSION_V2 {
         let has_meta = reader.read_int::<1>()?;
-        let meta = match has_meta {
-            0 => None,
+        let (meta, permissions) = match has_meta {
+            0 => (None, PermissionManifest::default()),
             1 => {
                 let name = reader.read_string("package meta name")?;
                 let version = reader.read_semver("package meta version")?;
                 let content_hash = reader.read_hash("package meta hash")?;
-                Some(PackageMeta {
-                    name,
-                    version,
-                    content_hash,
-                })
+                (
+                    Some(PackageMeta {
+                        name,
+                        version,
+                        content_hash,
+                    }),
+                    PermissionManifest::default(),
+                )
+            }
+            -1 => {
+                let name = reader.read_string("package meta name")?;
+                let version = reader.read_semver("package meta version")?;
+                let content_hash = reader.read_hash("package meta hash")?;
+                let perm_count = reader.read_int::<27>()?;
+                if perm_count < 0 {
+                    return Err(TefError::InvalidFormat(format!(
+                        "negative TEF permissions count {perm_count}"
+                    )));
+                }
+                reader.require((perm_count as u128).saturating_mul(27))?;
+                let mut rules = Vec::with_capacity(perm_count as usize);
+                for _ in 0..perm_count {
+                    rules.push(reader.read_string("permission rule")?);
+                }
+                let perms = PermissionManifest::new(rules).map_err(TefError::InvalidFormat)?;
+                (
+                    Some(PackageMeta {
+                        name,
+                        version,
+                        content_hash,
+                    }),
+                    perms,
+                )
             }
             other => {
                 return Err(TefError::InvalidFormat(format!(
@@ -306,9 +335,9 @@ pub(super) fn decode_tef(bytes: &[u8]) -> Result<TefProgram, TefError> {
                 slot_offset,
             });
         }
-        (meta, dyna_needs, dyna_imports)
+        (meta, permissions, dyna_needs, dyna_imports)
     } else {
-        (None, Vec::new(), Vec::new())
+        (None, PermissionManifest::default(), Vec::new(), Vec::new())
     };
 
     reader.finish()?;
@@ -316,6 +345,7 @@ pub(super) fn decode_tef(bytes: &[u8]) -> Result<TefProgram, TefError> {
         entry,
         segments,
         meta,
+        permissions,
         dyna_needs,
         dyna_imports,
     };
@@ -356,13 +386,28 @@ pub(super) fn encode_tef(program: &TefProgram) -> Result<Vec<u8>, TefError> {
     }
 
     if version == TEF_VERSION_V2 {
-        match &program.meta {
-            None => writer.write_int(0, 1),
-            Some(meta) => {
-                writer.write_int(1, 1);
-                writer.write_string(&meta.name);
-                writer.write_semver(meta.version);
-                writer.write_hash(&meta.content_hash);
+        if !program.permissions.is_empty() {
+            let meta = program.meta.as_ref().ok_or_else(|| {
+                TefError::InvalidFormat("TEF with permissions requires PackageMeta".into())
+            })?;
+            writer.write_int(-1, 1);
+            writer.write_string(&meta.name);
+            writer.write_semver(meta.version);
+            writer.write_hash(&meta.content_hash);
+            let rules = program.permissions.rules();
+            writer.write_int(rules.len() as i64, 27);
+            for rule in rules {
+                writer.write_string(rule);
+            }
+        } else {
+            match &program.meta {
+                None => writer.write_int(0, 1),
+                Some(meta) => {
+                    writer.write_int(1, 1);
+                    writer.write_string(&meta.name);
+                    writer.write_semver(meta.version);
+                    writer.write_hash(&meta.content_hash);
+                }
             }
         }
         writer.write_int(program.dyna_needs.len() as i64, 27);

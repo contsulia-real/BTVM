@@ -23,6 +23,7 @@ mod jit_bridge;
 mod region_cache;
 mod scheduler;
 mod syscall;
+mod syscall_gui;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -100,6 +101,11 @@ pub(crate) struct PendingJoin {
     pub next_pc: i64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PendingIo {
+    pub deadline_ns: Option<i128>,
+}
+
 #[derive(Debug)]
 pub struct Controller {
     id: i64,
@@ -108,6 +114,8 @@ pub struct Controller {
     pub(super) exec: ExecState,
     fault: Option<Fault>,
     pub(super) joining: Option<PendingJoin>,
+    pub(super) waiting_io: Option<PendingIo>,
+    pub(super) io_deadline_ns: Option<i128>,
 }
 
 impl Controller {
@@ -119,6 +127,8 @@ impl Controller {
             exec: ExecState::Running,
             fault: None,
             joining: None,
+            waiting_io: None,
+            io_deadline_ns: None,
         }
     }
 
@@ -142,8 +152,16 @@ impl Controller {
         self.fault.as_ref()
     }
 
-    pub fn is_waiting(&self) -> bool {
+    pub fn is_joining(&self) -> bool {
         self.joining.is_some()
+    }
+
+    pub fn is_waiting_io(&self) -> bool {
+        self.waiting_io.is_some()
+    }
+
+    pub fn is_waiting(&self) -> bool {
+        self.joining.is_some() || self.waiting_io.is_some()
     }
 
     pub(super) fn is_ready(&self) -> bool {
@@ -154,6 +172,8 @@ impl Controller {
         self.exec = ExecState::Faulted;
         self.fault = Some(fault);
         self.joining = None;
+        self.waiting_io = None;
+        self.io_deadline_ns = None;
     }
 }
 
@@ -280,6 +300,8 @@ impl Vm {
             ScheduleMode::default(),
             host,
         );
+        let identity = crate::perm::ProgramIdentity::from_program(program);
+        vm.host.set_program_identity(Some(identity));
         vm.link_program_dyna(program)?;
         Ok(vm)
     }
@@ -643,6 +665,36 @@ impl Vm {
     pub fn step(&mut self) -> ExecState {
         self.schedule(ScheduleMode::RoundRobin);
         self.exec_state()
+    }
+
+    /// Executes one instruction in round-robin order, returning `true` if progress occurred.
+    pub fn step_one(&mut self) -> bool {
+        if let Some(limit) = self.max_steps
+            && self.executed_steps >= limit
+        {
+            if self.exec_state() == ExecState::Running {
+                self.step_limit_reached = true;
+            }
+            self.flush_gpu_commands();
+            self.run_dyna_fini_all();
+            return false;
+        }
+        let progressed = self.schedule(ScheduleMode::RoundRobin);
+        if !progressed {
+            self.flush_gpu_commands();
+            self.run_dyna_fini_all();
+        }
+        progressed
+    }
+
+    pub fn decode_instruction_at(&self, pc: i64) -> Option<(crate::isa::Instruction, usize)> {
+        let mut cursor = i128::from(pc);
+        crate::isa::decode_instruction(&mut |len| {
+            let slice = self.inspect_memory(cursor, len)?;
+            cursor += len as i128;
+            Ok::<Vec<Trit>, MemoryError>(slice)
+        })
+        .ok()
     }
 
     pub fn run(&mut self) -> ExecState {

@@ -1,0 +1,12 @@
+[package]
+name = "btvm-gui"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+arboard = "3.7.0"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+fontdue = "0.9.5"
+pollster = "1.0.3"
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl", "vulkan", "dx12", "metal", "gles"] }
+winit = "0.30.13"

@@ -562,6 +562,7 @@ BIAS: .word 0
                 archive: lib_obj,
                 labels: vec![],
                 source_lines: vec![],
+                vars: vec![],
             }],
             Some("__dyna_init"),
             None,

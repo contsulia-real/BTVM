@@ -34,7 +34,7 @@ impl Vm {
     }
 
     fn wake_joiners(&mut self) {
-        if !self.controllers.iter().any(|c| c.is_waiting()) {
+        if !self.controllers.iter().any(Controller::is_joining) {
             return;
         }
         if self.vector_backend.has_any_device_state() {
@@ -72,6 +72,57 @@ impl Vm {
         }
     }
 
+    fn wake_waiting_io(&mut self, wait_if_idle: bool) -> bool {
+        if !self.controllers.iter().any(Controller::is_waiting_io) {
+            return false;
+        }
+        if !wait_if_idle {
+            let woke = self.host.poll_waiters(0);
+            let now_ns = self.host_monotonic_ns();
+            for controller in &mut self.controllers {
+                if let Some(pending) = controller.waiting_io
+                    && (woke || pending.deadline_ns.is_some_and(|d| now_ns >= d))
+                {
+                    controller.waiting_io = None;
+                }
+            }
+            return false;
+        }
+
+        let now_ns = self.host_monotonic_ns();
+        let min_rem_ns = self
+            .controllers
+            .iter()
+            .filter_map(|c| c.waiting_io.and_then(|p| p.deadline_ns))
+            .map(|d| d - now_ns)
+            .min();
+        let wait_ms = match min_rem_ns {
+            Some(rem) if rem <= 0 => 0,
+            Some(rem) => ((rem + 999_999) / 1_000_000).clamp(1, 1) as u64,
+            None if self.host.has_external_event_source() => 1,
+            None => 0,
+        };
+        let woke = self.host.poll_waiters(wait_ms);
+        let after_ns = self.host_monotonic_ns();
+        let mut any_woke = false;
+        for controller in &mut self.controllers {
+            if let Some(pending) = controller.waiting_io
+                && (woke || pending.deadline_ns.is_some_and(|d| after_ns >= d))
+            {
+                controller.waiting_io = None;
+                any_woke = true;
+            }
+        }
+        if any_woke {
+            return true;
+        }
+        self.host.has_external_event_source()
+            || self
+                .controllers
+                .iter()
+                .any(|c| c.waiting_io.is_some_and(|p| p.deadline_ns.is_some()))
+    }
+
     fn resolve_deadlock(&mut self) -> bool {
         if self
             .controllers
@@ -81,7 +132,22 @@ impl Vm {
             return false;
         }
 
-        // With no ready controllers, every live controller has one edge to a live target.
+        let mut faulted_any = false;
+        for controller in &mut self.controllers {
+            if controller.is_waiting_io() {
+                controller.fail(Fault {
+                    kind: FaultKind::ControllerDeadlock,
+                    pc: controller.pc,
+                    detail: None,
+                });
+                faulted_any = true;
+            }
+        }
+        if faulted_any {
+            self.wake_joiners();
+        }
+
+        // With no ready controllers, every live joining controller has one edge to a live target.
         // Repeatedly remove the vertices with no incoming edge. Only cycle members remain.
         let mut incoming = vec![0; self.controllers.len()];
         for join in self
@@ -95,7 +161,7 @@ impl Vm {
             .controllers
             .iter()
             .enumerate()
-            .filter(|(index, controller)| controller.is_waiting() && incoming[*index] == 0)
+            .filter(|(index, controller)| controller.is_joining() && incoming[*index] == 0)
             .map(|(index, _)| index)
             .collect();
         while let Some(index) = leaves.pop() {
@@ -112,10 +178,11 @@ impl Vm {
                     pc: controller.pc,
                     detail: None,
                 });
+                faulted_any = true;
             }
         }
         self.wake_joiners();
-        true
+        faulted_any || !self.controllers.iter().all(|c| !c.is_waiting())
     }
 
     fn ready_from(&self, start: usize) -> Option<usize> {
@@ -260,7 +327,11 @@ impl Vm {
     }
 
     pub(super) fn schedule(&mut self, mode: ScheduleMode) -> bool {
+        self.wake_waiting_io(false);
         let Some(index) = self.ready_from(self.cursor) else {
+            if self.wake_waiting_io(true) {
+                return true;
+            }
             return self.resolve_deadlock();
         };
         match mode {

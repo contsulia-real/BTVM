@@ -416,6 +416,25 @@ pub(crate) fn parse_source_comment(
     }
 }
 
+pub(crate) fn parse_var_comment(comment: &str) -> Option<(String, i64, i64, bool, String)> {
+    let trimmed = comment.trim().strip_prefix(';').unwrap_or(comment).trim();
+    let rest = trimmed.strip_prefix("var ")?.trim_start();
+    let mut parts = rest.split_whitespace();
+    let name = parts.next()?.to_string();
+    let fp_off: i64 = parts.next()?.parse().ok()?;
+    let width_trits: i64 = parts.next()?.parse().ok()?;
+    let indirect = match parts.next()? {
+        "0" => false,
+        "1" => true,
+        _ => return None,
+    };
+    let type_name = parts.next()?.to_string();
+    if parts.next().is_some() || name.is_empty() || type_name.is_empty() || width_trits <= 0 {
+        return None;
+    }
+    Some((name, fp_off, width_trits, indirect, type_name))
+}
+
 pub(crate) fn utf8_literal(input: &str) -> Checked<String> {
     let mut chars = input
         .strip_prefix('"')

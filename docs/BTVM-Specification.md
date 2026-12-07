@@ -846,6 +846,8 @@ len >= 1  ∧  addr >= -H  ∧  addr + len <= H + 1
 | `19` | `SYS_MEM_UNMAP` | `[addr, len, -, -]` | 按统一区间规则校验 `len >= 1 ∧ addr >= -H ∧ addr + len <= H + 1`，要求 `[addr, addr + len)` **完全处于已映射区间内**，且不得与本次 `SYSCALL` 自身的 `D_resp`（81T）区间重叠（否则原子报 `EINVAL`）。从映射表精确移除该子区间（必要时拆分原 `MemoryRegion`），并**清零或回收底层物理 Bank**（不再与任何映射相交的物理 Bank 立即从分片表移除，部分重叠的 Bank 仅清零被解除映射的 Trit 范围），保证后续重映射恒读出全零。返回 `r0 = 0, r1 = 0`。 |
 | `20` | `SYS_MEM_PROTECT` | `[addr, len, perms, -]` | 按统一区间规则校验区间合法、`perms` 合法且 `[addr, addr + len)` 完全处于已映射区间内；若与本次 `SYSCALL` 自身的 `D_resp`（81T）区间重叠且新权限不包含 `W`，同样原子报 `EINVAL`。精确更新该子区间权限（必要时拆分并合并相邻同权限区间），支持运行时 `RW → RX` 动态代码生成与保护页设置。返回 `r0 = 0, r1 = 0`。 |
 
+> **P2-C 网络系统调用延伸（规范草案）**：下一 9 进制分组 `36..=44`（`SYS_NET_*`）及四级按需提权能力模型详见 [docs/BTVM-Network-and-Permissions-Specification.md](BTVM-Network-and-Permissions-Specification.md)。
+
 ### 12.4 ATI v1（Application Ternary Interface）最小调用帧 ABI
 
 面向 P3 高级语言编译器与多控制器可重入汇编库，P2 冻结最小完整调用帧 ABI **ATI v1**（复杂复合类型、变长参数与泛型调用留待 P3 扩展）：
@@ -917,6 +919,7 @@ Rust 引擎新增 `src/host.rs` 定义 `pub trait Host`，将宿主 I/O、时钟
 
 - **P2-A（统一 `FP` 寻址/控制指令与 ATI v1）**：扩展控制器 27T `FP` 状态；在 `isa`/`tcim`/`vm`/`assembler`/`disassembler` 中实现统一 12 态寻址描述符（`+4` 逃逸 2T 子标记整合 4 态 `FP` 相对与 `next`）、统一 `SPAWN [Dcid], target, [Afp]`、新增 `GETFP`/`SETFP` 与 `.utf8` 汇编指令；同步更新仓内既有测试与示例，并新增 ATI v1 递归调用与多控制器共享代码重入验收测试。
 - **P2-B（原生 `SYSCALL`、动态内存、沙箱 I/O 与 `Host` 接口）**：实现顶层 `id = 75 SYSCALL`、`src/host.rs`（`Host` trait、`StdHost`、`MemoryHost`）、13 个原生系统调用（含双模式 9T/1T 流、沙箱目录防逃逸、精确子区间 `MEM_MAP`/`MEM_UNMAP` 清零回收/`MEM_PROTECT`、`SYS_EXIT` 全局退出）以及 CLI `--dir`/`--ro-dir`/`-- <args>`；通过端到端验收测试与新示范程序（如沙箱文件读写 + 动态栈递归 + 命令行交互程序）。
+- **P2-C（网络系统调用与四级按需提权，规范草案待实现）**：在 [docs/BTVM-Network-and-Permissions-Specification.md](BTVM-Network-and-Permissions-Specification.md) 中冻结 `36..=44` 网络原语、`WaitingIo` 多控制器非阻塞协作调度与「开发声明 + 运行期四级按需提权」安全模型。
 
 ### 13.4 暂缓
 

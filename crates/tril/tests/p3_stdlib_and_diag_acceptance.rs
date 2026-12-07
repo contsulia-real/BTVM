@@ -606,6 +606,7 @@ fn package_isolation_and_diamond_dependency_type_interchange() {
 
     let pkg_graph = PackageGraph {
         root: PackageId(0),
+        std_tlib: None,
         packages: vec![
             PackageSpec {
                 id: PackageId(0),

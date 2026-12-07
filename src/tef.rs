@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::core::{H, M, Trit, validate_trit};
+use crate::host::MemoryHost;
 use crate::memory::{Memory, MemoryRegion, Permissions};
+use crate::perm::PermissionManifest;
 use crate::pkg_meta::{
     ContentHash, DynaImport, DynaNeed, PackageMeta, sha256, validate_import_tables,
 };
@@ -34,6 +36,7 @@ pub struct TefProgram {
     /// Segments in file declaration order.
     pub segments: Vec<TefSegment>,
     pub meta: Option<PackageMeta>,
+    pub permissions: PermissionManifest,
     pub dyna_needs: Vec<DynaNeed>,
     pub dyna_imports: Vec<DynaImport>,
 }
@@ -252,13 +255,18 @@ impl TefProgram {
             entry,
             segments,
             meta: None,
+            permissions: PermissionManifest::default(),
             dyna_needs: Vec::new(),
             dyna_imports: Vec::new(),
         }
     }
 
     pub fn format_version(&self) -> i64 {
-        if self.meta.is_none() && self.dyna_needs.is_empty() && self.dyna_imports.is_empty() {
+        if self.meta.is_none()
+            && self.permissions.is_empty()
+            && self.dyna_needs.is_empty()
+            && self.dyna_imports.is_empty()
+        {
             TEF_VERSION
         } else {
             TEF_VERSION_V2
@@ -318,9 +326,7 @@ impl TefProgram {
     }
 
     pub fn load_vm(&self) -> Result<Vm, TefError> {
-        let mut vm = Vm::new(self.to_memory()?, self.entry);
-        vm.link_program_dyna(self)?;
-        Ok(vm)
+        Vm::load_with_host(self, Box::new(MemoryHost::new()))
     }
 
     pub(crate) fn validated_index(&self) -> Result<SegmentIndex, TefError> {
@@ -350,6 +356,14 @@ impl TefProgram {
         self.validate_entry(&index)?;
         if let Some(meta) = &self.meta {
             meta.validate().map_err(TefError::InvalidFormat)?;
+        }
+        self.permissions
+            .validate()
+            .map_err(TefError::InvalidFormat)?;
+        if !self.permissions.is_empty() && self.meta.is_none() {
+            return Err(TefError::InvalidFormat(
+                "TEF with permissions requires PackageMeta".into(),
+            ));
         }
         validate_import_tables(
             &self.dyna_needs,

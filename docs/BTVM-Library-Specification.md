@@ -99,6 +99,11 @@ test_helper = { path = "../test_helper" }
 
 [workspace]
 members = ["crates/math_core", "crates/my_app"]
+
+# 权限清单字段（P2-C，仅允许声明精确权限，严禁携带说明/理由文本），详见 BTVM-Network-and-Permissions-Specification.md：
+# [permissions]
+# net = ["connect:127.0.0.1:8080", "listen:127.0.0.1:9000"]
+# fs = ["read:assets", "rw:saves"]
 ```
 
 ### 2.4 `trit` CLI、pnpm+Nix Hybrid Store 与 `trit.lock`

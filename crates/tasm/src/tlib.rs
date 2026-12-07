@@ -18,7 +18,7 @@ mod tests;
 
 pub(crate) use linker::merge_live_dyna_tables;
 pub use linker::{LinkUnit, link_to_tef, link_to_tef_with_meta};
-pub use object::assemble_object;
+pub use object::{DebugVar, assemble_object, assemble_object_with_vars};
 
 /// Distinct 9-trit magic header identifying precompiled `.tlib` archives.
 pub const TLIB_MAGIC: [Trit; 9] = [1, -1, 1, 0, -1, 1, 1, 0, -1];

@@ -12,6 +12,7 @@ use btvm::tef::{TefError, TefProgram};
 
 use crate::directives::{
     format_dyna_import_directive, format_dyna_need_directive, format_meta_directive,
+    format_perm_directive,
 };
 
 /// Renders a valid TEF program, retaining segment order and every initialized trit.
@@ -19,6 +20,9 @@ pub fn disassemble(program: &TefProgram) -> String {
     let mut output = String::new();
     if let Some(meta) = &program.meta {
         format_meta_directive(&mut output, meta);
+    }
+    for rule in program.permissions.rules() {
+        format_perm_directive(&mut output, rule);
     }
     for need in &program.dyna_needs {
         format_dyna_need_directive(&mut output, need);
@@ -303,6 +307,7 @@ mod tests {
                 },
             ],
             meta: None,
+            permissions: Default::default(),
             dyna_needs: Vec::new(),
             dyna_imports: Vec::new(),
         };
@@ -343,6 +348,7 @@ mod tests {
                 data: Vec::new(),
             }],
             meta: None,
+            permissions: Default::default(),
             dyna_needs: Vec::new(),
             dyna_imports: Vec::new(),
         };
@@ -390,6 +396,7 @@ mod tests {
                     data,
                 }],
                 meta: None,
+                permissions: Default::default(),
                 dyna_needs: Vec::new(),
                 dyna_imports: Vec::new(),
             };
@@ -404,6 +411,8 @@ mod tests {
     fn tef_v2_metadata_and_dyna_imports_round_trip() {
         let src = r#"
 .meta "my_app", "1.2.3"
+.perm "gui:window"
+.perm "net:connect:127.0.0.1:8080"
 .dyna_need "math", ">=1.0.0, <2.0.0"
 .dyna_import 0, "add", 12345, __iat_add
 .entry __start
@@ -423,6 +432,8 @@ __iat_add:
 
         let disasm = disassemble(&decoded);
         assert!(disasm.contains(".meta \"my_app\", \"1.2.3\","));
+        assert!(disasm.contains(".perm \"gui:window\""));
+        assert!(disasm.contains(".perm \"net:connect:127.0.0.1:8080\""));
         assert!(disasm.contains(".dyna_need \"math\", \">=1.0.0, <2.0.0\","));
         assert!(disasm.contains(".dyna_import 0, \"add\", 12345, -4096"));
         let reassembled = assemble(&disasm).unwrap();

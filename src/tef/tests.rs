@@ -511,6 +511,11 @@ fn tef_v2_round_trips_meta_needs_imports_and_content_hash() {
             SemVer::new(1, 4, 2),
             ContentHash::ZERO,
         )),
+        permissions: crate::perm::PermissionManifest::new(vec![
+            "net:connect:127.0.0.1:8080".into(),
+            "gui:window".into(),
+        ])
+        .unwrap(),
         dyna_needs: vec![DynaNeed {
             name: "math_dll".into(),
             version_req: "^1.0.0".into(),
@@ -532,4 +537,9 @@ fn tef_v2_round_trips_meta_needs_imports_and_content_hash() {
     let parsed = TefProgram::from_bytes(&bytes).unwrap();
     assert_eq!(parsed, prog);
     assert_eq!(parsed.compute_content_hash().unwrap(), hash);
+
+    // Tampering with a permission rule changes compute_content_hash().
+    let mut tampered = parsed.clone();
+    tampered.permissions = crate::perm::PermissionManifest::new(vec!["net:all".into()]).unwrap();
+    assert_ne!(tampered.compute_content_hash().unwrap(), hash);
 }

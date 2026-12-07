@@ -6,7 +6,7 @@ use btvm::memory::Permissions;
 use btvm::pkg_meta::{DynaImport, DynaNeed, PackageMeta};
 use btvm::tef::{TefProgram, TefSegment};
 
-use super::object::{ExecLabel, SourceLineEntry};
+use super::object::{DebugVar, ExecLabel, SourceLineEntry};
 use super::{RelocKind, RelocTarget, SectionKind, TlibArchive, TlibError};
 
 const SEG_GAP_TRITS: i64 = 4_096;
@@ -17,6 +17,7 @@ pub struct LinkUnit {
     pub archive: TlibArchive,
     pub labels: Vec<ExecLabel>,
     pub source_lines: Vec<SourceLineEntry>,
+    pub vars: Vec<DebugVar>,
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
@@ -415,6 +416,7 @@ pub fn link_to_tef_with_meta(
         entry,
         segments,
         meta: effective_meta,
+        permissions: Default::default(),
         dyna_needs,
         dyna_imports,
     };
@@ -426,11 +428,24 @@ pub fn link_to_tef_with_meta(
     // 5. Build `# BTVM symbol map v1`.
     let mut map_labels: Vec<(i64, String)> = Vec::new();
     let mut map_lines: Vec<(i64, String, u32)> = Vec::new();
+    let mut map_vars: Vec<(String, String, i64, i64, bool, String)> = Vec::new();
     for (uidx, unit) in units.iter().enumerate() {
         for &(sec, off, ref name) in &unit.labels {
             let sref = SecRef { unit: uidx, sec };
             if let Some(&base) = sec_bases.get(&sref) {
                 map_labels.push((base + off, name.clone()));
+            }
+        }
+        for exp in &unit.archive.exports {
+            let sref = SecRef {
+                unit: uidx,
+                sec: exp.section,
+            };
+            if let Some(sec) = unit.archive.sections.get(exp.section as usize)
+                && sec.kind == SectionKind::Code
+                && let Some(&base) = sec_bases.get(&sref)
+            {
+                map_labels.push((base + exp.offset, exp.name.clone()));
             }
         }
         for &(sec, off, ref file, ln) in &unit.source_lines {
@@ -439,11 +454,33 @@ pub fn link_to_tef_with_meta(
                 map_lines.push((base + off, file.clone(), ln));
             }
         }
+        for v in &unit.vars {
+            let sref = SecRef {
+                unit: uidx,
+                sec: v.section,
+            };
+            if sec_bases.contains_key(&sref) {
+                map_vars.push((
+                    v.func_label.clone(),
+                    v.name.clone(),
+                    v.fp_offset,
+                    v.width_trits,
+                    v.indirect,
+                    v.type_name.clone(),
+                ));
+            }
+        }
     }
     map_labels.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     map_labels.dedup();
     map_lines.sort_by_key(|a| a.0);
     map_lines.dedup_by_key(|(pc, _, _)| *pc);
+    map_vars.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    map_vars.dedup();
 
     let mut map = String::from("# BTVM symbol map v1\n");
     for (pc, name) in map_labels {
@@ -451,6 +488,13 @@ pub fn link_to_tef_with_meta(
     }
     for (pc, file, ln) in map_lines {
         let _ = writeln!(map, "S {pc} {file}:{ln}");
+    }
+    for (func_label, name, fp_off, width, indirect, ty_name) in map_vars {
+        let _ = writeln!(
+            map,
+            "V {func_label} {name} {fp_off} {width} {} {ty_name}",
+            u8::from(indirect)
+        );
     }
     Ok((program, map))
 }

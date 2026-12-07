@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/btvm-gpu", "crates/btvm-jit", "crates/btvm-simd", "crates/tasm", "crates/tril", "crates/tril-lsp", "crates/trit"]
+members = [".", "crates/btvm-gpu", "crates/btvm-gui", "crates/btvm-jit", "crates/btvm-simd", "crates/tasm", "crates/tril", "crates/tril-lsp", "crates/trit"]
 resolver = "3"
 
 [package]
@@ -8,14 +8,16 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-default = ["std-host", "simd", "jit", "gpu"]
+default = ["std-host", "simd", "jit", "gpu", "gui"]
 simd = ["dep:btvm-simd"]
 jit = ["dep:btvm-jit"]
 gpu = ["dep:btvm-gpu"]
+gui = ["std-host", "dep:btvm-gui"]
 std-host = ["dep:cap-std"]
 
 [dependencies]
 btvm-gpu = { path = "crates/btvm-gpu", optional = true }
+btvm-gui = { path = "crates/btvm-gui", optional = true }
 btvm-jit = { path = "crates/btvm-jit", optional = true }
 btvm-simd = { path = "crates/btvm-simd", optional = true }
 cap-std = { version = "4.0.3", optional = true }

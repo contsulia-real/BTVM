@@ -6,12 +6,15 @@ use std::fmt::Write;
 use tasm::tlib::{StubKind, TlibStub};
 
 use crate::ast::{
-    BindingStmt, EnumDecl, ExtendDecl, FuncDecl, GenericParam, InterfaceDecl, Mutability,
-    SelfParam, StructDecl, TopItem, TypeArg, TypeRef, UseDecl, UseKind,
+    BindingStmt, EnumDecl, ExtendDecl, FuncDecl, GenericParam, Mutability, SelfParam, StructDecl,
+    TopItem, TypeArg, TypeRef, UseDecl, UseKind,
 };
 use crate::lexer::{TokenKind, tokenize};
-use crate::module::{LoadedGraph, LoadedModule, ModuleId};
+use crate::module::{LoadedGraph, LoadedModule, ModuleId, STD_PKG};
 use crate::span::Span;
+
+mod deps;
+pub(super) use deps::collect_module_stub_deps;
 
 use super::LibExportPlan;
 
@@ -137,171 +140,6 @@ fn format_extern_suffix(sym: &str, abi_fp: i64, is_dyna: bool) -> String {
     format!(" {kw} \"{}\" {}", sym.escape_default(), abi_fp)
 }
 
-fn collect_type_ref_names(ty: &TypeRef, out: &mut Vec<String>) {
-    if let Some(elems) = &ty.tuple_elems {
-        for el in elems {
-            collect_type_ref_names(el, out);
-        }
-        return;
-    }
-    if let Some(sig) = &ty.func_sig {
-        for (_, pty) in &sig.params {
-            collect_type_ref_names(pty, out);
-        }
-        collect_type_ref_names(&sig.ret, out);
-        return;
-    }
-    if let Some(name) = ty.single_name() {
-        out.push(name.to_string());
-    }
-    for arg in &ty.generics {
-        if let TypeArg::Type(inner) = arg {
-            collect_type_ref_names(inner, out);
-        }
-    }
-}
-
-fn collect_func_type_refs(f: &FuncDecl, out: &mut Vec<String>) {
-    for gp in &f.generics {
-        match gp {
-            GenericParam::Type { bounds, .. } => {
-                for b in bounds {
-                    collect_type_ref_names(b, out);
-                }
-            }
-            GenericParam::Const { ty: Some(t), .. } => collect_type_ref_names(t, out),
-            GenericParam::Const { ty: None, .. } => {}
-        }
-    }
-    if let Some(recv) = &f.receiver {
-        collect_type_ref_names(recv, out);
-    }
-    for p in &f.params {
-        collect_type_ref_names(&p.ty, out);
-    }
-    collect_type_ref_names(&f.return_type, out);
-}
-
-fn collect_struct_type_refs(s: &StructDecl, out: &mut Vec<String>) {
-    for gp in &s.generics {
-        if let GenericParam::Type { bounds, .. } = gp {
-            for b in bounds {
-                collect_type_ref_names(b, out);
-            }
-        }
-    }
-    for imp in &s.implements {
-        collect_type_ref_names(imp, out);
-    }
-    for f in &s.fields {
-        collect_type_ref_names(&f.ty, out);
-    }
-    for m in &s.methods {
-        if m.is_pub || m.name == "drop" || !s.implements.is_empty() {
-            collect_func_type_refs(m, out);
-        }
-    }
-}
-
-fn collect_enum_type_refs(e: &EnumDecl, out: &mut Vec<String>) {
-    for gp in &e.generics {
-        if let GenericParam::Type { bounds, .. } = gp {
-            for b in bounds {
-                collect_type_ref_names(b, out);
-            }
-        }
-    }
-    for imp in &e.implements {
-        collect_type_ref_names(imp, out);
-    }
-    for v in &e.variants {
-        for f in &v.fields {
-            collect_type_ref_names(&f.ty, out);
-        }
-    }
-}
-
-fn collect_iface_type_refs(iface: &InterfaceDecl, out: &mut Vec<String>) {
-    for gp in &iface.generics {
-        if let GenericParam::Type { bounds, .. } = gp {
-            for b in bounds {
-                collect_type_ref_names(b, out);
-            }
-        }
-    }
-    for sup in &iface.supers {
-        collect_type_ref_names(sup, out);
-    }
-    for m in &iface.methods {
-        for p in &m.params {
-            collect_type_ref_names(&p.ty, out);
-        }
-        collect_type_ref_names(&m.return_type, out);
-    }
-}
-
-fn collect_needed_local_types(lmod: &LoadedModule) -> HashSet<String> {
-    let mut decls: HashMap<&str, &TopItem> = HashMap::new();
-    for item in &lmod.program.items {
-        match item {
-            TopItem::Struct(s) => {
-                decls.insert(&s.name, item);
-            }
-            TopItem::Enum(e) => {
-                decls.insert(&e.name, item);
-            }
-            TopItem::Interface(i) => {
-                decls.insert(&i.name, item);
-            }
-            TopItem::TypeAlias(ta) => {
-                decls.insert(&ta.name, item);
-            }
-            _ => {}
-        }
-    }
-
-    let mut queue = Vec::new();
-    for item in &lmod.program.items {
-        match item {
-            TopItem::Struct(s) if s.is_pub => collect_struct_type_refs(s, &mut queue),
-            TopItem::Enum(e) if e.is_pub => collect_enum_type_refs(e, &mut queue),
-            TopItem::Interface(i) if i.is_pub => collect_iface_type_refs(i, &mut queue),
-            TopItem::TypeAlias(ta) if ta.is_pub => collect_type_ref_names(&ta.target, &mut queue),
-            TopItem::Extend(ext) if ext.is_pub => {
-                collect_type_ref_names(&ext.target, &mut queue);
-                collect_type_ref_names(&ext.iface, &mut queue);
-                for m in &ext.methods {
-                    collect_func_type_refs(m, &mut queue);
-                }
-            }
-            TopItem::Func(f) if f.is_pub => collect_func_type_refs(f, &mut queue),
-            TopItem::Binding(b) if b.is_pub => {
-                if let Some(ty) = &b.ty {
-                    collect_type_ref_names(ty, &mut queue);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let mut needed = HashSet::new();
-    while let Some(name) = queue.pop() {
-        if !needed.insert(name.clone()) {
-            continue;
-        }
-        if let Some(&item) = decls.get(name.as_str()) {
-            match item {
-                TopItem::Struct(s) => collect_struct_type_refs(s, &mut queue),
-                TopItem::Enum(e) => collect_enum_type_refs(e, &mut queue),
-                TopItem::Interface(i) => collect_iface_type_refs(i, &mut queue),
-                TopItem::TypeAlias(ta) => collect_type_ref_names(&ta.target, &mut queue),
-                _ => {}
-            }
-        }
-    }
-    needed
-}
-
 fn func_extern_for(
     mod_id: ModuleId,
     f: &FuncDecl,
@@ -325,11 +163,12 @@ fn emit_binding_stub(
     src: &str,
     mod_id: ModuleId,
     b: &BindingStmt,
+    needed_priv_globals: &HashSet<Span>,
     global_by_span: &HashMap<(ModuleId, Span), (String, i64)>,
     default_is_dyna: bool,
     headers: &mut String,
 ) {
-    if !b.is_pub {
+    if !(b.is_pub || needed_priv_globals.contains(&b.span)) {
         return;
     }
     let Some(ty) = &b.ty else {
@@ -353,9 +192,10 @@ fn emit_binding_stub(
         Mutability::Val => "val",
         Mutability::Var => "var",
     };
+    let vis = if b.is_pub { "pub " } else { "" };
     writeln!(
         headers,
-        "pub {kw} {}: {}{}",
+        "{vis}{kw} {}: {}{}",
         b.name,
         slice_span(src, ty.span),
         format_extern_suffix(&sym, abi, is_dyna)
@@ -363,10 +203,12 @@ fn emit_binding_stub(
     .unwrap();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_struct_stub(
     lmod: &LoadedModule,
     s: &StructDecl,
     needed_local: &HashSet<String>,
+    needed_priv_fns: &HashSet<Span>,
     func_by_span: &HashMap<(ModuleId, Span), (String, i64)>,
     default_is_dyna: bool,
     headers: &mut String,
@@ -399,29 +241,29 @@ fn emit_struct_stub(
     for field in &s.fields {
         writeln!(headers, "    {}", slice_span(src, field.span)).unwrap();
     }
-    if s.is_pub {
-        for m in &s.methods {
-            if !m.generics.is_empty() {
-                if m.is_pub {
-                    let sig = format_func_sig(src, m, true, Some(&s.name));
-                    writeln!(generics, "{sig} {}\n", slice_span(src, m.body.span)).unwrap();
-                }
-                continue;
+    for m in &s.methods {
+        if !m.generics.is_empty() {
+            if s.is_pub && m.is_pub {
+                let sig = format_func_sig(src, m, true, Some(&s.name));
+                writeln!(generics, "{sig} {}\n", slice_span(src, m.body.span)).unwrap();
             }
-            if !(m.is_pub || m.name == "drop" || !s.implements.is_empty()) {
-                continue;
-            }
-            if let Some((sym, abi, is_dyna)) =
-                func_extern_for(lmod.id, m, func_by_span, default_is_dyna)
-            {
-                let sig = format_func_sig(src, m, m.is_pub, None);
-                writeln!(
-                    headers,
-                    "    {sig}{}",
-                    format_extern_suffix(&sym, abi, is_dyna)
-                )
-                .unwrap();
-            }
+            continue;
+        }
+        let need_method = (s.is_pub && (m.is_pub || m.name == "drop" || !s.implements.is_empty()))
+            || needed_priv_fns.contains(&m.span);
+        if !need_method {
+            continue;
+        }
+        if let Some((sym, abi, is_dyna)) =
+            func_extern_for(lmod.id, m, func_by_span, default_is_dyna)
+        {
+            let sig = format_func_sig(src, m, s.is_pub && m.is_pub, None);
+            writeln!(
+                headers,
+                "    {sig}{}",
+                format_extern_suffix(&sym, abi, is_dyna)
+            )
+            .unwrap();
         }
     }
     writeln!(headers, "}}\n").unwrap();
@@ -561,7 +403,11 @@ pub(super) fn build_stubs_with_mode(
         if lmod.pkg_id != root_pkg {
             continue;
         }
-        let needed_local = collect_needed_local_types(lmod);
+        if lmod.pkg_id == STD_PKG && lmod.id == graph.entry_id {
+            continue;
+        }
+        let stub_deps = collect_module_stub_deps(lmod);
+        let needed_local = &stub_deps.needed_types;
         let src = &lmod.source;
         let mut uses: Vec<&UseDecl> = Vec::new();
         let mut decl_headers = String::new();
@@ -575,7 +421,8 @@ pub(super) fn build_stubs_with_mode(
                     emit_struct_stub(
                         lmod,
                         s,
-                        &needed_local,
+                        needed_local,
+                        &stub_deps.needed_priv_fns,
                         func_by_span,
                         is_dyna,
                         &mut decl_headers,
@@ -584,7 +431,7 @@ pub(super) fn build_stubs_with_mode(
                 }
                 TopItem::Enum(e) => {
                     if let Some(sp) =
-                        emit_enum_stub(lmod, e, &needed_local, &mut decl_headers, &mut generics)
+                        emit_enum_stub(lmod, e, needed_local, &mut decl_headers, &mut generics)
                     {
                         generic_enum_spans.push(sp);
                     }
@@ -612,15 +459,22 @@ pub(super) fn build_stubs_with_mode(
                     let inside_generic_enum = generic_enum_spans
                         .iter()
                         .any(|sp| f.span.start >= sp.start && f.span.end <= sp.end);
-                    if inside_generic_enum || !f.is_pub {
+                    if inside_generic_enum {
                         continue;
                     }
                     if !f.generics.is_empty() {
-                        writeln!(generics, "{}\n", slice_span(src, f.span)).unwrap();
-                    } else if let Some((sym, abi, link_is_dyna)) =
+                        if f.is_pub || stub_deps.needed_priv_generic_fns.contains(&f.span) {
+                            writeln!(generics, "{}\n", slice_span(src, f.span)).unwrap();
+                        }
+                        continue;
+                    }
+                    if !(f.is_pub || stub_deps.needed_priv_fns.contains(&f.span)) {
+                        continue;
+                    }
+                    if let Some((sym, abi, link_is_dyna)) =
                         func_extern_for(lmod.id, f, func_by_span, is_dyna)
                     {
-                        let sig = format_func_sig(src, f, true, None);
+                        let sig = format_func_sig(src, f, f.is_pub, None);
                         writeln!(
                             decl_headers,
                             "{sig}{}",
@@ -630,7 +484,15 @@ pub(super) fn build_stubs_with_mode(
                     }
                 }
                 TopItem::Binding(b) => {
-                    emit_binding_stub(src, lmod.id, b, global_by_span, is_dyna, &mut decl_headers);
+                    emit_binding_stub(
+                        src,
+                        lmod.id,
+                        b,
+                        &stub_deps.needed_priv_globals,
+                        global_by_span,
+                        is_dyna,
+                        &mut decl_headers,
+                    );
                 }
                 TopItem::TypeAlias(ta) => {
                     if ta.is_pub || needed_local.contains(&ta.name) {
@@ -656,7 +518,7 @@ pub(super) fn build_stubs_with_mode(
         }
         headers.push_str(&decl_headers);
 
-        let module_path = if lmod.id == graph.entry_id {
+        let module_path = if lmod.pkg_id != STD_PKG && lmod.id == graph.entry_id {
             vec!["lib".to_string()]
         } else {
             lmod.path.clone()

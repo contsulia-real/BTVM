@@ -2,6 +2,7 @@
 
 use std::fmt::Write;
 
+use btvm::perm::PermissionManifest;
 use btvm::pkg_meta::{ContentHash, DynaImport, DynaNeed, PackageMeta, SemVer, VersionReq};
 
 use crate::assembler::expr::{Checked, Expr, Symbols};
@@ -79,6 +80,16 @@ pub(crate) fn parse_meta_directive(args: &str) -> Checked<PackageMeta> {
     Ok(meta)
 }
 
+pub(crate) fn parse_perm_directive(args: &str) -> Checked<String> {
+    let parts = split_directive_args(args)?;
+    if parts.len() != 1 {
+        return Err(".perm expects 1 argument: \"<rule>\"".into());
+    }
+    let rule = parse_string_lit(parts[0])?;
+    let manifest = PermissionManifest::new(vec![rule])?;
+    Ok(manifest.rules().first().cloned().unwrap_or_default())
+}
+
 pub(crate) fn parse_dyna_need_directive(args: &str) -> Checked<DynaNeed> {
     let parts = split_directive_args(args)?;
     if parts.len() != 2 && parts.len() != 3 {
@@ -147,6 +158,12 @@ pub(crate) fn format_meta_directive(out: &mut String, meta: &PackageMeta) {
     write_escaped(out, &meta.version.to_string());
     out.push_str(", ");
     write_escaped(out, &meta.content_hash.to_hex());
+    out.push('\n');
+}
+
+pub(crate) fn format_perm_directive(out: &mut String, rule: &str) {
+    out.push_str(".perm ");
+    write_escaped(out, rule);
     out.push('\n');
 }
 

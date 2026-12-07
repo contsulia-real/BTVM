@@ -424,3 +424,192 @@ fn backend_flags_validate_and_run_cleanly() {
         "{err}"
     );
 }
+
+#[test]
+fn btvm_debug_breakpoints_stepping_watchpoints_locals_and_disas_work() {
+    let dir = TempDir::new();
+    let tasm_src = "\
+; demo.tril:1
+.entry __start
+.segment code, 0, rx
+__start:
+    FILL.27 [stack+900], 0, 1
+    SETFP [stack+900]
+    FILL.27 [FP-27], 7, 1
+    GETFP [FP-81]
+    SETFP [FP-108]
+    JAL [FP+0], rel(__fn_helper)
+    SETFP [[FP+27]]
+    HALT
+; demo.tril:10
+__fn_helper:
+; var x 81 27 0 i27
+; var flag -27 1 0 bool
+; var sum -54 27 0 i27
+    FILL.1 [FP-27], 1, 1
+; demo.tril:11
+    FILL.27 [FP-54], 0, 1
+; demo.tril:12
+    ADD.27 [FP-54], [FP+81], [FP+81], 1
+; demo.tril:13
+    JMP [FP+0]
+.segment bss, -4096, rw
+stack:
+    .reserve 1024
+";
+    let (program, map_text) = tasm::assemble_with_map(tasm_src).unwrap();
+    assert!(
+        map_text.contains("V __fn_helper x 81 27 0 i27"),
+        "{map_text}"
+    );
+    assert!(
+        map_text.contains("V __fn_helper flag -27 1 0 bool"),
+        "{map_text}"
+    );
+    assert!(
+        map_text.contains("V __fn_helper sum -54 27 0 i27"),
+        "{map_text}"
+    );
+
+    let tef_path = dir.0.join("demo.tef");
+    let map_path = dir.0.join("demo.map");
+    fs::write(&tef_path, program.to_bytes().unwrap()).unwrap();
+    fs::write(&map_path, &map_text).unwrap();
+
+    let (status, out, err) = invoke([
+        "debug".as_ref(),
+        tef_path.as_os_str(),
+        "--cmd".as_ref(),
+        "b __fn_helper".as_ref(),
+        "--cmd".as_ref(),
+        "bl".as_ref(),
+        "--cmd".as_ref(),
+        "c".as_ref(),
+        "--cmd".as_ref(),
+        "disas 3".as_ref(),
+        "--cmd".as_ref(),
+        "bt".as_ref(),
+        "--cmd".as_ref(),
+        "si".as_ref(),
+        "--cmd".as_ref(),
+        "watch sum".as_ref(),
+        "--cmd".as_ref(),
+        "n".as_ref(),
+        "--cmd".as_ref(),
+        "locals".as_ref(),
+        "--cmd".as_ref(),
+        "p x".as_ref(),
+        "--cmd".as_ref(),
+        "p flag".as_ref(),
+        "--cmd".as_ref(),
+        "n".as_ref(),
+        "--cmd".as_ref(),
+        "p sum".as_ref(),
+        "--cmd".as_ref(),
+        "x/1 FP-54".as_ref(),
+        "--cmd".as_ref(),
+        "d 1".as_ref(),
+        "--cmd".as_ref(),
+        "regs".as_ref(),
+        "--cmd".as_ref(),
+        "fin".as_ref(),
+        "--cmd".as_ref(),
+        "c".as_ref(),
+        "--cmd".as_ref(),
+        "q".as_ref(),
+    ]);
+    assert_eq!(status, 0, "stderr: {err}\nstdout: {out}");
+    assert!(out.contains("Breakpoint 1 set at PC="), "{out}");
+    assert!(out.contains("Breakpoint 1 hit (__fn_helper)"), "{out}");
+    assert!(out.contains("FILL.1"), "{out}");
+    assert!(out.contains("#0: PC="), "{out}");
+    assert!(out.contains("#1: PC="), "{out}");
+    assert!(out.contains("Watchpoint 2 set on sum"), "{out}");
+    assert!(out.contains("Watchpoint 2 triggered"), "{out}");
+    assert!(out.contains("[param] x: i27 = 7"), "{out}");
+    assert!(out.contains("[local] flag: bool = true"), "{out}");
+    assert!(out.contains("x : i27 = 7"), "{out}");
+    assert!(out.contains("flag : bool = true"), "{out}");
+    assert!(out.contains("sum : i27 = 14"), "{out}");
+    assert!(out.contains("14  ("), "{out}");
+    assert!(out.contains("Thread 0"), "{out}");
+    assert!(out.contains("Program Halted"), "{out}");
+}
+
+#[test]
+fn perm_subcommand_list_revoke_clear_and_sandbox_flag() {
+    use crate::perm::store::FilePermissionStore;
+    use crate::perm::{PermissionStore, PersistentGrant, PersistentGrantEntry};
+
+    let dir = TempDir::new();
+    let db_path = dir.0.join("permissions.db");
+    let mut store = FilePermissionStore::new(db_path.clone());
+    store
+        .record(PersistentGrantEntry {
+            pkg_name: "demo".into(),
+            pkg_version: "0.1.0".into(),
+            content_hash_hex: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .into(),
+            permission: "gui:window".into(),
+            grant: PersistentGrant::Always,
+        })
+        .unwrap();
+    store
+        .record(PersistentGrantEntry {
+            pkg_name: "demo".into(),
+            pkg_version: "0.1.0".into(),
+            content_hash_hex: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .into(),
+            permission: "net:connect:127.0.0.1:8080".into(),
+            grant: PersistentGrant::WhileInUse,
+        })
+        .unwrap();
+
+    let mut out = Vec::new();
+    let act = perm::parse_perm_args(vec!["list".into()]).unwrap();
+    assert_eq!(
+        perm::run_perm_command_with_store(act, Some(db_path.clone()), &mut out).unwrap(),
+        0
+    );
+    let listed = String::from_utf8(out).unwrap();
+    assert!(listed.contains("demo\t0.1.0\t0123456789abcdef\tgui:window\tAlways"));
+    assert!(listed.contains("net:connect:127.0.0.1:8080\tWhileInUse"));
+
+    let mut out = Vec::new();
+    let act =
+        perm::parse_perm_args(vec!["revoke".into(), "demo".into(), "gui:window".into()]).unwrap();
+    assert_eq!(
+        perm::run_perm_command_with_store(act, Some(db_path.clone()), &mut out).unwrap(),
+        0
+    );
+    assert!(String::from_utf8(out).unwrap().contains("revoked 1"));
+
+    let mut out = Vec::new();
+    let act = perm::parse_perm_args(vec!["clear".into()]).unwrap();
+    assert_eq!(
+        perm::run_perm_command_with_store(act, Some(db_path), &mut out).unwrap(),
+        0
+    );
+    assert!(String::from_utf8(out).unwrap().contains("cleared 1"));
+
+    let (status, out, err) = invoke(["perm", "--help"]);
+    assert_eq!(status, 0, "{err}");
+    assert!(out.contains("btvm perm"));
+
+    let (status, _, err) = invoke(["perm", "unknown"]);
+    assert_eq!(status, 2, "{err}");
+
+    let image = dir.0.join("app.tef");
+    fs::write(
+        &image,
+        tasm::assemble_to_bytes(".entry 0\n.segment code, 0, rx\nHALT\n").unwrap(),
+    )
+    .unwrap();
+    let (status, _, err) = invoke([
+        "run".as_ref(),
+        "--sandbox".as_ref(),
+        "--non-interactive".as_ref(),
+        image.as_os_str(),
+    ]);
+    assert_eq!(status, 0, "{err}");
+}

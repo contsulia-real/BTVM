@@ -101,6 +101,7 @@ fn manifest_resolves_workspace_target_diamond_deps_tlibs_and_rejects_cycles() {
         "pre",
         &PackageGraph {
             root: PackageId(0),
+            std_tlib: None,
             packages: vec![PackageSpec {
                 id: PackageId(0),
                 name: "pre".into(),
@@ -148,6 +149,7 @@ fn manifest_resolves_workspace_target_diamond_deps_tlibs_and_rejects_cycles() {
         "pre_dyna",
         &PackageGraph {
             root: PackageId(0),
+            std_tlib: None,
             packages: vec![PackageSpec {
                 id: PackageId(0),
                 name: "pre_dyna".into(),
@@ -213,4 +215,57 @@ fn manifest_resolves_workspace_target_diamond_deps_tlibs_and_rejects_cycles() {
             .err()
             .unwrap();
     assert!(cyc_err.contains("circular package dependency"), "{cyc_err}");
+}
+
+#[test]
+fn permissions_manifest_builds_into_tef_and_rejects_reason_fields() {
+    let tmp = TempDir::new("perms");
+    let root = &tmp.0;
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("src").join("main.tril"),
+        "func main() -> i27 { return 0 }\n",
+    )
+    .unwrap();
+
+    // Unknown justification field like `reason` or `description` MUST be rejected.
+    fs::write(
+        root.join("trit.toml"),
+        "[package]\nname = \"perm_app\"\nversion = \"0.1.0\"\n[permissions]\nnet = \"local\"\nreason = \"need network\"\n",
+    )
+    .unwrap();
+    let err = load_project_context(&root.join("trit.toml")).err().unwrap();
+    assert!(err.contains("unknown field"), "{err}");
+
+    // Valid [permissions] with net, fs, gui builds into TEF v2 with verified hash.
+    fs::write(
+        root.join("trit.toml"),
+        "[package]\nname = \"perm_app\"\nversion = \"0.1.0\"\n[permissions]\nnet = [\"connect:127.0.0.1:8080\"]\nfs = [\"read:assets\"]\ngui = [\"window\", \"clipboard:read\"]\n",
+    )
+    .unwrap();
+    let ctx = load_project_context(&root.join("trit.toml")).unwrap();
+    let mut out = Vec::new();
+    let artifact = crate::pipeline::build_context(
+        &ctx,
+        &crate::pipeline::TargetSelector::Bin,
+        crate::pipeline::EmitMode::Tef,
+        &mut out,
+    )
+    .unwrap()
+    .unwrap();
+    let bytes = fs::read(&artifact.tef_path).unwrap();
+    let prog = tril::tef::TefProgram::from_bytes(&bytes).unwrap();
+    assert_eq!(prog.format_version(), 2);
+    assert!(prog.permissions.has_gui());
+    assert_eq!(
+        prog.permissions.rules(),
+        &[
+            "fs:read:assets".to_string(),
+            "gui:clipboard:read".to_string(),
+            "gui:window".to_string(),
+            "net:connect:127.0.0.1:8080".to_string(),
+        ]
+    );
+    let meta = prog.meta.as_ref().unwrap();
+    assert_eq!(prog.compute_content_hash().unwrap(), meta.content_hash);
 }

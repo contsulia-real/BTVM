@@ -9,7 +9,8 @@ use crate::assembler::expr::{
     parse_trit,
 };
 use crate::assembler::operand::{
-    AddressBase, InstructionPlan, arguments, parse_source_comment, split_comment, utf8_literal,
+    AddressBase, InstructionPlan, arguments, parse_source_comment, parse_var_comment,
+    split_comment, utf8_literal,
 };
 use crate::directives::{
     parse_dyna_import_directive, parse_dyna_need_directive, parse_meta_directive,
@@ -22,6 +23,30 @@ use super::{
 
 pub type ExecLabel = (u32, i64, String);
 pub type SourceLineEntry = (u32, i64, String, u32);
+pub type AssembledObjectWithVars = (
+    TlibArchive,
+    Vec<ExecLabel>,
+    Vec<SourceLineEntry>,
+    Vec<DebugVar>,
+);
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DebugVar {
+    pub section: u32,
+    pub func_label: String,
+    pub name: String,
+    pub fp_offset: i64,
+    pub width_trits: i64,
+    pub indirect: bool,
+    pub type_name: String,
+}
+
+fn is_bb_or_local_label(name: &str) -> bool {
+    name.starts_with("__L_")
+        || name.rsplit_once("_bb").is_some_and(|(p, s)| {
+            !p.is_empty() && !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())
+        })
+}
 
 #[derive(Clone, Copy)]
 enum RelocRef {
@@ -95,6 +120,8 @@ struct ObjBuilder<'a> {
     section_names: HashSet<String>,
     exec_labels: Vec<ExecLabel>,
     source_lines: Vec<SourceLineEntry>,
+    vars: Vec<DebugVar>,
+    current_exec: Option<(u32, String)>,
     current_file: Option<String>,
     current_line: Option<u32>,
     last_recorded_src: Option<(String, u32)>,
@@ -117,6 +144,8 @@ impl<'a> ObjBuilder<'a> {
             section_names: HashSet::new(),
             exec_labels: Vec::new(),
             source_lines: Vec::new(),
+            vars: Vec::new(),
+            current_exec: None,
             current_file: None,
             current_line: None,
             last_recorded_src: None,
@@ -263,6 +292,21 @@ impl<'a> ObjBuilder<'a> {
         let (code, comment) = split_comment(source);
         if let Some(comment) = comment {
             parse_source_comment(comment, &mut self.current_file, &mut self.current_line);
+            if let (
+                Some((sec, fn_label)),
+                Some((name, fp_offset, width_trits, indirect, type_name)),
+            ) = (&self.current_exec, parse_var_comment(comment))
+            {
+                self.vars.push(DebugVar {
+                    section: *sec,
+                    func_label: fn_label.clone(),
+                    name,
+                    fp_offset,
+                    width_trits,
+                    indirect,
+                    type_name,
+                });
+            }
         }
         let mut input = code.trim();
         let label = identifier(input);
@@ -281,6 +325,9 @@ impl<'a> ObjBuilder<'a> {
             self.labels.insert(label, (sec_idx, offset));
             if is_exec {
                 self.exec_labels.push((sec_idx, offset, label.to_string()));
+                if !is_bb_or_local_label(label) {
+                    self.current_exec = Some((sec_idx, label.to_string()));
+                }
                 self.last_recorded_src = None;
             }
             input = rest.trim_start();
@@ -301,6 +348,7 @@ impl<'a> ObjBuilder<'a> {
                 }
                 let kind = Self::parse_section_kind(parts[1])?;
                 if kind != SectionKind::Code {
+                    self.current_exec = None;
                     self.current_file = None;
                     self.current_line = None;
                 }
@@ -551,7 +599,7 @@ impl<'a> ObjBuilder<'a> {
         Ok(0)
     }
 
-    fn finish(self) -> Result<(TlibArchive, Vec<ExecLabel>, Vec<SourceLineEntry>), AsmError> {
+    fn finish(self) -> Result<AssembledObjectWithVars, AsmError> {
         let mut exports = Vec::with_capacity(self.pending_exports.len());
         let mut seen_exports = HashSet::new();
         for exp in &self.pending_exports {
@@ -711,7 +759,7 @@ impl<'a> ObjBuilder<'a> {
             dyna_needs: self.dyna_needs,
             dyna_imports,
         };
-        Ok((archive, self.exec_labels, self.source_lines))
+        Ok((archive, self.exec_labels, self.source_lines, self.vars))
     }
 }
 
@@ -720,6 +768,12 @@ impl<'a> ObjBuilder<'a> {
 pub fn assemble_object(
     source: &str,
 ) -> Result<(TlibArchive, Vec<ExecLabel>, Vec<SourceLineEntry>), AsmError> {
+    let (arc, labels, lines, _) = assemble_object_with_vars(source)?;
+    Ok((arc, labels, lines))
+}
+
+/// Like [`assemble_object`], also returning parsed `; var ...` debug variable records.
+pub fn assemble_object_with_vars(source: &str) -> Result<AssembledObjectWithVars, AsmError> {
     let mut builder = ObjBuilder::new();
     for (idx, line) in source.lines().enumerate() {
         let line_no = idx + 1;

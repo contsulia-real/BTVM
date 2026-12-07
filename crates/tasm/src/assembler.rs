@@ -4,11 +4,13 @@ use std::collections::HashSet;
 
 use btvm::core::{H, Trit, Width, encode_balanced_i64};
 use btvm::memory::Permissions;
+use btvm::perm::PermissionManifest;
 use btvm::pkg_meta::{DynaImport, DynaNeed, PackageMeta};
 use btvm::tef::{TefError, TefProgram, TefSegment};
 
 use crate::directives::{
     parse_dyna_import_directive, parse_dyna_need_directive, parse_meta_directive,
+    parse_perm_directive,
 };
 
 pub(crate) mod expr;
@@ -21,8 +23,8 @@ use expr::{
     Checked, Expr, Field, Symbol, Symbols, check_name, fit, identifier, on_line, parse_trit,
 };
 use operand::{
-    InstructionPlan, arguments, count, parse_source_comment, permissions, split_comment,
-    utf8_literal,
+    InstructionPlan, arguments, count, parse_source_comment, parse_var_comment, permissions,
+    split_comment, utf8_literal,
 };
 
 enum Item<'a> {
@@ -156,13 +158,23 @@ struct Layout<'a> {
     segments: Vec<Segment<'a>>,
     entry: Option<(usize, Expr<'a>)>,
     meta: Option<PackageMeta>,
+    perms: Vec<String>,
     dyna_needs: Vec<DynaNeed>,
     pending_dyna_imports: Vec<(usize, u32, String, i64, Expr<'a>)>,
     exec_labels: Vec<(i64, String)>,
     source_lines: Vec<(i64, String, u32)>,
+    vars: Vec<(String, String, i64, i64, bool, String)>,
+    current_exec_label: Option<String>,
     current_file: Option<String>,
     current_line: Option<u32>,
     last_recorded_src: Option<(String, u32)>,
+}
+
+fn is_bb_or_local_label(name: &str) -> bool {
+    name.starts_with("__L_")
+        || name.rsplit_once("_bb").is_some_and(|(p, s)| {
+            !p.is_empty() && !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())
+        })
 }
 
 impl<'a> Layout<'a> {
@@ -170,6 +182,12 @@ impl<'a> Layout<'a> {
         let (code, comment) = split_comment(source);
         if let Some(comment) = comment {
             parse_source_comment(comment, &mut self.current_file, &mut self.current_line);
+            if let (Some(fn_label), Some((name, fp_off, width, indirect, ty_name))) =
+                (&self.current_exec_label, parse_var_comment(comment))
+            {
+                self.vars
+                    .push((fn_label.clone(), name, fp_off, width, indirect, ty_name));
+            }
         }
         let mut input = code.trim();
         let label = identifier(input);
@@ -185,6 +203,9 @@ impl<'a> Layout<'a> {
             self.define(label, Symbol::Label(addr))?;
             if is_exec {
                 self.exec_labels.push((addr, label.to_string()));
+                if !is_bb_or_local_label(label) {
+                    self.current_exec_label = Some(label.to_string());
+                }
                 self.last_recorded_src = None;
             }
             input = rest.trim_start();
@@ -207,6 +228,9 @@ impl<'a> Layout<'a> {
                     return Err(".meta may only be declared once".into());
                 }
                 self.meta = Some(parse_meta_directive(args)?);
+            }
+            ".perm" => {
+                self.perms.push(parse_perm_directive(args)?);
             }
             ".dyna_need" => {
                 self.dyna_needs.push(parse_dyna_need_directive(args)?);
@@ -237,6 +261,7 @@ impl<'a> Layout<'a> {
                 )?;
                 let perms = permissions(args[2])?;
                 if !perms.exec {
+                    self.current_exec_label = None;
                     self.current_file = None;
                     self.current_line = None;
                 }
@@ -363,6 +388,20 @@ impl<'a> Layout<'a> {
         for (pc, file, line) in lines {
             let _ = writeln!(out, "S {pc} {file}:{line}");
         }
+        let mut vars = self.vars.clone();
+        vars.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        vars.dedup();
+        for (func_label, name, fp_off, width, indirect, ty_name) in vars {
+            let _ = writeln!(
+                out,
+                "V {func_label} {name} {fp_off} {width} {} {ty_name}",
+                u8::from(indirect)
+            );
+        }
         out
     }
 
@@ -431,10 +470,20 @@ impl<'a> Layout<'a> {
                 slot_offset: slot_addr - seg.address,
             });
         }
+        let permissions = PermissionManifest::new(self.perms).map_err(|message| AsmError {
+            line: entry_line,
+            message,
+        })?;
+        let meta = if !permissions.is_empty() && self.meta.is_none() {
+            Some(PackageMeta::default_unnamed())
+        } else {
+            self.meta
+        };
         let mut program = TefProgram {
             entry,
             segments,
-            meta: self.meta,
+            meta,
+            permissions,
             dyna_needs: self.dyna_needs,
             dyna_imports,
         };

@@ -5,9 +5,11 @@ use std::path::PathBuf;
 
 use crate::core::H;
 use crate::dyna::DynaImage;
+use crate::gui::{CursorKind, DrawCmd, GuiEvent, TextMetrics, TextureUpload, WindowConfig};
+use crate::perm::{PermissionGrant, PermissionKind, PermissionRequest, ProgramIdentity};
 use crate::pkg_meta::{DynaNeed, VersionReq};
 
-/// Standard P2 syscall error codes written to `D_resp.status`.
+/// Standard P2 / P2-C syscall error codes written to `D_resp.status`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(i64)]
 pub enum SysError {
@@ -22,6 +24,19 @@ pub enum SysError {
     Eio = -9,
     Espipe = -10,
     Eoverflow = -11,
+    Eagain = -12,
+    Etimedout = -13,
+    Econnrefused = -14,
+    Econnreset = -15,
+    Eaddrinuse = -16,
+    Enotconn = -17,
+}
+
+/// Outcome of a potentially cooperative-blocking host I/O operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IoOpOutcome<T> {
+    Ready(Result<T, SysError>),
+    WouldBlock { timeout_ms: Option<i64> },
 }
 
 impl SysError {
@@ -195,7 +210,7 @@ pub fn validate_relative_path(path: &str) -> Result<PathBuf, SysError> {
     Ok(normalized)
 }
 
-pub(super) fn normalized_key(path: &str) -> Result<String, SysError> {
+pub(crate) fn normalized_key(path: &str) -> Result<String, SysError> {
     let normalized = validate_relative_path(path)?;
     let mut key = String::new();
     for (i, comp) in normalized.iter().enumerate() {
@@ -230,6 +245,115 @@ pub trait Host {
     /// Resolves a declarative TEF/DYNA dynamic library dependency by `(name, version_req, preferred_hash)`.
     fn resolve_dyna_need(&mut self, _need: &DynaNeed) -> Result<(String, Vec<u8>), SysError> {
         Err(SysError::Enoent)
+    }
+
+    /// Attaches the verified identity and permission manifest of the loaded guest program.
+    fn set_program_identity(&mut self, _identity: Option<ProgramIdentity>) {}
+
+    /// Returns whether the host session is currently active/focused (governs `WhileInUse` grants).
+    fn is_session_in_use(&self) -> bool {
+        true
+    }
+
+    /// Prompts the user/host policy for an objective permission request (never contains guest prose).
+    fn request_permission(&mut self, _req: &PermissionRequest<'_>) -> PermissionGrant {
+        PermissionGrant::Deny
+    }
+
+    /// Runs 3-stage manifest + session/store + JIT elevation authorization for `(kind, target)`.
+    fn authorize(&mut self, _kind: PermissionKind, _target: &str) -> Result<(), SysError> {
+        Err(SysError::Eacces)
+    }
+
+    /// Reads bytes cooperatively, returning `WouldBlock` when a blocking stream has no data yet.
+    fn read_cooperative(&mut self, fd: i64, buf: &mut [u8]) -> IoOpOutcome<usize> {
+        IoOpOutcome::Ready(self.read(fd, buf))
+    }
+
+    /// Polls pending host I/O or event waiters; returns `true` if any waiter may now make progress.
+    fn poll_waiters(&mut self, _timeout_ms: u64) -> bool {
+        false
+    }
+
+    /// Returns `true` when external host threads/UI/sockets may wake blocked `WaitingIo` controllers.
+    fn has_external_event_source(&self) -> bool {
+        false
+    }
+
+    fn gui_open_window(&mut self, _cfg: &WindowConfig) -> Result<i64, SysError> {
+        Err(SysError::Enosys)
+    }
+
+    fn gui_close_window(&mut self, _win_id: i64) -> Result<(), SysError> {
+        Err(SysError::Enosys)
+    }
+
+    fn gui_poll_events(
+        &mut self,
+        _win_id: i64,
+        _max_events: usize,
+        _timeout_ms: i64,
+    ) -> IoOpOutcome<(Vec<GuiEvent>, usize)> {
+        IoOpOutcome::Ready(Err(SysError::Enosys))
+    }
+
+    fn gui_submit(
+        &mut self,
+        _win_id: i64,
+        _cmds: Vec<DrawCmd>,
+        _flags: i64,
+    ) -> Result<i64, SysError> {
+        Err(SysError::Enosys)
+    }
+
+    fn gui_texture_upload(
+        &mut self,
+        _win_id: i64,
+        _upload: TextureUpload,
+    ) -> Result<i64, SysError> {
+        Err(SysError::Enosys)
+    }
+
+    fn gui_texture_free(&mut self, _win_id: i64, _tex_id: i64) -> Result<(), SysError> {
+        Err(SysError::Enosys)
+    }
+
+    fn gui_measure_text(
+        &mut self,
+        _win_id: i64,
+        _text: &str,
+        _size_px: u32,
+        _style: u32,
+    ) -> Result<TextMetrics, SysError> {
+        Err(SysError::Enosys)
+    }
+
+    fn gui_get_size(&self, _win_id: i64) -> Result<(i64, i64), SysError> {
+        Err(SysError::Enosys)
+    }
+
+    fn gui_get_scale_and_focus(&self, _win_id: i64) -> Result<(i64, i64), SysError> {
+        Err(SysError::Enosys)
+    }
+
+    fn gui_set_title(&mut self, _win_id: i64, _title: &str) -> Result<(), SysError> {
+        Err(SysError::Enosys)
+    }
+
+    fn gui_set_cursor(&mut self, _win_id: i64, _cursor: CursorKind) -> Result<(), SysError> {
+        Err(SysError::Enosys)
+    }
+
+    fn gui_set_fullscreen(&mut self, _win_id: i64, _enable: bool) -> Result<(), SysError> {
+        Err(SysError::Enosys)
+    }
+
+    fn gui_clipboard_get(&mut self, _win_id: i64) -> Result<String, SysError> {
+        Err(SysError::Enosys)
+    }
+
+    fn gui_clipboard_set(&mut self, _win_id: i64, _text: &str) -> Result<(), SysError> {
+        Err(SysError::Enosys)
     }
 
     /// Returns the number of guest CLI arguments, checking 27T representability.
@@ -319,10 +443,14 @@ where
         .ok_or(SysError::Enoent)
 }
 
+#[cfg(feature = "gui")]
+mod gui_host;
 mod memory_host;
 #[cfg(feature = "std-host")]
 mod std_host;
 
+#[cfg(feature = "gui")]
+pub use gui_host::GuiBridge;
 pub use memory_host::MemoryHost;
 #[cfg(feature = "std-host")]
 pub use std_host::{MountedDir, MountedDynaDir, StdHost};

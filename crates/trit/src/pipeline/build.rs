@@ -8,10 +8,16 @@ use tril::pkg_meta::{ContentHash, DynaNeed, PackageMeta, sha256};
 use tril::tef::TefProgram;
 use tril::{CompileKind, DynaImage, TlibArchive};
 
+use crate::cache::{
+    BuildOptions, CachedDynaRef, CachedOutput, DepCache, TargetCacheRecord, cached_needs_from,
+    check_target_fresh, default_cache_dir, dyna_needs_from_cached, load_cached_stored_dynas,
+    package_fingerprint, sanitize_cache_key, write_target_cache,
+};
 use crate::lockfile::{LockedNeed, LockedPackage, Lockfile, locked_dyna_from_meta, write_lockfile};
 use crate::manifest::{
-    GraphBuildReport, LoadedPackage, ProjectContext, TargetKind, build_package_graph_for_entry,
-    build_package_graph_with_report, collect_declared_dyna_dirs, find_lib_entry,
+    BuildCacheCtx, GraphBuildReport, LoadedPackage, ProjectContext, TargetKind,
+    build_package_graph_cached_with_cache, build_package_graph_for_entry,
+    collect_declared_dyna_dirs, find_lib_entry,
 };
 use crate::store::{
     StoredDyna, collect_dyna_closure, default_store_dir, ingest_dyna, sync_project_view,
@@ -103,12 +109,17 @@ pub fn build_context(
     emit: EmitMode,
     out: &mut dyn Write,
 ) -> Result<Option<BuiltArtifact>, String> {
-    build_context_with_options(ctx, sel, emit, true, out)
+    build_context_with_build_options(ctx, sel, emit, BuildOptions::default(), out)
 }
 
 /// Resolves dependencies ignoring pinned `trit.lock` hashes, rebuilds, updates views, and rewrites `trit.lock`.
 pub fn update_context(ctx: &ProjectContext, out: &mut dyn Write) -> Result<(), String> {
-    build_context_with_options(ctx, &TargetSelector::Default, EmitMode::Tef, false, out)?;
+    let opts = BuildOptions {
+        use_cache: false,
+        use_std_cache: true,
+        use_lockfile: false,
+    };
+    build_context_with_build_options(ctx, &TargetSelector::Default, EmitMode::Tef, opts, out)?;
     let _ = writeln!(
         out,
         "   Updated lockfile {}",
@@ -117,18 +128,49 @@ pub fn update_context(ctx: &ProjectContext, out: &mut dyn Write) -> Result<(), S
     Ok(())
 }
 
-pub fn build_context_with_options(
+pub(super) fn make_cache_ctx<'a>(
+    ctx: &ProjectContext,
+    use_dep_cache: bool,
+    use_std_cache: bool,
+    dep_cache: &'a mut DepCache,
+) -> Result<BuildCacheCtx<'a>, String> {
+    let global_cache = default_cache_dir(&ctx.target_dir);
+    let std_tlib = if use_std_cache {
+        Some(tril::stdlib::load_or_build_std_tlib(Some(&global_cache)).map_err(|e| e.render())?)
+    } else {
+        None
+    };
+    let std_fp = if std_tlib.is_some() {
+        tril::stdlib::std_source_fingerprint().to_hex()
+    } else {
+        "src".to_string()
+    };
+    Ok(BuildCacheCtx {
+        deps_cache_dir: ctx.target_dir.join("tril").join("cache").join("deps"),
+        use_dep_cache,
+        std_tlib,
+        std_fp,
+        dep_cache,
+    })
+}
+
+pub fn build_context_with_build_options(
     ctx: &ProjectContext,
     sel: &TargetSelector,
     emit: EmitMode,
-    use_lockfile: bool,
+    opts: BuildOptions,
     out: &mut dyn Write,
 ) -> Result<Option<BuiltArtifact>, String> {
     let out_base = ctx.target_dir.join("tril");
     fs::create_dir_all(&out_base)
         .map_err(|e| format!("failed to create '{}': {e}", out_base.display()))?;
 
-    let mut acc = BuildClosure::new(use_lockfile);
+    let use_std_tlib = emit == EmitMode::Tef && opts.use_std_cache;
+    let use_dep_cache = emit == EmitMode::Tef && opts.use_cache;
+    let mut dep_cache = DepCache::default();
+    let mut cache_ctx = make_cache_ctx(ctx, use_dep_cache, use_std_tlib, &mut dep_cache)?;
+
+    let mut acc = BuildClosure::new(opts.use_lockfile);
     let mut last_artifact = None;
     for pkg in &ctx.packages {
         for d in collect_declared_dyna_dirs(pkg, false) {
@@ -145,7 +187,17 @@ pub fn build_context_with_options(
                     ));
                 };
                 build_lib_or_dyna_entry(
-                    ctx, pkg, &lib_entry, lib_root, &out_base, emit, false, &mut acc, out,
+                    ctx,
+                    pkg,
+                    &lib_entry,
+                    lib_root,
+                    &out_base,
+                    emit,
+                    false,
+                    opts.use_cache,
+                    &mut cache_ctx,
+                    &mut acc,
+                    out,
                 )?;
             }
             TargetSelector::Dyna => {
@@ -156,7 +208,17 @@ pub fn build_context_with_options(
                     ));
                 };
                 build_lib_or_dyna_entry(
-                    ctx, pkg, &lib_entry, lib_root, &out_base, emit, true, &mut acc, out,
+                    ctx,
+                    pkg,
+                    &lib_entry,
+                    lib_root,
+                    &out_base,
+                    emit,
+                    true,
+                    opts.use_cache,
+                    &mut cache_ctx,
+                    &mut acc,
+                    out,
                 )?;
             }
             TargetSelector::Bin => {
@@ -170,6 +232,8 @@ pub fn build_context_with_options(
                     &out_base,
                     emit,
                     false,
+                    opts.use_cache,
+                    &mut cache_ctx,
                     &mut acc,
                     out,
                 )?;
@@ -189,6 +253,8 @@ pub fn build_context_with_options(
                     &ex_out,
                     emit,
                     true,
+                    opts.use_cache,
+                    &mut cache_ctx,
                     &mut acc,
                     out,
                 )?;
@@ -200,7 +266,17 @@ pub fn build_context_with_options(
                 {
                     if emit == EmitMode::Tef {
                         build_lib_or_dyna_entry(
-                            ctx, pkg, &lib_entry, lib_root, &out_base, emit, false, &mut acc, out,
+                            ctx,
+                            pkg,
+                            &lib_entry,
+                            lib_root,
+                            &out_base,
+                            emit,
+                            false,
+                            opts.use_cache,
+                            &mut cache_ctx,
+                            &mut acc,
+                            out,
                         )?;
                     } else {
                         let graph = build_package_graph_for_entry(pkg, lib_root, false, false)?;
@@ -214,7 +290,17 @@ pub fn build_context_with_options(
                 {
                     if emit == EmitMode::Tef {
                         build_lib_or_dyna_entry(
-                            ctx, pkg, &lib_entry, lib_root, &out_base, emit, true, &mut acc, out,
+                            ctx,
+                            pkg,
+                            &lib_entry,
+                            lib_root,
+                            &out_base,
+                            emit,
+                            true,
+                            opts.use_cache,
+                            &mut cache_ctx,
+                            &mut acc,
+                            out,
                         )?;
                     } else {
                         let graph = build_package_graph_for_entry(pkg, lib_root, false, false)?;
@@ -235,6 +321,8 @@ pub fn build_context_with_options(
                             &out_base,
                             emit,
                             false,
+                            opts.use_cache,
+                            &mut cache_ctx,
                             &mut acc,
                             out,
                         )?;
@@ -259,6 +347,8 @@ pub(super) fn build_lib_or_dyna_entry(
     out_dir: &Path,
     emit: EmitMode,
     is_dyna: bool,
+    use_cache: bool,
+    cache_ctx: &mut BuildCacheCtx<'_>,
     acc: &mut BuildClosure,
     out: &mut dyn Write,
 ) -> Result<(), String> {
@@ -270,14 +360,61 @@ pub(super) fn build_lib_or_dyna_entry(
             pkg.pkg_name
         ));
     }
-    let (graph, report) = build_package_graph_with_report(
+    let (graph, report) = build_package_graph_cached_with_cache(
         pkg,
         lib_root,
         false,
         false,
         Some(out_dir),
         acc.use_lockfile.then_some(ctx.root_dir.as_path()),
+        Some(cache_ctx),
     )?;
+    let input_fp = package_fingerprint(
+        &pkg.dir,
+        &pkg.pkg_name,
+        pkg.semver,
+        &[lib_entry],
+        &report.dep_fingerprints,
+        &cache_ctx.std_fp,
+        &format!("build:{kind_label}"),
+    )?;
+    let cache_file = ctx
+        .target_dir
+        .join("tril")
+        .join("cache")
+        .join("targets")
+        .join(format!(
+            "{}.toml",
+            sanitize_cache_key(&format!("{kind_label}__{}", pkg.pkg_name))
+        ));
+    let artifact_path = out_dir.join(format!("{}.{}", pkg.pkg_name, ext));
+    if use_cache
+        && let Some(rec) = check_target_fresh(&cache_file, &input_fp)
+        && let Some(seeds) = load_cached_stored_dynas(&rec.stored_dynas)
+    {
+        acc.seeds.extend(seeds);
+        acc.locked.extend(rec.locked);
+        acc.extra_needs
+            .extend(dyna_needs_from_cached(&rec.extra_needs));
+        let _ = writeln!(
+            out,
+            "   Fresh {} ({kind_label}) -> {}",
+            pkg.pkg_name,
+            artifact_path.display()
+        );
+        return Ok(());
+    }
+
+    let mut target_stored_refs: Vec<CachedDynaRef> = report
+        .stored_dynas
+        .iter()
+        .map(|s| CachedDynaRef {
+            path: s.path.display().to_string(),
+            store_key: s.store_key.clone(),
+        })
+        .collect();
+    let mut target_locked = report.locked_packages.clone();
+    let mut target_needs = report.root_dyna_needs.clone();
     acc.absorb_report(report);
     let meta = PackageMeta::new(&pkg.pkg_name, pkg.semver, ContentHash::ZERO);
     let bytes = if is_dyna {
@@ -286,7 +423,6 @@ pub(super) fn build_lib_or_dyna_entry(
         tril::compile_file_to_tlib_bytes_with_meta_and_packages(lib_entry, meta, &graph)
     }
     .map_err(|e| render_compile_error(lib_entry, &e))?;
-    let artifact_path = out_dir.join(format!("{}.{}", pkg.pkg_name, ext));
     fs::write(&artifact_path, &bytes)
         .map_err(|e| format!("failed to write '{}': {e}", artifact_path.display()))?;
     if is_dyna {
@@ -301,11 +437,16 @@ pub(super) fn build_lib_or_dyna_entry(
                 sha256: (!n.preferred_hash.is_zero()).then(|| n.preferred_hash.to_hex()),
             })
             .collect();
+        target_needs.extend(img.dyna_needs.iter().cloned());
         acc.extra_needs.extend(img.dyna_needs.iter().cloned());
         if let Ok(store_root) = default_store_dir() {
             let stored = ingest_dyna(&store_root, &bytes)?;
+            target_stored_refs.push(CachedDynaRef {
+                path: stored.path.display().to_string(),
+                store_key: stored.store_key.clone(),
+            });
             acc.seeds.push(stored.clone());
-            acc.locked.push(LockedPackage {
+            let lp = LockedPackage {
                 name: img.meta.name,
                 version: img.meta.version.to_string(),
                 kind: "dyna".into(),
@@ -313,7 +454,9 @@ pub(super) fn build_lib_or_dyna_entry(
                 store_key: Some(stored.store_key),
                 source: "root".into(),
                 needs,
-            });
+            };
+            target_locked.push(lp.clone());
+            acc.locked.push(lp);
         }
     } else if let Ok(archive) = TlibArchive::from_bytes(&bytes) {
         let needs = archive
@@ -325,8 +468,9 @@ pub(super) fn build_lib_or_dyna_entry(
                 sha256: (!n.preferred_hash.is_zero()).then(|| n.preferred_hash.to_hex()),
             })
             .collect();
+        target_needs.extend(archive.dyna_needs.iter().cloned());
         acc.extra_needs.extend(archive.dyna_needs);
-        acc.locked.push(LockedPackage {
+        let lp = LockedPackage {
             name: archive.meta.name,
             version: archive.meta.version.to_string(),
             kind: "lib".into(),
@@ -334,8 +478,24 @@ pub(super) fn build_lib_or_dyna_entry(
             store_key: None,
             source: "root".into(),
             needs,
-        });
+        };
+        target_locked.push(lp.clone());
+        acc.locked.push(lp);
     }
+    let _ = write_target_cache(
+        &cache_file,
+        &TargetCacheRecord {
+            version: 1,
+            input_fp,
+            outputs: vec![CachedOutput {
+                path: artifact_path.display().to_string(),
+                sha256: sha256(&bytes).to_hex(),
+            }],
+            locked: target_locked,
+            stored_dynas: target_stored_refs,
+            extra_needs: cached_needs_from(&target_needs),
+        },
+    );
     let _ = writeln!(
         out,
         "   Finished {} ({kind_label}) -> {}",
@@ -355,18 +515,69 @@ fn build_entry(
     out_dir: &Path,
     emit: EmitMode,
     is_example: bool,
+    use_cache: bool,
+    cache_ctx: &mut BuildCacheCtx<'_>,
     acc: &mut BuildClosure,
     out: &mut dyn Write,
 ) -> Result<Option<BuiltArtifact>, String> {
     let emit_view_base = ctx.target_dir.join("tril");
-    let (graph, report) = build_package_graph_with_report(
+    let (graph, report) = build_package_graph_cached_with_cache(
         pkg,
         entry_dir,
         true,
         false,
         Some(&emit_view_base),
         acc.use_lockfile.then_some(ctx.root_dir.as_path()),
+        Some(cache_ctx),
     )?;
+    let kind_tag = if is_example {
+        format!("example:{artifact_stem}")
+    } else {
+        "bin".to_string()
+    };
+    let input_fp = package_fingerprint(
+        &pkg.dir,
+        &pkg.pkg_name,
+        pkg.semver,
+        &[entry_path],
+        &report.dep_fingerprints,
+        &cache_ctx.std_fp,
+        &kind_tag,
+    )?;
+    let cache_file = ctx
+        .target_dir
+        .join("tril")
+        .join("cache")
+        .join("targets")
+        .join(format!(
+            "{}.toml",
+            sanitize_cache_key(&format!("{kind_tag}__{}", pkg.pkg_name))
+        ));
+    if emit == EmitMode::Tef && use_cache {
+        let tef_path = out_dir.join(format!("{artifact_stem}.tef"));
+        let map_path = out_dir.join(format!("{artifact_stem}.map"));
+        if let Some(rec) = check_target_fresh(&cache_file, &input_fp)
+            && let Some(seeds) = load_cached_stored_dynas(&rec.stored_dynas)
+        {
+            acc.seeds.extend(seeds);
+            acc.locked.extend(rec.locked);
+            acc.extra_needs
+                .extend(dyna_needs_from_cached(&rec.extra_needs));
+            let _ = writeln!(out, "   Fresh {} -> {}", pkg.pkg_name, tef_path.display());
+            return Ok(Some(BuiltArtifact { tef_path, map_path }));
+        }
+    }
+
+    let mut target_stored_refs: Vec<CachedDynaRef> = report
+        .stored_dynas
+        .iter()
+        .map(|s| CachedDynaRef {
+            path: s.path.display().to_string(),
+            store_key: s.store_key.clone(),
+        })
+        .collect();
+    let mut target_locked = report.locked_packages.clone();
+    let mut target_needs = report.root_dyna_needs.clone();
     acc.absorb_report(report);
     match emit {
         EmitMode::Mir => {
@@ -389,9 +600,10 @@ fn build_entry(
         }
         EmitMode::Tef => {
             let meta = PackageMeta::new(&pkg.pkg_name, pkg.semver, ContentHash::ZERO);
-            let (bytes, map) = tril::compile_file_to_tef_bytes_with_map_meta_and_packages(
+            let (bytes, map) = tril::compile_file_to_tef_bytes_with_map_meta_perms_and_packages(
                 entry_path,
                 Some(meta),
+                &pkg.permissions,
                 &graph,
             )
             .map_err(|e| render_compile_error(entry_path, &e))?;
@@ -405,6 +617,7 @@ fn build_entry(
                         sha256: (!n.preferred_hash.is_zero()).then(|| n.preferred_hash.to_hex()),
                     })
                     .collect();
+                target_needs.extend(prog.dyna_needs.iter().cloned());
                 acc.extra_needs.extend(prog.dyna_needs);
                 let hash = prog
                     .meta
@@ -412,7 +625,7 @@ fn build_entry(
                     .map(|m| m.content_hash)
                     .filter(|h| !h.is_zero())
                     .unwrap_or_else(|| sha256(&bytes));
-                acc.locked.push(LockedPackage {
+                let lp = LockedPackage {
                     name: if is_example {
                         format!("example_{artifact_stem}")
                     } else {
@@ -428,14 +641,38 @@ fn build_entry(
                         "root".into()
                     },
                     needs,
-                });
+                };
+                target_locked.push(lp.clone());
+                acc.locked.push(lp);
             }
             let tef_path = out_dir.join(format!("{artifact_stem}.tef"));
             let map_path = out_dir.join(format!("{artifact_stem}.map"));
+            let tef_hash = sha256(&bytes).to_hex();
+            let map_hash = sha256(map.as_bytes()).to_hex();
             fs::write(&tef_path, bytes)
                 .map_err(|e| format!("failed to write '{}': {e}", tef_path.display()))?;
             fs::write(&map_path, map)
                 .map_err(|e| format!("failed to write '{}': {e}", map_path.display()))?;
+            let _ = write_target_cache(
+                &cache_file,
+                &TargetCacheRecord {
+                    version: 1,
+                    input_fp,
+                    outputs: vec![
+                        CachedOutput {
+                            path: tef_path.display().to_string(),
+                            sha256: tef_hash,
+                        },
+                        CachedOutput {
+                            path: map_path.display().to_string(),
+                            sha256: map_hash,
+                        },
+                    ],
+                    locked: target_locked,
+                    stored_dynas: std::mem::take(&mut target_stored_refs),
+                    extra_needs: cached_needs_from(&target_needs),
+                },
+            );
             let _ = writeln!(
                 out,
                 "   Finished {} -> {}",

@@ -211,12 +211,14 @@ pub fn compile_graph_to_dyna_with_meta(
         archive: root_archive,
         labels,
         source_lines,
+        vars: Vec::new(),
     });
     for archive in &graph.tlib_archives {
         units.push(LinkUnit {
             archive: (**archive).clone(),
             labels: Vec::new(),
             source_lines: Vec::new(),
+            vars: Vec::new(),
         });
     }
 

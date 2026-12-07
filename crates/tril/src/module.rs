@@ -1,14 +1,15 @@
 //! Multi-module / multi-file DAG loader, `use` resolution, and reserved `std.*` namespace.
 
 use std::collections::HashMap;
-use std::fs;
-use std::path::PathBuf;
 
 use crate::ast::{Program, TopItem, UseDecl, UseGroupItem, UseKind};
 use crate::diag::CompileError;
 use crate::lexer;
 use crate::parser;
 use crate::span::Span;
+
+mod sources;
+pub use sources::{EmptyModuleSource, FsModuleSource, MemoryModuleSource};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ModuleId(pub usize);
@@ -29,6 +30,14 @@ pub struct PackageSpec {
 pub struct PackageGraph {
     pub root: PackageId,
     pub packages: Vec<PackageSpec>,
+    pub std_tlib: Option<std::sync::Arc<tasm::tlib::TlibArchive>>,
+}
+
+impl PackageGraph {
+    pub fn with_std_tlib(mut self, archive: std::sync::Arc<tasm::tlib::TlibArchive>) -> Self {
+        self.std_tlib = Some(archive);
+        self
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -116,87 +125,26 @@ fn stamp_dyna_dep(prog: &mut Program, dep_ref: &crate::ast::DynaDepRef) {
     }
 }
 
-pub struct EmptyModuleSource;
-
-impl ModuleSource for EmptyModuleSource {
-    fn has_module(&self, _path: &[String]) -> bool {
-        false
-    }
-
-    fn read_module(&self, path: &[String]) -> Result<String, String> {
-        Err(format!("module '{}' not found", path.join(".")))
-    }
-}
-
-pub struct FsModuleSource {
-    pub root_dir: PathBuf,
-}
-
-impl FsModuleSource {
-    fn resolve_path(&self, path: &[String]) -> Result<PathBuf, String> {
-        if path.is_empty() {
-            return Err("empty module path".to_string());
-        }
-        let mut p = self.root_dir.clone();
-        for (i, seg) in path.iter().enumerate() {
-            if seg.is_empty() || seg == "." || seg == ".." || seg.contains(['/', '\\']) {
-                return Err(format!("invalid module path segment '{seg}'"));
-            }
-            if i + 1 == path.len() {
-                p.push(format!("{seg}.tril"));
-            } else {
-                p.push(seg);
-            }
-        }
-        Ok(p)
-    }
-}
-
-impl ModuleSource for FsModuleSource {
-    fn has_module(&self, path: &[String]) -> bool {
-        self.resolve_path(path).is_ok_and(|p| p.is_file())
-    }
-
-    fn read_module(&self, path: &[String]) -> Result<String, String> {
-        let p = self.resolve_path(path)?;
-        fs::read_to_string(&p).map_err(|e| format!("failed to read '{}': {e}", p.display()))
-    }
-
-    fn display_path(&self, path: &[String]) -> String {
-        self.resolve_path(path).map_or_else(
-            |_| format!("{}.tril", path.join("/")),
-            |p| p.display().to_string(),
-        )
-    }
-}
-
-pub struct MemoryModuleSource {
-    modules: HashMap<String, String>,
-}
-
-impl MemoryModuleSource {
-    pub fn from_pairs(pairs: &[(&str, &str)]) -> Self {
-        let mut modules = HashMap::new();
-        for (name, src) in pairs {
-            modules.insert((*name).to_string(), (*src).to_string());
-        }
-        Self { modules }
-    }
-}
-
-impl ModuleSource for MemoryModuleSource {
-    fn has_module(&self, path: &[String]) -> bool {
-        self.modules.contains_key(&path.join("."))
-    }
-
-    fn read_module(&self, path: &[String]) -> Result<String, String> {
-        let key = path.join(".");
-        self.modules
-            .get(&key)
-            .cloned()
-            .ok_or_else(|| format!("module '{key}' not found"))
-    }
-}
+/// All built-in modules under the reserved `std.*` namespace.
+pub const STD_MODULES: &[&str] = &[
+    "sys",
+    "io",
+    "fs",
+    "env",
+    "dyna",
+    "parallel",
+    "option",
+    "cmp",
+    "ops",
+    "time",
+    "rand",
+    "math",
+    "str",
+    "collections",
+    "algo",
+    "test",
+    "json",
+];
 
 /// Built-in reserved `std.*` modules.
 pub fn builtin_std_source(path: &[String]) -> Option<&'static str> {
@@ -241,6 +189,7 @@ struct PkgSourceView<'a> {
 
 struct Loader<'a> {
     packages: Vec<PkgSourceView<'a>>,
+    std_tlib_source: Option<crate::tlib_source::TlibModuleSource>,
     entry_key: Option<ModKey>,
     key_to_id: HashMap<ModKey, ModuleId>,
     parsed_cache: HashMap<ModKey, (Program, String, String)>,
@@ -282,6 +231,9 @@ impl<'a> Loader<'a> {
             return false;
         }
         if *pkg_id == STD_PKG {
+            if let Some(std_src) = &self.std_tlib_source {
+                return std_src.has_module(path);
+            }
             return builtin_std_source(path).is_some();
         }
         if self.entry_key.as_ref() == Some(key) {
@@ -303,8 +255,9 @@ impl<'a> Loader<'a> {
         }
         let (pkg_id, path) = key;
         let (file_path, src, is_tlib_stub, dyna_dep) = if *pkg_id == STD_PKG {
-            let src = builtin_std_source(path)
-                .ok_or_else(|| {
+            if let Some(std_src) = &self.std_tlib_source {
+                let fp = std_src.display_path(path);
+                let src = std_src.read_module(path).map_err(|_| {
                     CompileError::new(
                         span,
                         format!(
@@ -312,14 +265,27 @@ impl<'a> Loader<'a> {
                             path.join(".")
                         ),
                     )
-                })?
-                .to_string();
-            let fp = if path.len() >= 2 {
-                format!("std/{}.tril", path[1])
+                })?;
+                (fp, src, true, None)
             } else {
-                format!("{}.tril", path.join("/"))
-            };
-            (fp, src, false, None)
+                let src = builtin_std_source(path)
+                    .ok_or_else(|| {
+                        CompileError::new(
+                            span,
+                            format!(
+                                "unknown standard library module '{}' (reserved `std` namespace)",
+                                path.join(".")
+                            ),
+                        )
+                    })?
+                    .to_string();
+                let fp = if path.len() >= 2 {
+                    format!("std/{}.tril", path[1])
+                } else {
+                    format!("{}.tril", path.join("/"))
+                };
+                (fp, src, false, None)
+            }
         } else {
             let pkg = self
                 .packages
@@ -582,13 +548,19 @@ fn load_with_views(
     entry_file: &str,
     root_pkg: PackageId,
     packages: Vec<PkgSourceView<'_>>,
+    std_tlib_source: Option<crate::tlib_source::TlibModuleSource>,
 ) -> Result<LoadedGraph, CompileError> {
     let tokens = lexer::tokenize(entry_src).map_err(|e| e.with_source(entry_file, entry_src))?;
     let entry_prog = parser::parse(tokens).map_err(|e| e.with_source(entry_file, entry_src))?;
-    let entry_path = entry_stem.map_or_else(Vec::new, |s| vec![s.to_string()]);
+    let entry_path = if root_pkg == STD_PKG {
+        vec!["std".to_string(), "lib".to_string()]
+    } else {
+        entry_stem.map_or_else(Vec::new, |s| vec![s.to_string()])
+    };
     let entry_key = (root_pkg, entry_path.clone());
     let mut loader = Loader {
         packages,
+        std_tlib_source,
         entry_key: entry_stem.map(|_| entry_key.clone()),
         key_to_id: HashMap::new(),
         parsed_cache: HashMap::new(),
@@ -681,6 +653,31 @@ fn collect_tlib_archives_topo(
     out
 }
 
+fn archive_needs_std(archive: &tasm::tlib::TlibArchive, std_arc: &tasm::tlib::TlibArchive) -> bool {
+    let std_exports: std::collections::HashSet<&str> =
+        std_arc.exports.iter().map(|e| e.name.as_str()).collect();
+    archive
+        .imports
+        .iter()
+        .any(|imp| std_exports.contains(imp.name.as_str()))
+}
+
+pub fn load_std_bundle_graph() -> Result<LoadedGraph, CompileError> {
+    use std::fmt::Write;
+    let mut entry_src = String::new();
+    for name in STD_MODULES {
+        let _ = writeln!(entry_src, "use std.{name}");
+    }
+    load_with_views(
+        &entry_src,
+        Some("lib"),
+        "<std:lib>",
+        STD_PKG,
+        Vec::new(),
+        None,
+    )
+}
+
 pub fn load_program_with_packages(
     entry_src: &str,
     entry_stem: Option<&str>,
@@ -695,8 +692,30 @@ pub fn load_program_with_packages(
             deps: &pkg.deps,
         })
         .collect();
-    let mut loaded = load_with_views(entry_src, entry_stem, entry_file, graph.root, views)?;
-    loaded.tlib_archives = collect_tlib_archives_topo(graph);
+    let std_src = graph
+        .std_tlib
+        .as_deref()
+        .map(|arc| crate::tlib_source::TlibModuleSource::new("std", arc));
+    let mut loaded = load_with_views(
+        entry_src, entry_stem, entry_file, graph.root, views, std_src,
+    )?;
+    let mut tlib_archives = collect_tlib_archives_topo(graph);
+    if let Some(std_arc) = &graph.std_tlib {
+        let uses_std_mod = loaded
+            .modules
+            .iter()
+            .any(|m| m.pkg_id == STD_PKG && m.path.as_slice() != ["std", "option"]);
+        let uses_std_sym =
+            uses_std_mod || tlib_archives.iter().any(|a| archive_needs_std(a, std_arc));
+        if uses_std_sym
+            && !tlib_archives
+                .iter()
+                .any(|a| a.meta.content_hash == std_arc.meta.content_hash)
+        {
+            tlib_archives.insert(0, std::sync::Arc::clone(std_arc));
+        }
+    }
+    loaded.tlib_archives = tlib_archives;
     Ok(loaded)
 }
 
@@ -711,7 +730,7 @@ pub fn load_program_with_file(
         source,
         deps: &empty_deps,
     }];
-    load_with_views(entry_src, entry_stem, entry_file, PackageId(0), views)
+    load_with_views(entry_src, entry_stem, entry_file, PackageId(0), views, None)
 }
 
 pub fn load_program(

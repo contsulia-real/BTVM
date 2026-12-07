@@ -464,3 +464,135 @@ func main() -> i27 {
     assert!(!broken_syms.is_empty());
     assert_doc_symbols_valid(&broken_syms);
 }
+
+#[test]
+fn lsp_document_formatting_returns_full_edit_and_skips_clean_or_broken() {
+    let tmp = TempDirGuard::new("tril_lsp_fmt");
+    let main_path = tmp.dir.join("main.tril");
+    let messy = "func  main( )  -> i27 {\nval x=1+2\nreturn x\n}\n";
+    fs::write(&main_path, messy).unwrap();
+    let uri = path_to_uri(&main_path);
+
+    let mut input = Vec::new();
+    write_message(
+        &mut input,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "rootUri": path_to_uri(&tmp.dir) }
+        }),
+    )
+    .unwrap();
+    write_message(
+        &mut input,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": { "uri": uri, "languageId": "tril", "version": 1, "text": messy }
+            }
+        }),
+    )
+    .unwrap();
+    write_message(
+        &mut input,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/formatting",
+            "params": {
+                "textDocument": { "uri": uri },
+                "options": { "tabSize": 4, "insertSpaces": true }
+            }
+        }),
+    )
+    .unwrap();
+    let formatted_expected = tril::fmt::format_source(messy).unwrap();
+    write_message(
+        &mut input,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": uri, "version": 2 },
+                "contentChanges": [{ "text": formatted_expected }]
+            }
+        }),
+    )
+    .unwrap();
+    write_message(
+        &mut input,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "textDocument/formatting",
+            "params": {
+                "textDocument": { "uri": uri },
+                "options": { "tabSize": 4, "insertSpaces": true }
+            }
+        }),
+    )
+    .unwrap();
+    write_message(
+        &mut input,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": uri, "version": 3 },
+                "contentChanges": [{ "text": "func broken( {" }]
+            }
+        }),
+    )
+    .unwrap();
+    write_message(
+        &mut input,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "textDocument/formatting",
+            "params": {
+                "textDocument": { "uri": uri },
+                "options": { "tabSize": 4, "insertSpaces": true }
+            }
+        }),
+    )
+    .unwrap();
+    write_message(
+        &mut input,
+        &json!({ "jsonrpc": "2.0", "id": 5, "method": "shutdown", "params": null }),
+    )
+    .unwrap();
+    write_message(&mut input, &json!({ "jsonrpc": "2.0", "method": "exit" })).unwrap();
+
+    let mut reader = Cursor::new(input);
+    let mut output = Vec::new();
+    let mut server = LspServer::new();
+    server.serve(&mut reader, &mut output).unwrap();
+
+    let mut out_cur = Cursor::new(output);
+    let mut responses = Vec::new();
+    while let Some(msg) = read_message(&mut out_cur).unwrap() {
+        responses.push(msg);
+    }
+    let by_id = |id: i64| -> &Value {
+        responses
+            .iter()
+            .find(|m| m.get("id").and_then(Value::as_i64) == Some(id))
+            .unwrap()
+    };
+
+    assert_eq!(
+        by_id(1)["result"]["capabilities"]["documentFormattingProvider"],
+        true
+    );
+    let edits_messy = by_id(2)["result"].as_array().unwrap();
+    assert_eq!(edits_messy.len(), 1);
+    assert_eq!(
+        edits_messy[0]["newText"].as_str().unwrap(),
+        formatted_expected
+    );
+    assert!(by_id(3)["result"].as_array().unwrap().is_empty());
+    assert!(by_id(4)["result"].as_array().unwrap().is_empty());
+}

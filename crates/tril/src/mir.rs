@@ -139,6 +139,7 @@ pub fn compute_iface_call_layout(
             i64::from(types.width_trits(pty))
         };
         params.push(MirParam {
+            name: String::new(),
             ty: pty,
             is_indirect,
             fp_offset: off,
@@ -175,6 +176,7 @@ pub fn compute_func_call_layout(types: &TypeRegistry, func_ty: FuncTypeId) -> If
             i64::from(types.width_trits(pty))
         };
         params.push(MirParam {
+            name: String::new(),
             ty: pty,
             is_indirect,
             fp_offset: off,
@@ -219,6 +221,7 @@ pub struct MirLocal {
 
 #[derive(Clone, Debug)]
 pub struct MirParam {
+    pub name: String,
     pub ty: Type,
     pub is_indirect: bool,
     pub fp_offset: i64,

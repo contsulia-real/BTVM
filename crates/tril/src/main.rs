@@ -25,7 +25,7 @@ enum EmitKind {
 }
 
 fn usage() -> &'static str {
-    "usage:\n  talc build <input.tril> -o <output.tef|output.tlib|output.dyna> [--kind bin|lib|dyna] [--pkg-name <name>] [--pkg-version <semver>] [--lib <name>=<dir>]... [--tlib <name>=<file.tlib>]... [--dyna <name>=<file.dyna>[:<ver_req>]]... [--emit=tef|mir|tasm] [--emit-map <output.map>]\n  talc check <input.tril> [--kind bin|lib|dyna] [--lib <name>=<dir>]... [--tlib <name>=<file.tlib>]... [--dyna <name>=<file.dyna>[:<ver_req>]]... [--emit=mir]\n  talc --help | -h\n  talc --version | -V"
+    "usage:\n  talc build <input.tril> -o <output.tef|output.tlib|output.dyna> [--kind bin|lib|dyna] [--pkg-name <name>] [--pkg-version <semver>] [--lib <name>=<dir>]... [--tlib <name>=<file.tlib>]... [--dyna <name>=<file.dyna>[:<ver_req>]]... [--std-tlib <file.tlib>] [--emit=tef|mir|tasm] [--emit-map <output.map>]\n  talc check <input.tril> [--kind bin|lib|dyna] [--lib <name>=<dir>]... [--tlib <name>=<file.tlib>]... [--dyna <name>=<file.dyna>[:<ver_req>]]... [--std-tlib <file.tlib>] [--emit=mir]\n  talc precompile-std -o <output.tlib>\n  talc --help | -h\n  talc --version | -V"
 }
 
 fn looks_like_option(arg: &OsString) -> bool {
@@ -166,18 +166,30 @@ fn parse_dyna_spec(raw: &OsString, seen: &mut HashSet<String>) -> Result<DynaDep
     })
 }
 
+fn load_std_tlib_file(path: &Path) -> Result<Arc<tasm::tlib::TlibArchive>, String> {
+    let bytes = fs::read(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+    let archive = tasm::tlib::TlibArchive::from_bytes(&bytes)
+        .map_err(|e| format!("invalid .tlib archive '{}': {e}", path.display()))?;
+    Ok(Arc::new(archive))
+}
+
 fn package_graph_for_file(
     entry: &Path,
     libs: &[(String, PathBuf)],
     tlibs: &[TlibDepSpec],
     dynas: &[DynaDepSpec],
+    std_tlib: Option<Arc<tasm::tlib::TlibArchive>>,
 ) -> PackageGraph {
     let root_dir = entry
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    build_simple_package_graph_with_deps(root_dir, libs, tlibs, dynas)
+    let mut graph = build_simple_package_graph_with_deps(root_dir, libs, tlibs, dynas);
+    if let Some(arc) = std_tlib {
+        graph = graph.with_std_tlib(arc);
+    }
+    graph
 }
 
 pub fn run_args<I>(args: I, out: &mut dyn Write, err: &mut dyn Write) -> i32
@@ -193,6 +205,49 @@ where
     match cmd.as_str() {
         "--help" | "-h" => i32::from(writeln!(out, "{}", usage()).is_err()),
         "--version" | "-V" => i32::from(out.write_all(VERSION.as_bytes()).is_err()),
+        "precompile-std" => {
+            let mut output: Option<OsString> = None;
+            while let Some(arg) = it.next() {
+                if arg == "--help" || arg == "-h" {
+                    return i32::from(writeln!(out, "{}", usage()).is_err());
+                } else if arg == "-o" {
+                    let Some(p) = it.next().filter(|p| !looks_like_option(p)) else {
+                        let _ = writeln!(err, "talc precompile-std: missing path after -o");
+                        return 2;
+                    };
+                    output = Some(p);
+                } else {
+                    let _ = writeln!(
+                        err,
+                        "talc precompile-std: unexpected argument '{}'\n{}",
+                        arg.to_string_lossy(),
+                        usage()
+                    );
+                    return 2;
+                }
+            }
+            let Some(out_path) = output else {
+                let _ = writeln!(err, "talc precompile-std: missing -o <output.tlib>");
+                return 2;
+            };
+            let archive = match tril::stdlib::build_std_tlib() {
+                Ok(a) => a,
+                Err(e) => {
+                    let _ = writeln!(err, "{}", e.render());
+                    return 1;
+                }
+            };
+            match archive.to_bytes().map_err(|e| e.to_string()).and_then(|b| {
+                fs::write(&out_path, b)
+                    .map_err(|e| format!("failed to write '{}': {e}", out_path.to_string_lossy()))
+            }) {
+                Ok(()) => 0,
+                Err(msg) => {
+                    let _ = writeln!(err, "talc precompile-std: {msg}");
+                    1
+                }
+            }
+        }
         "check" => {
             let mut input: Option<OsString> = None;
             let mut emit = EmitKind::Tef;
@@ -202,6 +257,7 @@ where
             let mut libs = Vec::new();
             let mut tlibs = Vec::new();
             let mut dynas = Vec::new();
+            let mut std_tlib_path: Option<PathBuf> = None;
             let mut seen_libs = HashSet::new();
             while let Some(arg) = it.next() {
                 if arg == "--help" || arg == "-h" {
@@ -292,6 +348,12 @@ where
                             return 2;
                         }
                     }
+                } else if arg == "--std-tlib" {
+                    let Some(p) = it.next().filter(|p| !looks_like_option(p)) else {
+                        let _ = writeln!(err, "talc check: --std-tlib requires <file.tlib>");
+                        return 2;
+                    };
+                    std_tlib_path = Some(PathBuf::from(p));
                 } else if looks_like_option(&arg) {
                     let _ = writeln!(
                         err,
@@ -321,7 +383,14 @@ where
                 return 2;
             };
             let in_file = Path::new(&path);
-            let pkg_graph = package_graph_for_file(in_file, &libs, &tlibs, &dynas);
+            let std_tlib = match std_tlib_path.as_deref().map(load_std_tlib_file).transpose() {
+                Ok(v) => v,
+                Err(msg) => {
+                    let _ = writeln!(err, "talc check: {msg}");
+                    return 1;
+                }
+            };
+            let pkg_graph = package_graph_for_file(in_file, &libs, &tlibs, &dynas, std_tlib);
             match emit {
                 EmitKind::Mir => match tril::compile_file_to_mir_with_packages(in_file, &pkg_graph)
                 {
@@ -354,6 +423,7 @@ where
             let mut libs = Vec::new();
             let mut tlibs = Vec::new();
             let mut dynas = Vec::new();
+            let mut std_tlib_path: Option<PathBuf> = None;
             let mut seen_libs = HashSet::new();
             while let Some(arg) = it.next() {
                 if arg == "--help" || arg == "-h" {
@@ -436,6 +506,12 @@ where
                             return 2;
                         }
                     }
+                } else if arg == "--std-tlib" {
+                    let Some(p) = it.next().filter(|p| !looks_like_option(p)) else {
+                        let _ = writeln!(err, "talc build: --std-tlib requires <file.tlib>");
+                        return 2;
+                    };
+                    std_tlib_path = Some(PathBuf::from(p));
                 } else if arg == "--pkg-name" {
                     let Some(val) = it.next().and_then(|s| s.into_string().ok()) else {
                         let _ = writeln!(err, "talc build: --pkg-name requires <name>");
@@ -496,7 +572,14 @@ where
                 return 2;
             };
             let in_file = Path::new(&in_path);
-            let pkg_graph = package_graph_for_file(in_file, &libs, &tlibs, &dynas);
+            let std_tlib = match std_tlib_path.as_deref().map(load_std_tlib_file).transpose() {
+                Ok(v) => v,
+                Err(msg) => {
+                    let _ = writeln!(err, "talc build: {msg}");
+                    return 1;
+                }
+            };
+            let pkg_graph = package_graph_for_file(in_file, &libs, &tlibs, &dynas, std_tlib);
             if kind == CompileKind::Lib || kind == CompileKind::Dyna {
                 if emit != EmitKind::Tef {
                     let _ = writeln!(

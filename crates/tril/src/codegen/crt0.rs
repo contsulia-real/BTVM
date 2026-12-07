@@ -3,6 +3,7 @@ use std::fmt::Write;
 use btvm::core::H;
 
 use crate::mir::*;
+use crate::types::{Type, TypeRegistry};
 
 use super::{
     CODEGEN_SCRATCH_TRITS, Emitter, GUARD_TRITS, TOTAL_STACK_TRITS, dyna_iat::DynaImportPlan,
@@ -416,6 +417,7 @@ impl<'a> Emitter<'a> {
             }
         }
         writeln!(self.code, "__fn_{}:", func.symbol).unwrap();
+        emit_debug_var_comments(&mut self.code, &self.mir.types, func);
         let frame_locals = func.locals_trits + CODEGEN_SCRATCH_TRITS;
         let probed_to = if frame_locals >= GUARD_TRITS {
             self.emit_stack_probe_range(GUARD_TRITS, frame_locals);
@@ -447,5 +449,70 @@ impl<'a> Emitter<'a> {
         };
         let start = buf.offset_trits - func.locals[id.0].fp_neg_offset;
         std::array::from_fn(|i| fp_offset(start + (i as i64) * 27))
+    }
+}
+
+fn emit_debug_var_comments(code: &mut String, types: &TypeRegistry, func: &MirFunc) {
+    let valid_name = |name: &str| -> bool {
+        !name.is_empty()
+            && name != "_"
+            && !name.starts_with("__")
+            && !name.chars().any(char::is_whitespace)
+    };
+    for p in &func.params {
+        let w = types.width_trits(p.ty);
+        if w == 0 || !valid_name(&p.name) {
+            continue;
+        }
+        let ty_name = debug_type_name(types, p.ty);
+        writeln!(
+            code,
+            "; var {} {} {} {} {}",
+            p.name,
+            p.fp_offset,
+            w,
+            u8::from(p.is_indirect),
+            ty_name
+        )
+        .unwrap();
+    }
+    for l in &func.locals {
+        let w = types.width_trits(l.ty);
+        if w == 0 || !valid_name(&l.name) {
+            continue;
+        }
+        let ty_name = debug_type_name(types, l.ty);
+        writeln!(
+            code,
+            "; var {} {} {} 0 {}",
+            l.name, -l.fp_neg_offset, w, ty_name
+        )
+        .unwrap();
+    }
+}
+
+fn debug_type_name(types: &TypeRegistry, ty: Type) -> String {
+    match ty {
+        Type::Ptr(id) => {
+            let p = types.ptr_def(id);
+            let mut s = if p.is_var {
+                format!("*var_{}", debug_type_name(types, p.elem))
+            } else {
+                format!("*{}", debug_type_name(types, p.elem))
+            };
+            if p.nullable {
+                s.push('?');
+            }
+            s
+        }
+        Type::Slice(id) => format!("[]{}", debug_type_name(types, types.slice_def(id).elem)),
+        Type::List(id) => format!("list<{}>", debug_type_name(types, types.lists[id.0].elem)),
+        Type::Vec(id) => {
+            let v = types.vec_def(id);
+            format!("vec<{},{}>", debug_type_name(types, v.elem), v.len)
+        }
+        Type::Struct(id) => types.structs[id.0].name.replace(' ', "_"),
+        Type::Enum(id) => types.enums[id.0].name.replace(' ', "_"),
+        _ => types.type_name(ty).replace(' ', "_"),
     }
 }
