@@ -1,0 +1,308 @@
+use std.collections.{Map, Set}
+use std.option.Option
+use motion.{MotionCurve, MotionTrack}
+use tokens.Rect
+use widget.{WidgetKind, WidgetNode}
+
+pub struct TextEditState : Clone {
+    pub var cursor: i27
+    pub var sel_start: i27
+    pub var sel_end: i27
+    pub var scroll_x: i27
+
+    pub func new(text_len: i27) -> TextEditState {
+        return TextEditState {
+            cursor: text_len,
+            sel_start: text_len,
+            sel_end: text_len,
+            scroll_x: 0,
+        }
+    }
+
+    pub func clone(self) -> Self {
+        return TextEditState {
+            cursor: self.cursor,
+            sel_start: self.sel_start,
+            sel_end: self.sel_end,
+            scroll_x: self.scroll_x,
+        }
+    }
+}
+
+pub struct ScrollState : Clone {
+    pub var offset_y: i27
+    pub var dragging: bool
+    pub var drag_start_y: i27
+    pub var drag_start_offset: i27
+
+    pub func new() -> ScrollState {
+        return ScrollState {
+            offset_y: 0,
+            dragging: false,
+            drag_start_y: 0,
+            drag_start_offset: 0,
+        }
+    }
+
+    pub func clone(self) -> Self {
+        return ScrollState {
+            offset_y: self.offset_y,
+            dragging: self.dragging,
+            drag_start_y: self.drag_start_y,
+            drag_start_offset: self.drag_start_offset,
+        }
+    }
+}
+
+pub struct ToastEntry {
+    pub val id: i27
+    pub val message: string
+    pub val variant: i27
+    pub val expires_ms: i27
+}
+
+pub struct ElementNode {
+    pub val id: i27
+    pub var parent: i27
+    pub var first_child: i27
+    pub var next_sibling: i27
+    pub var stable_key: string
+    pub var widget: WidgetNode
+    pub var rect: Rect
+    pub var clip: Rect
+    pub var content_w: i27
+    pub var content_h: i27
+}
+
+pub struct ElementArena {
+    pub var nodes: list<ElementNode>
+    pub var root: i27
+
+    pub func new() -> ElementArena {
+        return ElementArena {
+            nodes: list<ElementNode>.new(),
+            root: -1,
+        }
+    }
+
+    pub func clear(var self) -> unit {
+        self.nodes.clear()
+        self.root = -1
+    }
+
+    pub func len(self) -> i27 {
+        return self.nodes.len()
+    }
+}
+
+pub struct RetainedState {
+    pub var hover_key: string
+    pub var pressed_key: string
+    pub var focused_key: string
+    pub var keyboard_focus_visible: bool
+    pub var active_slider_key: string
+    pub var active_slider_thumb: i27
+    pub var active_scroll_key: string
+    pub var tooltip_hover_key: string
+    pub var tooltip_hover_since_ms: i27
+    pub var dismissed_tooltips: Set<string>
+    pub var hover_tracks: Map<string, MotionTrack>
+    pub var value_tracks: Map<string, MotionTrack>
+    pub var text_states: Map<string, TextEditState>
+    pub var scroll_states: Map<string, ScrollState>
+    pub var toasts: list<ToastEntry>
+    pub var next_toast_id: i27
+    pub var last_click_key: string
+    pub var last_click_ms: i27
+
+    pub func new() -> RetainedState {
+        return RetainedState {
+            hover_key: "",
+            pressed_key: "",
+            focused_key: "",
+            keyboard_focus_visible: false,
+            active_slider_key: "",
+            active_slider_thumb: 0,
+            active_scroll_key: "",
+            tooltip_hover_key: "",
+            tooltip_hover_since_ms: 0,
+            dismissed_tooltips: Set<string>.new(),
+            hover_tracks: Map<string, MotionTrack>.new(),
+            value_tracks: Map<string, MotionTrack>.new(),
+            text_states: Map<string, TextEditState>.new(),
+            scroll_states: Map<string, ScrollState>.new(),
+            toasts: list<ToastEntry>.new(),
+            next_toast_id: 1,
+            last_click_key: "",
+            last_click_ms: -10000,
+        }
+    }
+
+    pub func push_toast(var self, message: string, variant: i27, now_ms: i27, ttl_ms: i27) -> unit {
+        val tid = self.next_toast_id
+        self.next_toast_id += 1
+        self.toasts.push(ToastEntry {
+            id: tid,
+            message: "${message}",
+            variant: variant,
+            expires_ms: now_ms + (if ttl_ms > 0 { ttl_ms } else { 3200 }),
+        })
+    }
+
+    pub func prune_toasts(var self, now_ms: i27) -> bool {
+        var rev: list<ToastEntry> = list<ToastEntry>.new()
+        var changed = false
+        while not self.toasts.is_empty() {
+            match self.toasts.pop() {
+                Ok(t) -> {
+                    if now_ms < t.expires_ms {
+                        rev.push(move t)
+                    } else {
+                        changed = true
+                    }
+                }
+                Err(_) -> { break }
+            }
+        }
+        while not rev.is_empty() {
+            match rev.pop() {
+                Ok(t) -> { self.toasts.push(move t) }
+                Err(_) -> { break }
+            }
+        }
+        return changed
+    }
+
+    pub func get_hover_milli(self, key: string, now_ms: i27) -> i27 {
+        return match self.hover_tracks.get(key) {
+            Option<MotionTrack>.Some(tr) -> tr.sample_milli(now_ms)
+            Option<MotionTrack>.None -> 0
+        }
+    }
+
+    pub func set_hover_target(
+        var self,
+        key: string,
+        target_milli: i27,
+        now_ms: i27,
+        reduced_motion: bool,
+    ) -> unit {
+        if key == "" {
+            return
+        }
+        var tr = match self.hover_tracks.get(key) {
+            Option<MotionTrack>.Some(existing) -> existing
+            Option<MotionTrack>.None -> MotionTrack.settled(0)
+        }
+        tr.retarget(target_milli, now_ms, MotionCurve.StateChange, reduced_motion)
+        val _ok = self.hover_tracks.insert("${key}", move tr)
+    }
+
+    pub func get_value_milli(self, key: string, default_milli: i27, now_ms: i27) -> i27 {
+        return match self.value_tracks.get(key) {
+            Option<MotionTrack>.Some(tr) -> tr.sample_milli(now_ms)
+            Option<MotionTrack>.None -> default_milli
+        }
+    }
+
+    pub func set_value_target(
+        var self,
+        key: string,
+        target_milli: i27,
+        now_ms: i27,
+        curve: MotionCurve,
+        reduced_motion: bool,
+    ) -> unit {
+        var tr = match self.value_tracks.get(key) {
+            Option<MotionTrack>.Some(existing) -> existing
+            Option<MotionTrack>.None -> MotionTrack.settled(target_milli)
+        }
+        tr.retarget(target_milli, now_ms, curve, reduced_motion)
+        val _ok = self.value_tracks.insert("${key}", move tr)
+    }
+
+    pub func get_text_state(self, key: string, text_len: i27) -> TextEditState {
+        return match self.text_states.get(key) {
+            Option<TextEditState>.Some(st) -> st
+            Option<TextEditState>.None -> TextEditState.new(text_len)
+        }
+    }
+
+    pub func set_text_state(var self, key: string, move st: TextEditState) -> unit {
+        val _ok = self.text_states.insert("${key}", move st)
+    }
+
+    pub func get_scroll_state(self, key: string) -> ScrollState {
+        return match self.scroll_states.get(key) {
+            Option<ScrollState>.Some(st) -> st
+            Option<ScrollState>.None -> ScrollState.new()
+        }
+    }
+
+    pub func set_scroll_state(var self, key: string, move st: ScrollState) -> unit {
+        val _ok = self.scroll_states.insert("${key}", move st)
+    }
+
+    pub func has_active_animations(self, now_ms: i27) -> bool {
+        if not self.toasts.is_empty() {
+            return true
+        }
+        match self.hover_tracks.values() {
+            Ok(vals) -> {
+                for tr in vals {
+                    if tr.is_active(now_ms) {
+                        return true
+                    }
+                }
+            }
+            Err(_) -> {}
+        }
+        match self.value_tracks.values() {
+            Ok(vals) -> {
+                for tr in vals {
+                    if tr.is_active(now_ms) {
+                        return true
+                    }
+                }
+            }
+            Err(_) -> {}
+        }
+        return false
+    }
+
+    pub func poll_timeout_ms(self, arena: ElementArena, now_ms: i27) -> i27 {
+        if self.has_active_animations(now_ms) {
+            return 16
+        }
+        var i: i27 = 0
+        while i < arena.nodes.len() {
+            val k = arena.nodes[i].widget.kind
+            val is_spin = match k {
+                WidgetKind.Loading -> true
+                WidgetKind.Progressbar -> arena.nodes[i].widget.variant == 1
+                _ -> false
+            }
+            if is_spin {
+                return 16
+            }
+            i += 1
+        }
+        if self.focused_key != "" {
+            var j: i27 = 0
+            while j < arena.nodes.len() {
+                if arena.nodes[j].stable_key == self.focused_key {
+                    val is_inp = match arena.nodes[j].widget.kind {
+                        WidgetKind.InputField -> true
+                        _ -> false
+                    }
+                    if is_inp {
+                        return 450
+                    }
+                    break
+                }
+                j += 1
+            }
+        }
+        return -1
+    }
+}

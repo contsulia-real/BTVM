@@ -1,0 +1,95 @@
+use tokens.{AcrylicPreset, Elevation, IconName, RADIUS_FULL, RADIUS_MD}
+use widget.{Widget, WidgetKind, WidgetNode}
+
+pub struct Menu {
+    dummy: i27
+    pub func new(is_open: bool, action_id: string, move trigger: Widget) -> Widget {
+        var n = WidgetNode.default_with_kind(WidgetKind.Menu)
+        n.is_open = is_open
+        n.action_id = "${action_id}"
+        n.radius = RADIUS_MD
+        n.acrylic = AcrylicPreset.FloatingOverlay
+        n.elevation = Elevation.High
+        return Widget.from_node(move n).child(move trigger)
+    }
+
+    pub func item(id: string, label: string, icon: IconName) -> Widget {
+        var n = WidgetNode.default_with_kind(WidgetKind.MenuItem)
+        n.value_str = "${id}"
+        n.label = "${label}"
+        n.icon = icon
+        n.radius = RADIUS_FULL
+        return Widget.from_node(move n)
+    }
+}
+
+pub struct Popover {
+    dummy: i27
+    pub func new(is_open: bool, move trigger: Widget, move content: Widget) -> Widget {
+        var n = WidgetNode.default_with_kind(WidgetKind.Popover)
+        n.is_open = is_open
+        n.radius = RADIUS_MD
+        n.acrylic = AcrylicPreset.FloatingOverlay
+        n.elevation = Elevation.High
+        return Widget.from_node(move n).child(move trigger).child(move content)
+    }
+}
+
+pub struct Tooltip {
+    dummy: i27
+    pub func standard(text: string, move target: Widget) -> Widget {
+        var n = WidgetNode.default_with_kind(WidgetKind.Tooltip)
+        n.tooltip_text = "${text}"
+        n.radius = RADIUS_FULL
+        return Widget.from_node(move n).child(move target)
+    }
+
+    pub func dismissible(text: string, action_id: string, move target: Widget) -> Widget {
+        var n = WidgetNode.default_with_kind(WidgetKind.Tooltip)
+        n.tooltip_text = "${text}"
+        n.action_id = "${action_id}"
+        n.dismissible = true
+        n.radius = RADIUS_FULL
+        return Widget.from_node(move n).child(move target)
+    }
+}
+
+// Toast variants: 0=success, 1=info, 2=warning, 3=error
+pub struct Toast {
+    dummy: i27
+    pub func success(message: string) -> Widget {
+        var n = WidgetNode.default_with_kind(WidgetKind.Toast)
+        n.variant = 0
+        n.label = "${message}"
+        n.icon = IconName.SuccessCircle
+        n.radius = RADIUS_FULL
+        return Widget.from_node(move n)
+    }
+
+    pub func info(message: string) -> Widget {
+        var n = WidgetNode.default_with_kind(WidgetKind.Toast)
+        n.variant = 1
+        n.label = "${message}"
+        n.icon = IconName.Info
+        n.radius = RADIUS_FULL
+        return Widget.from_node(move n)
+    }
+
+    pub func warning(message: string) -> Widget {
+        var n = WidgetNode.default_with_kind(WidgetKind.Toast)
+        n.variant = 2
+        n.label = "${message}"
+        n.icon = IconName.Warning
+        n.radius = RADIUS_FULL
+        return Widget.from_node(move n)
+    }
+
+    pub func error(message: string) -> Widget {
+        var n = WidgetNode.default_with_kind(WidgetKind.Toast)
+        n.variant = 3
+        n.label = "${message}"
+        n.icon = IconName.ErrorCircle
+        n.radius = RADIUS_FULL
+        return Widget.from_node(move n)
+    }
+}

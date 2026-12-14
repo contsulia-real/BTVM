@@ -1,0 +1,486 @@
+use std.sys
+
+pub func pack_text_style(family: i27, weight: i27, flags: i27, ls_twentieth_px: i27) -> i27 {
+    val f = if family < 0 { 0 } else if family > 7 { 7 } else { family }
+    val w = if weight < 0 { 0 } else if weight > 7 { 7 } else { weight }
+    val fl = if flags < 0 { 0 } else if flags > 15 { 15 } else { flags }
+    var ls_code: i27 = 0
+    if ls_twentieth_px > 0 {
+        ls_code = if ls_twentieth_px > 127 { 127 } else { ls_twentieth_px }
+    } else if ls_twentieth_px < 0 {
+        val mag = -ls_twentieth_px
+        ls_code = 128 + (if mag > 127 { 127 } else { mag })
+    }
+    return f + w * 8 + fl * 64 + ls_code * 1024
+}
+
+pub struct WindowState {
+    pub val maximized: bool
+    pub val minimized: bool
+    pub val fullscreen: bool
+    pub val focused: bool
+    pub val prefers_dark: bool
+    pub val reduced_motion: bool
+
+    pub func from_bits(bits: i27) -> WindowState {
+        var v = if bits < 0 { 0 } else { bits }
+        val maximized = (v % 3) == 1
+        v = v / 3
+        val minimized = (v % 3) == 1
+        v = v / 3
+        val fullscreen = (v % 3) == 1
+        v = v / 3
+        val focused = (v % 3) == 1
+        v = v / 3
+        val prefers_dark = (v % 3) == 1
+        v = v / 3
+        val reduced_motion = (v % 3) == 1
+        return WindowState {
+            maximized: maximized,
+            minimized: minimized,
+            fullscreen: fullscreen,
+            focused: focused,
+            prefers_dark: prefers_dark,
+            reduced_motion: reduced_motion,
+        }
+    }
+}
+
+pub struct RawEvent {
+    pub val kind: i27
+    pub val p0: i27
+    pub val p1: i27
+    pub val p2: i27
+    pub val p3: i27
+    pub val p4: i27
+    pub val p5: i27
+    pub val timestamp_ms: i27
+}
+
+pub struct DrawList {
+    pub var cmds: list<i27>
+    pub var text_pool: list<string>
+
+    pub func new() -> DrawList {
+        return DrawList {
+            cmds: list<i27>.new(),
+            text_pool: list<string>.new(),
+        }
+    }
+
+    pub func reset(var self) -> unit {
+        self.cmds.clear()
+        self.text_pool.clear()
+    }
+
+    pub func count(self) -> i27 {
+        return self.cmds.len() / 10
+    }
+
+    func push10(
+        var self,
+        op: i27,
+        a0: i27,
+        a1: i27,
+        a2: i27,
+        a3: i27,
+        a4: i27,
+        a5: i27,
+        a6: i27,
+        a7: i27,
+        a8: i27,
+    ) -> unit {
+        self.cmds.push(op)
+        self.cmds.push(a0)
+        self.cmds.push(a1)
+        self.cmds.push(a2)
+        self.cmds.push(a3)
+        self.cmds.push(a4)
+        self.cmds.push(a5)
+        self.cmds.push(a6)
+        self.cmds.push(a7)
+        self.cmds.push(a8)
+    }
+
+    pub func clear(var self, rgba: i27) -> unit {
+        self.push10(sys.GUI_CMD_CLEAR, rgba, 0, 0, 0, 0, 0, 0, 0, 0)
+    }
+
+    pub func fill_rect(var self, x: i27, y: i27, w: i27, h: i27, rgba: i27, radius: i27) -> unit {
+        self.push10(sys.GUI_CMD_FILL_RECT, x, y, w, h, rgba, radius, 0, 0, 0)
+    }
+
+    pub func stroke_rect(
+        var self,
+        x: i27,
+        y: i27,
+        w: i27,
+        h: i27,
+        rgba: i27,
+        thickness: i27,
+        radius: i27,
+    ) -> unit {
+        self.push10(sys.GUI_CMD_STROKE_RECT, x, y, w, h, rgba, thickness, radius, 0, 0)
+    }
+
+    pub func line(var self, x1: i27, y1: i27, x2: i27, y2: i27, rgba: i27, thickness: i27) -> unit {
+        self.push10(sys.GUI_CMD_LINE, x1, y1, x2, y2, rgba, thickness, 0, 0, 0)
+    }
+
+    pub func push_clip(var self, x: i27, y: i27, w: i27, h: i27) -> unit {
+        self.push10(sys.GUI_CMD_PUSH_CLIP, x, y, w, h, 0, 0, 0, 0, 0)
+    }
+
+    pub func push_rounded_clip(var self, x: i27, y: i27, w: i27, h: i27, radius: i27) -> unit {
+        self.push10(sys.GUI_CMD_PUSH_ROUNDED_CLIP, x, y, w, h, radius, 0, 0, 0, 0)
+    }
+
+    pub func pop_clip(var self) -> unit {
+        self.push10(sys.GUI_CMD_POP_CLIP, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    }
+
+    pub func draw_text(
+        var self,
+        x: i27,
+        y: i27,
+        text: string,
+        size_px: i27,
+        rgba: i27,
+        style: i27,
+    ) -> unit {
+        if text.len() == 0 {
+            return
+        }
+        val owned = "${text}"
+        val idx = self.text_pool.len()
+        self.text_pool.push(move owned)
+        val addr = self.text_pool[idx].data_addr()
+        val len = self.text_pool[idx].len()
+        self.push10(
+            sys.GUI_CMD_DRAW_TEXT,
+            x,
+            y,
+            addr,
+            len,
+            size_px,
+            rgba,
+            style,
+            0,
+            0,
+        )
+    }
+
+    pub func blit_texture(
+        var self,
+        tex_id: i27,
+        dst_x: i27,
+        dst_y: i27,
+        dst_w: i27,
+        dst_h: i27,
+        src_x: i27,
+        src_y: i27,
+        src_w: i27,
+        src_h: i27,
+    ) -> unit {
+        self.push10(
+            sys.GUI_CMD_BLIT_TEXTURE,
+            tex_id,
+            dst_x,
+            dst_y,
+            dst_w,
+            dst_h,
+            src_x,
+            src_y,
+            src_w,
+            src_h,
+        )
+    }
+
+    pub func box_shadow(
+        var self,
+        x: i27,
+        y: i27,
+        w: i27,
+        h: i27,
+        rgba: i27,
+        radius: i27,
+        blur_px: i27,
+        spread_px: i27,
+        offset_y: i27,
+    ) -> unit {
+        self.push10(
+            sys.GUI_CMD_BOX_SHADOW,
+            x,
+            y,
+            w,
+            h,
+            rgba,
+            radius,
+            blur_px,
+            spread_px,
+            offset_y,
+        )
+    }
+
+    pub func backdrop_blur_rect(
+        var self,
+        x: i27,
+        y: i27,
+        w: i27,
+        h: i27,
+        radius: i27,
+        blur_px: i27,
+        saturate_milli: i27,
+        tint_rgba: i27,
+        border_rgba: i27,
+    ) -> unit {
+        self.push10(
+            sys.GUI_CMD_BACKDROP_BLUR_RECT,
+            x,
+            y,
+            w,
+            h,
+            radius,
+            blur_px,
+            saturate_milli,
+            tint_rgba,
+            border_rgba,
+        )
+    }
+
+    pub func fill_linear_gradient(
+        var self,
+        x: i27,
+        y: i27,
+        w: i27,
+        h: i27,
+        rgba_start: i27,
+        rgba_end: i27,
+        angle_deg_milli: i27,
+        radius: i27,
+    ) -> unit {
+        self.push10(
+            sys.GUI_CMD_FILL_LINEAR_GRADIENT,
+            x,
+            y,
+            w,
+            h,
+            rgba_start,
+            rgba_end,
+            angle_deg_milli,
+            radius,
+            0,
+        )
+    }
+
+    pub func arc(
+        var self,
+        cx: i27,
+        cy: i27,
+        radius: i27,
+        start_deg_milli: i27,
+        sweep_deg_milli: i27,
+        rgba: i27,
+        thickness: i27,
+        cap_round: bool,
+    ) -> unit {
+        val cap = if cap_round { 1 } else { 0 }
+        self.push10(
+            sys.GUI_CMD_ARC,
+            cx,
+            cy,
+            radius,
+            start_deg_milli,
+            sweep_deg_milli,
+            rgba,
+            thickness,
+            cap,
+            0,
+        )
+    }
+
+    pub func submit(self, win_id: i27) -> Result<i27, Error> {
+        val resp = sys.syscall(sys.SYS_GUI_SUBMIT, win_id, self.cmds.data_addr(), self.count(), 0)
+        if resp.status != 0 {
+            return Err(Error { code: resp.status })
+        }
+        return Ok(resp.r0)
+    }
+}
+
+pub func open_window(title: string, width: i27, height: i27, flags: i27) -> Result<i27, Error> {
+    var desc: list<i27> = list<i27>.new()
+    desc.push(title.data_addr())
+    desc.push(title.len())
+    desc.push(width)
+    desc.push(height)
+    desc.push(flags)
+    desc.push(0)
+    val resp = sys.syscall(sys.SYS_GUI_OPEN_WINDOW, desc.data_addr(), 0, 0, 0)
+    if resp.status != 0 {
+        return Err(Error { code: resp.status })
+    }
+    return Ok(resp.r0)
+}
+
+pub func close_window(win_id: i27) -> Result<unit, Error> {
+    val resp = sys.syscall(sys.SYS_GUI_CLOSE_WINDOW, win_id, 0, 0, 0)
+    if resp.status != 0 {
+        return Err(Error { code: resp.status })
+    }
+    return Ok
+}
+
+pub func poll_events(
+    win_id: i27,
+    var raw_buf: list<i27>,
+    max_events: i27,
+    timeout_ms: i27,
+) -> Result<i27, Error> {
+    val needed = max_events * 8
+    while raw_buf.len() < needed {
+        raw_buf.push(0)
+    }
+    val resp = sys.syscall(sys.SYS_GUI_POLL_EVENTS, win_id, raw_buf.data_addr(), max_events, timeout_ms)
+    if resp.status != 0 {
+        return Err(Error { code: resp.status })
+    }
+    return Ok(resp.r0)
+}
+
+pub func decode_event(raw_buf: list<i27>, idx: i27) -> RawEvent {
+    val base = idx * 8
+    return RawEvent {
+        kind: raw_buf[base],
+        p0: raw_buf[base + 1],
+        p1: raw_buf[base + 2],
+        p2: raw_buf[base + 3],
+        p3: raw_buf[base + 4],
+        p4: raw_buf[base + 5],
+        p5: raw_buf[base + 6],
+        timestamp_ms: raw_buf[base + 7],
+    }
+}
+
+pub func measure_text(win_id: i27, text: string, size_px: i27, style: i27) -> (i27, i27) {
+    if win_id <= 0 {
+        val adv = ((size_px * 6 + 9) / 10)
+        val w = text.len() * (if adv < 1 { 1 } else { adv })
+        val h = (size_px * 12 + 9) / 10
+        return (w, if h < size_px { size_px } else { h })
+    }
+    val packed = size_px + style * 65536
+    val resp = sys.syscall(sys.SYS_GUI_MEASURE_TEXT, win_id, text.data_addr(), text.len(), packed)
+    if resp.status != 0 {
+        val adv = ((size_px * 6 + 9) / 10)
+        return (text.len() * (if adv < 1 { 1 } else { adv }), size_px)
+    }
+    return (resp.r0, resp.r1)
+}
+
+pub func ctl_get_size(win_id: i27) -> Result<(i27, i27), Error> {
+    val resp = sys.syscall(sys.SYS_GUI_WINDOW_CTL, win_id, sys.GUI_CTL_GET_SIZE, 0, 0)
+    if resp.status != 0 {
+        return Err(Error { code: resp.status })
+    }
+    return Ok((resp.r0, resp.r1))
+}
+
+pub func ctl_get_scale_and_focus(win_id: i27) -> Result<(i27, bool), Error> {
+    val resp = sys.syscall(sys.SYS_GUI_WINDOW_CTL, win_id, sys.GUI_CTL_GET_SCALE_AND_FOCUS, 0, 0)
+    if resp.status != 0 {
+        return Err(Error { code: resp.status })
+    }
+    return Ok((resp.r0, resp.r1 != 0))
+}
+
+pub func ctl_set_title(win_id: i27, title: string) -> unit {
+    val _r = sys.syscall(sys.SYS_GUI_WINDOW_CTL, win_id, sys.GUI_CTL_SET_TITLE, title.data_addr(), title.len())
+}
+
+pub func ctl_set_cursor(win_id: i27, cursor: i27) -> unit {
+    val _r = sys.syscall(sys.SYS_GUI_WINDOW_CTL, win_id, sys.GUI_CTL_SET_CURSOR, cursor, 0)
+}
+
+pub func ctl_set_fullscreen(win_id: i27, enable: bool) -> unit {
+    val _r = sys.syscall(sys.SYS_GUI_WINDOW_CTL, win_id, sys.GUI_CTL_SET_FULLSCREEN, if enable { 1 } else { 0 }, 0)
+}
+
+pub func ctl_drag_window(win_id: i27) -> unit {
+    val _r = sys.syscall(sys.SYS_GUI_WINDOW_CTL, win_id, sys.GUI_CTL_DRAG_WINDOW, 0, 0)
+}
+
+pub func ctl_drag_resize(win_id: i27, dir: i27) -> unit {
+    val _r = sys.syscall(sys.SYS_GUI_WINDOW_CTL, win_id, sys.GUI_CTL_DRAG_RESIZE, dir, 0)
+}
+
+pub func ctl_set_minimized(win_id: i27, enable: bool) -> unit {
+    val _r = sys.syscall(sys.SYS_GUI_WINDOW_CTL, win_id, sys.GUI_CTL_SET_MINIMIZED, if enable { 1 } else { 0 }, 0)
+}
+
+pub func ctl_set_maximized(win_id: i27, enable: bool) -> unit {
+    val _r = sys.syscall(sys.SYS_GUI_WINDOW_CTL, win_id, sys.GUI_CTL_SET_MAXIMIZED, if enable { 1 } else { 0 }, 0)
+}
+
+pub func ctl_get_window_state(win_id: i27) -> WindowState {
+    val resp = sys.syscall(sys.SYS_GUI_WINDOW_CTL, win_id, sys.GUI_CTL_GET_WINDOW_STATE, 0, 0)
+    if resp.status != 0 {
+        return WindowState {
+            maximized: false,
+            minimized: false,
+            fullscreen: false,
+            focused: true,
+            prefers_dark: false,
+            reduced_motion: false,
+        }
+    }
+    return WindowState.from_bits(resp.r0)
+}
+
+pub func ctl_set_min_size(win_id: i27, min_w: i27, min_h: i27) -> unit {
+    val _r = sys.syscall(sys.SYS_GUI_WINDOW_CTL, win_id, sys.GUI_CTL_SET_MIN_SIZE, min_w, min_h)
+}
+
+pub func ctl_set_max_size(win_id: i27, max_w: i27, max_h: i27) -> unit {
+    val _r = sys.syscall(sys.SYS_GUI_WINDOW_CTL, win_id, sys.GUI_CTL_SET_MAX_SIZE, max_w, max_h)
+}
+
+pub func ctl_set_backdrop(win_id: i27, mode: i27, corner_radius: i27) -> unit {
+    val _r = sys.syscall(sys.SYS_GUI_WINDOW_CTL, win_id, sys.GUI_CTL_SET_BACKDROP, mode, corner_radius)
+}
+
+pub func ctl_set_ime_cursor(win_id: i27, x: i27, y: i27) -> unit {
+    val _r = sys.syscall(sys.SYS_GUI_WINDOW_CTL, win_id, sys.GUI_CTL_SET_IME_CURSOR, x, y)
+}
+
+pub func ctl_clipboard_set(win_id: i27, text: string) -> unit {
+    val _r = sys.syscall(sys.SYS_GUI_WINDOW_CTL, win_id, sys.GUI_CTL_CLIPBOARD_SET, text.data_addr(), text.len())
+}
+
+pub func ctl_clipboard_get(win_id: i27) -> Result<string, Error> {
+    var cap: i27 = 1024
+    var buf_addr = sys.mem_map(cap * 9, sys.PERM_RW)?
+    val resp = sys.syscall(sys.SYS_GUI_WINDOW_CTL, win_id, sys.GUI_CTL_CLIPBOARD_GET, buf_addr, cap)
+    if resp.status != 0 {
+        val _u = sys.mem_unmap(buf_addr, cap * 9)
+        return Err(Error { code: resp.status })
+    }
+    var written = resp.r0
+    val total = resp.r1
+    if total > cap {
+        val _u = sys.mem_unmap(buf_addr, cap * 9)
+        cap = total
+        buf_addr = sys.mem_map(cap * 9, sys.PERM_RW)?
+        val resp2 = sys.syscall(sys.SYS_GUI_WINDOW_CTL, win_id, sys.GUI_CTL_CLIPBOARD_GET, buf_addr, cap)
+        if resp2.status != 0 {
+            val _u2 = sys.mem_unmap(buf_addr, cap * 9)
+            return Err(Error { code: resp2.status })
+        }
+        written = resp2.r0
+    }
+    if written <= 0 {
+        val _u = sys.mem_unmap(buf_addr, cap * 9)
+        return Ok("")
+    }
+    return Ok(unsafe { string.from_raw_parts(buf_addr, written, cap) })
+}

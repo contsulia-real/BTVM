@@ -5,7 +5,11 @@ use std::path::PathBuf;
 
 use crate::core::H;
 use crate::dyna::DynaImage;
-use crate::gui::{CursorKind, DrawCmd, GuiEvent, TextMetrics, TextureUpload, WindowConfig};
+use crate::gui::{
+    BackdropMode, CursorKind, DrawCmd, GuiEvent, ResizeDir, TextMetrics, TextureUpload,
+    WindowConfig,
+};
+use crate::net::{NetCtlResult, PollEntry};
 use crate::perm::{PermissionGrant, PermissionKind, PermissionRequest, ProgramIdentity};
 use crate::pkg_meta::{DynaNeed, VersionReq};
 
@@ -270,6 +274,14 @@ pub trait Host {
         IoOpOutcome::Ready(self.read(fd, buf))
     }
 
+    /// Writes bytes cooperatively, returning `WouldBlock` when a blocking stream cannot accept bytes yet.
+    fn write_cooperative(&mut self, fd: i64, buf: &[u8]) -> IoOpOutcome<usize> {
+        IoOpOutcome::Ready(self.write(fd, buf))
+    }
+
+    /// Cancels any host-side pending I/O state associated with `controller_idx` (e.g., on timeout/exit).
+    fn cancel_pending_io(&mut self, _controller_idx: usize) {}
+
     /// Polls pending host I/O or event waiters; returns `true` if any waiter may now make progress.
     fn poll_waiters(&mut self, _timeout_ms: u64) -> bool {
         false
@@ -278,6 +290,74 @@ pub trait Host {
     /// Returns `true` when external host threads/UI/sockets may wake blocked `WaitingIo` controllers.
     fn has_external_event_source(&self) -> bool {
         false
+    }
+
+    fn net_tcp_listen(
+        &mut self,
+        _addr: &str,
+        _backlog: i64,
+        _flags: i64,
+    ) -> Result<(i64, u16), SysError> {
+        Err(SysError::Enosys)
+    }
+
+    fn net_tcp_accept(
+        &mut self,
+        _listener_fd: i64,
+        _timeout_ms: i64,
+    ) -> IoOpOutcome<(i64, String)> {
+        IoOpOutcome::Ready(Err(SysError::Enosys))
+    }
+
+    fn net_tcp_connect(
+        &mut self,
+        _controller_idx: usize,
+        _addr: &str,
+        _timeout_ms: i64,
+        _flags: i64,
+    ) -> IoOpOutcome<i64> {
+        IoOpOutcome::Ready(Err(SysError::Enosys))
+    }
+
+    fn net_udp_bind(&mut self, _addr: &str, _flags: i64) -> Result<(i64, u16), SysError> {
+        Err(SysError::Enosys)
+    }
+
+    fn net_udp_sendto(
+        &mut self,
+        _fd: i64,
+        _addr: &str,
+        _data: &[u8],
+        _flags: i64,
+    ) -> Result<usize, SysError> {
+        Err(SysError::Enosys)
+    }
+
+    fn net_udp_recvfrom(
+        &mut self,
+        _fd: i64,
+        _buf: &mut [u8],
+        _timeout_ms: i64,
+    ) -> IoOpOutcome<(usize, String)> {
+        IoOpOutcome::Ready(Err(SysError::Enosys))
+    }
+
+    fn net_ctl(
+        &mut self,
+        _fd: i64,
+        _cmd: i64,
+        _arg0: i64,
+        _arg1: i64,
+    ) -> Result<NetCtlResult, SysError> {
+        Err(SysError::Enosys)
+    }
+
+    fn net_poll(&mut self, _entries: &mut [PollEntry], _timeout_ms: i64) -> IoOpOutcome<usize> {
+        IoOpOutcome::Ready(Err(SysError::Enosys))
+    }
+
+    fn net_resolve(&mut self, _host: &str) -> Result<Vec<String>, SysError> {
+        Err(SysError::Enosys)
     }
 
     fn gui_open_window(&mut self, _cfg: &WindowConfig) -> Result<i64, SysError> {
@@ -353,6 +433,47 @@ pub trait Host {
     }
 
     fn gui_clipboard_set(&mut self, _win_id: i64, _text: &str) -> Result<(), SysError> {
+        Err(SysError::Enosys)
+    }
+
+    fn gui_drag_window(&mut self, _win_id: i64) -> Result<(), SysError> {
+        Err(SysError::Enosys)
+    }
+
+    fn gui_drag_resize(&mut self, _win_id: i64, _dir: ResizeDir) -> Result<(), SysError> {
+        Err(SysError::Enosys)
+    }
+
+    fn gui_set_minimized(&mut self, _win_id: i64, _enable: bool) -> Result<(), SysError> {
+        Err(SysError::Enosys)
+    }
+
+    fn gui_set_maximized(&mut self, _win_id: i64, _enable: bool) -> Result<(), SysError> {
+        Err(SysError::Enosys)
+    }
+
+    fn gui_get_window_state(&self, _win_id: i64) -> Result<i64, SysError> {
+        Err(SysError::Enosys)
+    }
+
+    fn gui_set_min_size(&mut self, _win_id: i64, _min_w: u32, _min_h: u32) -> Result<(), SysError> {
+        Err(SysError::Enosys)
+    }
+
+    fn gui_set_max_size(&mut self, _win_id: i64, _max_w: u32, _max_h: u32) -> Result<(), SysError> {
+        Err(SysError::Enosys)
+    }
+
+    fn gui_set_backdrop(
+        &mut self,
+        _win_id: i64,
+        _mode: BackdropMode,
+        _corner_radius: u32,
+    ) -> Result<(), SysError> {
+        Err(SysError::Enosys)
+    }
+
+    fn gui_set_ime_cursor(&mut self, _win_id: i64, _x: i64, _y: i64) -> Result<(), SysError> {
         Err(SysError::Enosys)
     }
 

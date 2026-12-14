@@ -32,7 +32,8 @@ impl Vm {
             self.syscalls_executed += 1;
             // SYS_EXIT: terminate all non-terminated controllers immediately; preserve faulted ones.
             self.exit_code = Some(a0);
-            for controller in &mut self.controllers {
+            for (cid, controller) in self.controllers.iter_mut().enumerate() {
+                self.host.cancel_pending_io(cid);
                 if controller.exec == ExecState::Running {
                     controller.exec = ExecState::Halted;
                     controller.joining = None;
@@ -60,6 +61,7 @@ impl Vm {
                     },
                 };
                 if deadline_ns.is_some_and(|d| now_ns >= d) {
+                    self.host.cancel_pending_io(index);
                     self.controllers[index].io_deadline_ns = None;
                     self.controllers[index].waiting_io = None;
                     Err(SysError::Etimedout)
@@ -106,10 +108,84 @@ impl Vm {
         if nr == 9 {
             return self.dispatch_sys_read(resp_addr, args);
         }
+        if nr == 10 {
+            return self.dispatch_sys_write(args);
+        }
+        if (36..=44).contains(&nr) {
+            return self.dispatch_net_syscall(index, resp_addr, nr, args);
+        }
         if (45..=52).contains(&nr) {
             return self.dispatch_gui_syscall(resp_addr, nr, args);
         }
         SyscallOutcome::Done(self.dispatch_sync_syscall(index, resp_addr, nr, args))
+    }
+
+    fn dispatch_sys_write(&mut self, args: [i64; 4]) -> SyscallOutcome {
+        const IO_CHUNK_BYTES: usize = 65_536;
+        let [fd, buf, count, mode] = args;
+        if count < 0 || !matches!(mode, 0 | 1) {
+            return SyscallOutcome::Done(Err(SysError::Einval));
+        }
+        if mode == 1 && count % 5 != 0 {
+            return SyscallOutcome::Done(Err(SysError::Einval));
+        }
+        let trit_len = if mode == 0 {
+            i128::from(count) * 9
+        } else {
+            i128::from(count)
+        };
+        let byte_len = if mode == 0 { count } else { count / 5 };
+        if count > 0 {
+            if self
+                .memory
+                .check_range(i128::from(buf), trit_len, AccessKind::Read)
+                .is_err()
+            {
+                return SyscallOutcome::Done(Err(SysError::Efault));
+            }
+            if mode == 0
+                && let Err(err) = self.memory.validate_byte_trytes_exclusive(buf, count)
+            {
+                return SyscallOutcome::Done(Err(err));
+            }
+        }
+        let chunk_bytes = byte_len.min(IO_CHUNK_BYTES as i64) as usize;
+        let raw = if chunk_bytes == 0 {
+            Vec::new()
+        } else if mode == 0 {
+            let mut bytes = Vec::with_capacity(chunk_bytes);
+            let memory = Self::exclusive(&mut self.memory);
+            for i in 0..chunk_bytes {
+                let val = memory.read_int_exclusive_unchecked(buf + (i as i64) * 9, Width::W9);
+                bytes.push(val as u8);
+            }
+            bytes
+        } else {
+            let mut trits = vec![0; chunk_bytes * 5];
+            Self::exclusive(&mut self.memory).read_trits_into_exclusive_unchecked(buf, &mut trits);
+            trits
+                .as_chunks::<5>()
+                .0
+                .iter()
+                .copied()
+                .map(core::pack_5trits)
+                .collect()
+        };
+        let written_bytes = match self.host.write_cooperative(fd, &raw) {
+            IoOpOutcome::WouldBlock { timeout_ms } => {
+                return SyscallOutcome::Wait { timeout_ms };
+            }
+            IoOpOutcome::Ready(Ok(n)) => n,
+            IoOpOutcome::Ready(Err(err)) => return SyscallOutcome::Done(Err(err)),
+        };
+        if written_bytes > raw.len() {
+            return SyscallOutcome::Done(Err(SysError::Eio));
+        }
+        if mode == 0 {
+            SyscallOutcome::Done(Ok((written_bytes as i64, 0)))
+        } else {
+            SyscallOutcome::Done(Ok(((written_bytes * 5) as i64, 0)))
+        }
     }
 
     fn dispatch_sys_read(&mut self, resp_addr: i64, args: [i64; 4]) -> SyscallOutcome {
@@ -248,65 +324,7 @@ impl Vm {
                 Ok((written, total))
             }
             // 9 handled in dispatch_sys_read
-            // 10 SYS_WRITE(fd, buf, count, mode)
-            10 => {
-                let (fd, buf, count, mode) = (a0, a1, a2, a3);
-                if count < 0 || !matches!(mode, 0 | 1) {
-                    return Err(SysError::Einval);
-                }
-                if mode == 1 && count % 5 != 0 {
-                    return Err(SysError::Einval);
-                }
-                let trit_len = if mode == 0 {
-                    i128::from(count) * 9
-                } else {
-                    i128::from(count)
-                };
-                let byte_len = if mode == 0 { count } else { count / 5 };
-                if count > 0 {
-                    self.memory
-                        .check_range(i128::from(buf), trit_len, AccessKind::Read)
-                        .map_err(|_| SysError::Efault)?;
-                }
-                if mode == 0 && count > 0 {
-                    // Validate every tryte in [0..count) before writing a single host byte,
-                    // skipping unallocated sparse Banks with zero heap allocation.
-                    self.memory.validate_byte_trytes_exclusive(buf, count)?;
-                }
-                let chunk_bytes = byte_len.min(IO_CHUNK_BYTES as i64) as usize;
-                let raw = if chunk_bytes == 0 {
-                    Vec::new()
-                } else if mode == 0 {
-                    let mut bytes = Vec::with_capacity(chunk_bytes);
-                    let memory = Self::exclusive(&mut self.memory);
-                    for i in 0..chunk_bytes {
-                        let val =
-                            memory.read_int_exclusive_unchecked(buf + (i as i64) * 9, Width::W9);
-                        bytes.push(val as u8);
-                    }
-                    bytes
-                } else {
-                    let mut trits = vec![0; chunk_bytes * 5];
-                    Self::exclusive(&mut self.memory)
-                        .read_trits_into_exclusive_unchecked(buf, &mut trits);
-                    trits
-                        .as_chunks::<5>()
-                        .0
-                        .iter()
-                        .copied()
-                        .map(core::pack_5trits)
-                        .collect()
-                };
-                let written_bytes = self.host.write(fd, &raw)?;
-                if written_bytes > raw.len() {
-                    return Err(SysError::Eio);
-                }
-                if mode == 0 {
-                    Ok((written_bytes as i64, 0))
-                } else {
-                    Ok(((written_bytes * 5) as i64, 0))
-                }
-            }
+            // 10 handled in dispatch_sys_write
             // 11 SYS_OPEN(path_buf, path_len, flags, dir_id)
             11 => {
                 /// Upper bound on sandbox relative path length in bytes (64 KiB) to prevent huge allocations.

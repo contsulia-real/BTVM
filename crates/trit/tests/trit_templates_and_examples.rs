@@ -106,25 +106,34 @@ fn trit_templates_list_scaffold_and_verify_all_six() {
     let tmp = TempDir::new("templates");
     let btvm_exe = ensure_btvm_binary(&tmp.0);
 
-    // 1. `trit template list` shows all 6 templates
+    // 1. `trit template list` shows all 7 templates
     let list_out = run_trit(&tmp.0, &btvm_exe, &["template", "list"]);
     assert!(list_out.status.success());
     let list_stdout = String::from_utf8(list_out.stdout).unwrap();
-    for tpl in ["bin", "lib", "dyna", "workspace", "dyna-app", "parallel"] {
+    for tpl in [
+        "bin",
+        "lib",
+        "dyna",
+        "workspace",
+        "dyna-app",
+        "parallel",
+        "gui",
+    ] {
         assert!(
             list_stdout.contains(tpl),
             "missing `{tpl}` in:\n{list_stdout}"
         );
     }
 
-    // 2. Scaffold and verify all 6 templates
-    let expected_runs: [(&str, Option<&str>, Option<&str>); 6] = [
+    // 2. Scaffold and verify all 7 templates
+    let expected_runs: [(&str, Option<&str>, Option<&str>); 7] = [
         ("bin", Some("."), Some("Hello from Tril!")),
         ("lib", None, None),
         ("dyna", None, None),
         ("workspace", Some("app/trit.toml"), Some("weighted=123")),
         ("dyna-app", Some("host_app/trit.toml"), Some("plugin=35")),
         ("parallel", Some("."), Some("total=42")),
+        ("gui", Some("."), Some("GUI host unavailable")),
     ];
 
     for (idx, (tpl, manifest_rel, expected_stdout)) in expected_runs.iter().enumerate() {
@@ -171,7 +180,9 @@ fn trit_templates_list_scaffold_and_verify_all_six() {
         );
 
         if let Some(rel) = manifest_rel {
-            let run = if *rel == "." {
+            let run = if *tpl == "gui" {
+                run_trit(&proj_dir, &btvm_exe, &["run", "--no-gui"])
+            } else if *rel == "." {
                 run_trit(&proj_dir, &btvm_exe, &["run"])
             } else {
                 run_trit(&proj_dir, &btvm_exe, &["run", "--manifest-path", rel])
@@ -188,6 +199,40 @@ fn trit_templates_list_scaffold_and_verify_all_six() {
                     "template `{tpl}` run stdout `{run_stdout}` did not contain `{needle}`"
                 );
             }
+        }
+        if *tpl == "gui" {
+            let pkg_name = format!("proj_{idx}_{tpl}");
+            let tef_path = proj_dir
+                .join("target")
+                .join("tril")
+                .join(format!("{pkg_name}.tef"));
+            let tef_bytes = fs::read(&tef_path).unwrap();
+            let prog = tril::tef::TefProgram::from_bytes(&tef_bytes).unwrap();
+            assert!(prog.permissions.has_gui());
+            assert_eq!(prog.permissions.rules(), &["gui:window".to_string()]);
+            assert!(
+                !proj_dir.join("target").join("tril").join("dyna").exists(),
+                "official system btvm_ui.dyna must NOT be copied into per-app target/tril/dyna"
+            );
+
+            // Standalone `.tef` runs directly without `run` subcommand or explicit `--store`.
+            let fallback_store =
+                std::env::temp_dir().join(format!("trit-test-store-{}", std::process::id()));
+            let direct_gui = Command::new(&btvm_exe)
+                .args([tef_path.to_str().unwrap(), "--no-gui"])
+                .env("TRIT_STORE", &fallback_store)
+                .output()
+                .unwrap();
+            assert!(
+                direct_gui.status.success(),
+                "direct `.tef` invocation failed: {}",
+                String::from_utf8_lossy(&direct_gui.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&direct_gui.stdout).contains("GUI host unavailable"),
+                "unexpected direct `.tef` stdout: {}",
+                String::from_utf8_lossy(&direct_gui.stdout)
+            );
         }
     }
 
@@ -629,6 +674,17 @@ fn trit_run_and_test_forward_backend_flags() {
         test_simd.status.success(),
         "trit test --backend simd failed: {}",
         String::from_utf8_lossy(&test_simd.stderr)
+    );
+
+    let run_headless = run_trit(
+        &proj_dir,
+        &btvm_exe,
+        &["run", "--no-gui", "--sandbox", "--non-interactive"],
+    );
+    assert!(
+        run_headless.status.success(),
+        "trit run --no-gui --sandbox --non-interactive failed: {}",
+        String::from_utf8_lossy(&run_headless.stderr)
     );
 
     let bad_run = run_trit(&proj_dir, &btvm_exe, &["run", "--backend", "foo"]);

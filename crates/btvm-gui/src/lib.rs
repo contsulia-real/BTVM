@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Native `winit` + `wgpu` 2D command compositor and out-of-band Trusted Elevation UI for BTVM.
+//! Native `winit` + `wgpu` 2D command compositor and In-Window Trusted Elevation Overlay for BTVM.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,151 +11,17 @@ use winit::event_loop::{EventLoop, EventLoopProxy};
 
 mod app;
 mod font;
+mod protocol;
 mod renderer;
 #[cfg(test)]
 mod tests;
 mod trusted_dialog;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct WindowFlags {
-    pub resizable: bool,
-    pub vsync: bool,
-    pub fullscreen: bool,
-    pub borderless: bool,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct WindowSpec {
-    pub title: String,
-    pub width: u32,
-    pub height: u32,
-    pub flags: WindowFlags,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CursorStyle {
-    Default,
-    Pointer,
-    Text,
-    Crosshair,
-    NotAllowed,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(i64)]
-pub enum GuiEventKind {
-    CloseRequested = 1,
-    Resized = 2,
-    FocusChanged = 3,
-    PointerMove = 4,
-    PointerButton = 5,
-    Scroll = 6,
-    Key = 7,
-    TextInput = 8,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct GuiEvent {
-    pub kind: GuiEventKind,
-    pub params: [i64; 6],
-    pub timestamp_ms: i64,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum DrawCmd {
-    Clear {
-        rgba: u32,
-    },
-    FillRect {
-        x: i64,
-        y: i64,
-        w: i64,
-        h: i64,
-        rgba: u32,
-        radius: i64,
-    },
-    StrokeRect {
-        x: i64,
-        y: i64,
-        w: i64,
-        h: i64,
-        rgba: u32,
-        thickness: i64,
-        radius: i64,
-    },
-    Line {
-        x1: i64,
-        y1: i64,
-        x2: i64,
-        y2: i64,
-        rgba: u32,
-        thickness: i64,
-    },
-    PushClip {
-        x: i64,
-        y: i64,
-        w: i64,
-        h: i64,
-    },
-    PopClip,
-    DrawText {
-        x: i64,
-        y: i64,
-        text: String,
-        size_px: u32,
-        rgba: u32,
-        style: u32,
-    },
-    BlitTexture {
-        tex_id: i64,
-        dst_x: i64,
-        dst_y: i64,
-        dst_w: i64,
-        dst_h: i64,
-        src_x: i64,
-        src_y: i64,
-        src_w: i64,
-        src_h: i64,
-    },
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TextureUpload {
-    pub tex_id: i64,
-    pub width: u32,
-    pub height: u32,
-    pub rgba8: Vec<u8>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct TextMetrics {
-    pub width_px: i64,
-    pub height_px: i64,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum GuiError {
-    BadHandle,
-    InvalidArg,
-    Io,
-}
-
-/// Strictly objective prompt payload passed to the out-of-band Trusted Elevation Dialog.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TrustedPromptRequest {
-    pub pkg_name: Option<String>,
-    pub pkg_version: Option<String>,
-    pub content_hash_short: Option<String>,
-    pub display_scope: String,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TrustedPromptDecision {
-    Always,
-    WhileInUse,
-    Once,
-    Deny,
-}
+pub use protocol::{
+    BackdropMode, CursorStyle, DrawCmd, GuiError, GuiEvent, GuiEventKind, ResizeDirection,
+    TextMetrics, TextureUpload, TrustedPromptDecision, TrustedPromptRequest, WindowFlags,
+    WindowSpec,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WindowSnapshot {
@@ -163,12 +29,30 @@ pub(crate) struct WindowSnapshot {
     pub height: u32,
     pub scale_milli: i64,
     pub focused: bool,
+    pub maximized: bool,
+    pub minimized: bool,
+    pub fullscreen: bool,
+    pub prefers_dark: bool,
+    pub reduced_motion: bool,
+}
+
+impl WindowSnapshot {
+    pub fn state_bits(self) -> i64 {
+        i64::from(self.maximized)
+            + i64::from(self.minimized) * 3
+            + i64::from(self.fullscreen) * 9
+            + i64::from(self.focused) * 27
+            + i64::from(self.prefers_dark) * 81
+            + i64::from(self.reduced_motion) * 243
+    }
 }
 
 pub(crate) struct EventMailbox {
     pub queues: BTreeMap<i64, VecDeque<GuiEvent>>,
     pub snapshots: BTreeMap<i64, WindowSnapshot>,
     pub closed: HashSet<i64>,
+    pub latest_resize_seq: BTreeMap<i64, u64>,
+    pub polled_resize_seq: BTreeMap<i64, u64>,
 }
 
 impl EventMailbox {
@@ -177,12 +61,15 @@ impl EventMailbox {
             queues: BTreeMap::new(),
             snapshots: BTreeMap::new(),
             closed: HashSet::new(),
+            latest_resize_seq: BTreeMap::new(),
+            polled_resize_seq: BTreeMap::new(),
         }
     }
 }
 
 pub(crate) struct SharedGuiState {
     pub session_in_use: AtomicBool,
+    pub prompt_wake: AtomicBool,
     pub mailbox: Mutex<EventMailbox>,
     pub event_cv: Condvar,
     pub fonts: Mutex<font::FontCache>,
@@ -192,6 +79,7 @@ impl SharedGuiState {
     fn new() -> Self {
         Self {
             session_in_use: AtomicBool::new(true),
+            prompt_wake: AtomicBool::new(false),
             mailbox: Mutex::new(EventMailbox::new()),
             event_cv: Condvar::new(),
             fonts: Mutex::new(font::FontCache::new()),
@@ -201,9 +89,70 @@ impl SharedGuiState {
     pub(crate) fn push_event(&self, win_id: i64, event: GuiEvent) {
         let mut guard = self.mailbox.lock().unwrap();
         if let Some(q) = guard.queues.get_mut(&win_id) {
+            if event.kind == GuiEventKind::PointerMove
+                && let Some(back) = q.back_mut()
+                && back.kind == GuiEventKind::PointerMove
+            {
+                *back = event;
+            } else {
+                q.push_back(event);
+            }
+            self.event_cv.notify_all();
+        }
+    }
+
+    pub(crate) fn push_resize_event(&self, win_id: i64, event: GuiEvent) -> u64 {
+        let mut guard = self.mailbox.lock().unwrap();
+        let next_seq = guard.latest_resize_seq.get(&win_id).copied().unwrap_or(0) + 1;
+        guard.latest_resize_seq.insert(win_id, next_seq);
+        if let Some(q) = guard.queues.get_mut(&win_id) {
+            q.retain(|ev| ev.kind != GuiEventKind::Resized);
             q.push_back(event);
             self.event_cv.notify_all();
         }
+        next_seq
+    }
+
+    pub(crate) fn polled_resize_seq(&self, win_id: i64) -> u64 {
+        self.mailbox
+            .lock()
+            .unwrap()
+            .polled_resize_seq
+            .get(&win_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn poll_events(
+        &self,
+        win_id: i64,
+        max_events: usize,
+    ) -> Result<Option<(Vec<GuiEvent>, usize)>, GuiError> {
+        let mut guard = self.mailbox.lock().unwrap();
+        let Some(queue) = guard.queues.get_mut(&win_id) else {
+            return Err(GuiError::BadHandle);
+        };
+        if queue.is_empty() {
+            return Ok(None);
+        }
+        let count = max_events.min(queue.len());
+        let mut out = Vec::with_capacity(count);
+        let mut popped_resize = false;
+        for _ in 0..count {
+            if let Some(ev) = queue.pop_front() {
+                if ev.kind == GuiEventKind::Resized {
+                    popped_resize = true;
+                }
+                out.push(ev);
+            }
+        }
+        let remaining = queue.len();
+        let has_remaining_resize = queue.iter().any(|ev| ev.kind == GuiEventKind::Resized);
+        if popped_resize && !has_remaining_resize {
+            let latest = guard.latest_resize_seq.get(&win_id).copied().unwrap_or(0);
+            guard.polled_resize_seq.insert(win_id, latest);
+        }
+        Ok(Some((out, remaining)))
     }
 }
 
@@ -255,8 +204,53 @@ pub(crate) enum HostRequest {
         text: String,
         reply: mpsc::Sender<Result<(), GuiError>>,
     },
+    DragWindow {
+        win_id: i64,
+        reply: mpsc::Sender<Result<(), GuiError>>,
+    },
+    DragResize {
+        win_id: i64,
+        dir: ResizeDirection,
+        reply: mpsc::Sender<Result<(), GuiError>>,
+    },
+    SetMinimized {
+        win_id: i64,
+        enable: bool,
+        reply: mpsc::Sender<Result<(), GuiError>>,
+    },
+    SetMaximized {
+        win_id: i64,
+        enable: bool,
+        reply: mpsc::Sender<Result<(), GuiError>>,
+    },
+    SetMinSize {
+        win_id: i64,
+        min_w: u32,
+        min_h: u32,
+        reply: mpsc::Sender<Result<(), GuiError>>,
+    },
+    SetMaxSize {
+        win_id: i64,
+        max_w: u32,
+        max_h: u32,
+        reply: mpsc::Sender<Result<(), GuiError>>,
+    },
+    SetBackdrop {
+        win_id: i64,
+        mode: BackdropMode,
+        #[allow(dead_code)]
+        corner_radius: u32,
+        reply: mpsc::Sender<Result<(), GuiError>>,
+    },
+    SetImeCursor {
+        win_id: i64,
+        x: i64,
+        y: i64,
+        reply: mpsc::Sender<Result<(), GuiError>>,
+    },
     OpenTrustedPrompt {
         req: TrustedPromptRequest,
+        target_spec: Option<WindowSpec>,
         reply: mpsc::Sender<TrustedPromptDecision>,
     },
 }
@@ -289,7 +283,9 @@ impl GuiBackendHandle {
 
     pub fn wait_for_events(&self, timeout_ms: u64) -> bool {
         let mut guard = self.shared.mailbox.lock().unwrap();
-        if guard.queues.values().any(|q| !q.is_empty()) {
+        if self.shared.prompt_wake.swap(false, Ordering::AcqRel)
+            || guard.queues.values().any(|q| !q.is_empty())
+        {
             return true;
         }
         if timeout_ms == 0 {
@@ -301,7 +297,8 @@ impl GuiBackendHandle {
             .wait_timeout(guard, Duration::from_millis(timeout_ms))
             .unwrap();
         guard = after;
-        guard.queues.values().any(|q| !q.is_empty())
+        self.shared.prompt_wake.swap(false, Ordering::AcqRel)
+            || guard.queues.values().any(|q| !q.is_empty())
     }
 
     pub fn open_window(&self, spec: WindowSpec) -> Result<i64, GuiError> {
@@ -319,22 +316,7 @@ impl GuiBackendHandle {
         win_id: i64,
         max_events: usize,
     ) -> Result<Option<(Vec<GuiEvent>, usize)>, GuiError> {
-        let mut guard = self.shared.mailbox.lock().unwrap();
-        let Some(queue) = guard.queues.get_mut(&win_id) else {
-            return Err(GuiError::BadHandle);
-        };
-        if queue.is_empty() {
-            return Ok(None);
-        }
-        let count = max_events.min(queue.len());
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            if let Some(ev) = queue.pop_front() {
-                out.push(ev);
-            }
-        }
-        let remaining = queue.len();
-        Ok(Some((out, remaining)))
+        self.shared.poll_events(win_id, max_events)
     }
 
     pub fn submit_frame(&self, win_id: i64, cmds: Vec<DrawCmd>) -> Result<i64, GuiError> {
@@ -393,6 +375,12 @@ impl GuiBackendHandle {
         Ok((snap.scale_milli, i64::from(snap.focused)))
     }
 
+    pub fn get_window_state(&self, win_id: i64) -> Result<i64, GuiError> {
+        let guard = self.shared.mailbox.lock().unwrap();
+        let snap = guard.snapshots.get(&win_id).ok_or(GuiError::BadHandle)?;
+        Ok(snap.state_bits())
+    }
+
     pub fn set_title(&self, win_id: i64, title: String) -> Result<(), GuiError> {
         self.send_and_recv(|reply| HostRequest::SetTitle {
             win_id,
@@ -434,9 +422,105 @@ impl GuiBackendHandle {
         .unwrap_or(Err(GuiError::Io))
     }
 
+    pub fn drag_window(&self, win_id: i64) -> Result<(), GuiError> {
+        self.send_and_recv(|reply| HostRequest::DragWindow { win_id, reply })
+            .unwrap_or(Err(GuiError::Io))
+    }
+
+    pub fn drag_resize(&self, win_id: i64, dir: ResizeDirection) -> Result<(), GuiError> {
+        self.send_and_recv(|reply| HostRequest::DragResize { win_id, dir, reply })
+            .unwrap_or(Err(GuiError::Io))
+    }
+
+    pub fn set_minimized(&self, win_id: i64, enable: bool) -> Result<(), GuiError> {
+        self.send_and_recv(|reply| HostRequest::SetMinimized {
+            win_id,
+            enable,
+            reply,
+        })
+        .unwrap_or(Err(GuiError::Io))
+    }
+
+    pub fn set_maximized(&self, win_id: i64, enable: bool) -> Result<(), GuiError> {
+        self.send_and_recv(|reply| HostRequest::SetMaximized {
+            win_id,
+            enable,
+            reply,
+        })
+        .unwrap_or(Err(GuiError::Io))
+    }
+
+    pub fn set_min_size(&self, win_id: i64, min_w: u32, min_h: u32) -> Result<(), GuiError> {
+        self.send_and_recv(|reply| HostRequest::SetMinSize {
+            win_id,
+            min_w,
+            min_h,
+            reply,
+        })
+        .unwrap_or(Err(GuiError::Io))
+    }
+
+    pub fn set_max_size(&self, win_id: i64, max_w: u32, max_h: u32) -> Result<(), GuiError> {
+        self.send_and_recv(|reply| HostRequest::SetMaxSize {
+            win_id,
+            max_w,
+            max_h,
+            reply,
+        })
+        .unwrap_or(Err(GuiError::Io))
+    }
+
+    pub fn set_backdrop(
+        &self,
+        win_id: i64,
+        mode: BackdropMode,
+        corner_radius: u32,
+    ) -> Result<(), GuiError> {
+        self.send_and_recv(|reply| HostRequest::SetBackdrop {
+            win_id,
+            mode,
+            corner_radius,
+            reply,
+        })
+        .unwrap_or(Err(GuiError::Io))
+    }
+
+    pub fn set_ime_cursor(&self, win_id: i64, x: i64, y: i64) -> Result<(), GuiError> {
+        self.send_and_recv(|reply| HostRequest::SetImeCursor {
+            win_id,
+            x,
+            y,
+            reply,
+        })
+        .unwrap_or(Err(GuiError::Io))
+    }
+
     pub fn request_trusted_prompt(&self, req: TrustedPromptRequest) -> TrustedPromptDecision {
-        self.send_and_recv(|reply| HostRequest::OpenTrustedPrompt { req, reply })
-            .unwrap_or(TrustedPromptDecision::Deny)
+        self.send_and_recv(|reply| HostRequest::OpenTrustedPrompt {
+            req,
+            target_spec: None,
+            reply,
+        })
+        .unwrap_or(TrustedPromptDecision::Deny)
+    }
+
+    pub fn start_trusted_prompt(
+        &self,
+        req: TrustedPromptRequest,
+    ) -> mpsc::Receiver<TrustedPromptDecision> {
+        let (reply, rx) = mpsc::channel();
+        if self
+            .req_tx
+            .send(HostRequest::OpenTrustedPrompt {
+                req,
+                target_spec: None,
+                reply,
+            })
+            .is_ok()
+        {
+            let _ = self.proxy.send_event(HostSignal::Wake);
+        }
+        rx
     }
 }
 

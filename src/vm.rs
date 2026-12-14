@@ -24,6 +24,7 @@ mod region_cache;
 mod scheduler;
 mod syscall;
 mod syscall_gui;
+mod syscall_net;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

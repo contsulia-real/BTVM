@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use btvm::core::Width;
 use btvm::gui::{
-    CursorKind, DrawCmd, GuiEvent, GuiEventKind, TextMetrics, TextureUpload, WindowConfig,
+    BackdropMode, CursorKind, DrawCmd, GuiEvent, GuiEventKind, ResizeDir, TextMetrics,
+    TextureUpload, WindowConfig,
 };
 use btvm::host::{Host, IoOpOutcome, MemoryHost, SysError};
 use btvm::perm::{
@@ -140,6 +141,40 @@ impl Host for SharedMemoryHost {
     }
     fn gui_clipboard_set(&mut self, win_id: i64, text: &str) -> Result<(), SysError> {
         self.0.borrow_mut().gui_clipboard_set(win_id, text)
+    }
+    fn gui_drag_window(&mut self, win_id: i64) -> Result<(), SysError> {
+        self.0.borrow_mut().gui_drag_window(win_id)
+    }
+    fn gui_drag_resize(&mut self, win_id: i64, dir: ResizeDir) -> Result<(), SysError> {
+        self.0.borrow_mut().gui_drag_resize(win_id, dir)
+    }
+    fn gui_set_minimized(&mut self, win_id: i64, enable: bool) -> Result<(), SysError> {
+        self.0.borrow_mut().gui_set_minimized(win_id, enable)
+    }
+    fn gui_set_maximized(&mut self, win_id: i64, enable: bool) -> Result<(), SysError> {
+        self.0.borrow_mut().gui_set_maximized(win_id, enable)
+    }
+    fn gui_get_window_state(&self, win_id: i64) -> Result<i64, SysError> {
+        self.0.borrow().gui_get_window_state(win_id)
+    }
+    fn gui_set_min_size(&mut self, win_id: i64, min_w: u32, min_h: u32) -> Result<(), SysError> {
+        self.0.borrow_mut().gui_set_min_size(win_id, min_w, min_h)
+    }
+    fn gui_set_max_size(&mut self, win_id: i64, max_w: u32, max_h: u32) -> Result<(), SysError> {
+        self.0.borrow_mut().gui_set_max_size(win_id, max_w, max_h)
+    }
+    fn gui_set_backdrop(
+        &mut self,
+        win_id: i64,
+        mode: BackdropMode,
+        corner_radius: u32,
+    ) -> Result<(), SysError> {
+        self.0
+            .borrow_mut()
+            .gui_set_backdrop(win_id, mode, corner_radius)
+    }
+    fn gui_set_ime_cursor(&mut self, win_id: i64, x: i64, y: i64) -> Result<(), SysError> {
+        self.0.borrow_mut().gui_set_ime_cursor(win_id, x, y)
     }
 }
 
@@ -792,4 +827,269 @@ title: .utf8 "Coop"
         assert_eq!(vm.exit_code(), Some(0));
         assert_eq!(word(&vm, 3729), 42); // done_flag
     }
+}
+
+#[test]
+fn gui_phase1_chrome_controls_new_draw_cmds_and_events() {
+    let mut prog = build(
+        r#"
+.meta "gui_phase1", "0.1.0"
+.perm "gui:window"
+.entry 0
+.segment code, 0, rx
+    SYSCALL [r_open], [req_open]
+    SYSCALL [r_ctl], [req_drag]
+    SYSCALL [r_ctl], [req_resize]
+    SYSCALL [r_ctl], [req_min]
+    SYSCALL [r_ctl], [req_max]
+    SYSCALL [r_state], [req_state]
+    SYSCALL [r_ctl], [req_min_sz]
+    SYSCALL [r_ctl], [req_max_sz]
+    SYSCALL [r_ctl], [req_backdrop]
+    SYSCALL [r_ctl], [req_ime]
+    SYSCALL [r_ctl], [req_cursor]
+    SYSCALL [r_bad_dir], [req_bad_dir]
+    SYSCALL [r_bad_style], [req_bad_style]
+    SYSCALL [r_submit], [req_submit]
+    SYSCALL [r_poll], [req_poll]
+    HALT
+.segment data, 2000, rw
+r_open: .zero 81
+r_ctl: .zero 81
+r_state: .zero 81
+r_bad_dir: .zero 81
+r_bad_style: .zero 81
+r_submit: .zero 81
+r_poll: .zero 81
+ev_buf: .zero 648
+req_open:
+    .word 45
+    .word win_desc
+    .word 0
+    .word 0
+    .word 0
+win_desc:
+    .word title
+    .word 6
+    .word 800
+    .word 600
+    .word 328
+    .word 0
+title: .utf8 "Sakura"
+req_drag:
+    .word 52
+    .word 1
+    .word 7
+    .word 0
+    .word 0
+req_resize:
+    .word 52
+    .word 1
+    .word 8
+    .word 6
+    .word 0
+req_min:
+    .word 52
+    .word 1
+    .word 9
+    .word 1
+    .word 0
+req_max:
+    .word 52
+    .word 1
+    .word 10
+    .word 1
+    .word 0
+req_state:
+    .word 52
+    .word 1
+    .word 11
+    .word 0
+    .word 0
+req_min_sz:
+    .word 52
+    .word 1
+    .word 12
+    .word 320
+    .word 240
+req_max_sz:
+    .word 52
+    .word 1
+    .word 13
+    .word 1920
+    .word 1080
+req_backdrop:
+    .word 52
+    .word 1
+    .word 14
+    .word 1
+    .word 16
+req_ime:
+    .word 52
+    .word 1
+    .word 15
+    .word 120
+    .word 260
+req_cursor:
+    .word 52
+    .word 1
+    .word 3
+    .word 14
+    .word 0
+req_bad_dir:
+    .word 52
+    .word 1
+    .word 8
+    .word 9
+    .word 0
+req_bad_style:
+    .word 51
+    .word 1
+    .word title
+    .word 6
+    .word 1099511627776
+req_submit:
+    .word 48
+    .word 1
+    .word cmds
+    .word 6
+    .word 0
+req_poll:
+    .word 47
+    .word 1
+    .word ev_buf
+    .word 3
+    .word 0
+cmds:
+    ; 8: BoxShadow
+    .word 8
+    .word 20
+    .word 20
+    .word 200
+    .word 120
+    .word 2970512169
+    .word 20
+    .word 28
+    .word 0
+    .word 8
+    ; 9: BackdropBlurRect
+    .word 9
+    .word 20
+    .word 20
+    .word 200
+    .word 120
+    .word 20
+    .word 20
+    .word 1750
+    .word 4294967232
+    .word 3737045064
+    ; 10: FillLinearGradient
+    .word 10
+    .word 40
+    .word 40
+    .word 120
+    .word 40
+    .word 2970512127
+    .word 3964180991
+    .word 0
+    .word 9999
+    .word 0
+    ; 11: PushRoundedClip
+    .word 11
+    .word 0
+    .word 0
+    .word 800
+    .word 600
+    .word 16
+    .word 0
+    .word 0
+    .word 0
+    .word 0
+    ; 12: Arc
+    .word 12
+    .word 100
+    .word 100
+    .word 12
+    .word 0
+    .word 270000
+    .word 3964180991
+    .word 3
+    .word 1
+    .word 0
+    ; 5: PopClip
+    .word 5
+    .word 0
+    .word 0
+    .word 0
+    .word 0
+    .word 0
+    .word 0
+    .word 0
+    .word 0
+    .word 0
+"#,
+    );
+    prog.finalize_hash().unwrap();
+
+    let host = Rc::new(RefCell::new(MemoryHost::new()));
+    host.borrow_mut()
+        .set_permission_handler(|_| PermissionGrant::Once);
+    let mut vm = Vm::load_with_host(&prog, Box::new(SharedMemoryHost(Rc::clone(&host)))).unwrap();
+    assert_eq!(vm.run(), ExecState::Halted);
+    assert!(!vm.any_faulted());
+
+    assert_eq!(resp(&vm, 2000), (0, 1, 0)); // r_open -> win_id 1
+    assert_eq!(resp(&vm, 2081), (0, 0, 0)); // r_ctl
+    // r_state = maximized(1) + minimized(3) + focused(27) = 31
+    assert_eq!(resp(&vm, 2162), (0, 31, 0));
+    assert_eq!(resp(&vm, 2243).0, SysError::Einval as i64); // r_bad_dir
+    assert_eq!(resp(&vm, 2324).0, SysError::Einval as i64); // r_bad_style
+    assert_eq!(resp(&vm, 2405), (0, 1, 0)); // r_submit -> frame 1
+
+    let mut h = host.borrow_mut();
+    let win = h.display().window(1).unwrap();
+    assert!(win.flags.borderless);
+    assert!(win.flags.transparent);
+    assert!(win.flags.backdrop_acrylic);
+    assert_eq!(win.drag_count, 1);
+    assert_eq!(win.last_resize_dir, Some(ResizeDir::SouthEast));
+    assert_eq!(win.min_size, Some((320, 240)));
+    assert_eq!(win.max_size, Some((1920, 1080)));
+    assert_eq!(win.backdrop, BackdropMode::Acrylic);
+    assert_eq!(win.corner_radius, 16);
+    assert_eq!(win.ime_cursor, (120, 260));
+    assert_eq!(win.cursor, CursorKind::ResizeSE);
+    assert_eq!(win.frames.len(), 1);
+    assert_eq!(win.frames[0].len(), 6);
+    assert!(matches!(win.frames[0][0], DrawCmd::BoxShadow { .. }));
+    assert!(matches!(win.frames[0][1], DrawCmd::BackdropBlurRect { .. }));
+    assert!(matches!(
+        win.frames[0][2],
+        DrawCmd::FillLinearGradient { .. }
+    ));
+    assert!(matches!(win.frames[0][3], DrawCmd::PushRoundedClip { .. }));
+    assert!(matches!(
+        win.frames[0][4],
+        DrawCmd::Arc {
+            cap_round: true,
+            ..
+        }
+    ));
+
+    // Push new events 9..=11 and verify roundtrip
+    h.display_mut()
+        .push_event(1, GuiEvent::cursor_left(100))
+        .unwrap();
+    h.display_mut()
+        .set_system_prefs(1, true, true, 101)
+        .unwrap();
+    h.display_mut()
+        .push_event(1, GuiEvent::ime_status(true, 102))
+        .unwrap();
+    let evs = &h.display().window(1).unwrap().events;
+    assert_eq!(evs.len(), 3);
+    assert_eq!(evs[0].kind, GuiEventKind::CursorLeft);
+    assert_eq!(evs[1].kind, GuiEventKind::WindowStateChanged);
+    assert_eq!(evs[1].params[0], 31 + 81 + 243);
+    assert_eq!(evs[2].kind, GuiEventKind::ImeStatus);
 }

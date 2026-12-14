@@ -1,0 +1,71 @@
+use std.sys
+use btvm_ui.{
+    Button, ChromeConfig, Column, RawEvent, Slider, Toggle, UiEvent, UiRuntime, WindowState,
+    compute_chrome_rects, hit_resize_edge,
+}
+use btvm_ui.theme.ThemePalette
+
+func main() -> i27 {
+    val cfg = ChromeConfig.default()
+    val st = WindowState.from_bits(27) // focused
+    val rects = compute_chrome_rects(800, 600, cfg, st)
+    if rects.effective_radius != 8 {
+        return 1
+    }
+    if rects.titlebar.h != 40 {
+        return 2
+    }
+    if hit_resize_edge(2, 2, 800, 600, true, st) != sys.GUI_RESIZE_NW {
+        return 3
+    }
+    if hit_resize_edge(798, 598, 800, 600, true, st) != sys.GUI_RESIZE_SE {
+        return 4
+    }
+    val max_st = WindowState.from_bits(1 + 27)
+    if hit_resize_edge(2, 2, 800, 600, true, max_st) != -1 {
+        return 5
+    }
+
+    // Simulate click on primary button & toggle in UiRuntime
+    var rt = UiRuntime.new(0, 640, 480, true)
+    val view = (Column.new()
+        .pad(24)
+        .gap(16)
+        .child(Button.primary("Go").key("go_btn").on_click("go"))
+        .child(Toggle.standard(false, "tog1").key("tog1"))
+        .child(Slider.continuous(200, 0, 1000, "sld1").key("sld1")))
+    rt.layout_and_render(move view, "App", cfg, ThemePalette.light(), 0)
+
+    // Find go_btn center
+    var bx: i27 = 0
+    var by: i27 = 0
+    var i: i27 = 0
+    while i < rt.arena.nodes.len() {
+        if rt.arena.nodes[i].widget.action_id == "go" {
+            val r = rt.arena.nodes[i].rect
+            bx = r.x + r.w / 2
+            by = r.y + r.h / 2
+        }
+        i += 1
+    }
+    if bx == 0 or by == 0 {
+        return 6
+    }
+
+    var out: list<UiEvent> = list<UiEvent>.new()
+    val down = RawEvent { kind: sys.GUI_EV_POINTER_BUTTON, p0: 0, p1: 1, p2: bx, p3: by, p4: 0, p5: 0, timestamp_ms: 10 }
+    val up = RawEvent { kind: sys.GUI_EV_POINTER_BUTTON, p0: 0, p1: 0, p2: bx, p3: by, p4: 0, p5: 0, timestamp_ms: 20 }
+    val _d1 = rt.process_raw_event(down, cfg, out)
+    val _d2 = rt.process_raw_event(up, cfg, out)
+    if out.len() != 1 {
+        return 7
+    }
+    val clicked = match out[0] {
+        UiEvent.Click(act) -> act == "go"
+        _ -> false
+    }
+    if not clicked {
+        return 8
+    }
+    return 0
+}

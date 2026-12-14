@@ -1,0 +1,69 @@
+use btvm_ui.{
+    Color, MotionCurve, MotionTrack, TextStyle, ThemeMode, ThemePalette, eval_cubic_bezier,
+    pack_text_style, typography_spec,
+}
+
+func main() -> i27 {
+    // 1. Material Design 3 Expressive light & dark palette tokens
+    val light = ThemePalette.light()
+    val dark = ThemePalette.dark()
+    if light.accent.r != 103 or light.accent.g != 80 or light.accent.b != 164 {
+        return 1
+    }
+    if light.primary.r != 103 or light.primary.g != 80 or light.primary.b != 164 {
+        return 2
+    }
+    if light.background.r != 254 or light.background.g != 247 or light.background.b != 255 {
+        return 3
+    }
+    if light.surface_container_lowest.r != 255 or light.surface_container_lowest.g != 255 or light.surface_container_lowest.b != 255 {
+        return 4
+    }
+    if dark.accent.r != 208 or dark.accent.g != 188 or dark.accent.b != 255 {
+        return 5
+    }
+    if dark.primary.r != 208 or dark.primary.g != 188 or dark.primary.b != 255 {
+        return 6
+    }
+    if dark.background.r != 20 or light.is_dark or not dark.is_dark {
+        return 7
+    }
+    val resolved = ThemePalette.resolve(ThemeMode.System, true)
+    if not resolved.is_dark {
+        return 8
+    }
+
+    // 2. 24-bit text style packing & M3 typography specs
+    val s_default = pack_text_style(0, 0, 0, 0)
+    if s_default != 0 {
+        return 9
+    }
+    val disp = typography_spec(TextStyle.DisplayLg, false)
+    if disp.size_px != 32 {
+        return 10
+    }
+    val disp_mob = typography_spec(TextStyle.DisplayLg, true)
+    if disp_mob.size_px != 26 {
+        return 11
+    }
+
+    // 3. Cubic bezier overshoot & reduced_motion
+    val mid = eval_cubic_bezier(0.34, 1.56, 0.64, 1.0, 0.5)
+    if mid <= 0.5 {
+        return 12
+    }
+    var tr = MotionTrack.settled(0)
+    tr.retarget(1000, 100, MotionCurve.PillMorph, false)
+    if not tr.is_active(200) {
+        return 13
+    }
+    if tr.sample_milli(320) != 1000 {
+        return 14
+    }
+    var tr_rm = MotionTrack.settled(0)
+    tr_rm.retarget(1000, 100, MotionCurve.PillMorph, true)
+    if tr_rm.is_active(100) or tr_rm.sample_milli(100) != 1000 {
+        return 15
+    }
+    return 0
+}

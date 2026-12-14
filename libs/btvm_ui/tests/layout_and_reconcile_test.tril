@@ -1,0 +1,195 @@
+use std.sys
+use btvm_ui.{
+    Button, Card, Checkbox, ChromeConfig, Column, DrawList, ElementArena, Grid, Icon, IconName,
+    InputField, Loading, Progressbar, Radio, RawEvent, RetainedState, Row, Scrollbar, Slider,
+    Text, Toggle, UiEvent, UiList, UiRuntime, WidgetKind, reconcile,
+}
+use btvm_ui.theme.ThemePalette
+
+func check_geometry(arena: ElementArena) -> i27 {
+    var i: i27 = 0
+    while i < arena.nodes.len() {
+        val p = arena.nodes[i].rect
+        val kind = arena.nodes[i].widget.kind
+        val is_vert = match kind {
+            WidgetKind.Column -> true
+            WidgetKind.Card -> true
+            WidgetKind.List -> true
+            _ -> false
+        }
+        val is_horiz = match kind {
+            WidgetKind.Row -> true
+            WidgetKind.InlineGroup -> true
+            WidgetKind.Split -> true
+            _ -> false
+        }
+        if is_vert {
+            var prev_bottom: i27 = -1000000
+            var cur = arena.nodes[i].first_child
+            while cur >= 0 {
+                val c = arena.nodes[cur].rect
+                if c.w <= 0 or c.h <= 0 {
+                    return 100 + cur
+                }
+                if c.y < prev_bottom {
+                    return 200 + cur
+                }
+                if c.x < p.x or c.x + c.w > p.x + p.w {
+                    return 300 + cur
+                }
+                prev_bottom = c.y + c.h
+                cur = arena.nodes[cur].next_sibling
+            }
+        } else if is_horiz {
+            var prev_right: i27 = -1000000
+            var cur = arena.nodes[i].first_child
+            while cur >= 0 {
+                val c = arena.nodes[cur].rect
+                if c.w <= 0 or c.h <= 0 {
+                    return 400 + cur
+                }
+                if c.x < prev_right {
+                    return 500 + cur
+                }
+                prev_right = c.x + c.w
+                cur = arena.nodes[cur].next_sibling
+            }
+        }
+        i += 1
+    }
+    return 0
+}
+
+func check_draw_text_liveness(dl: DrawList) -> i27 {
+    if dl.text_pool.len() <= 0 {
+        return 700
+    }
+    val cnt = dl.count()
+    var i: i27 = 0
+    while i < cnt {
+        val base = i * 10
+        if dl.cmds[base] == sys.GUI_CMD_DRAW_TEXT {
+            val addr = dl.cmds[base + 3]
+            var found = false
+            var k: i27 = 0
+            while k < dl.text_pool.len() {
+                if dl.text_pool[k].data_addr() == addr {
+                    found = true
+                    break
+                }
+                k += 1
+            }
+            if not found {
+                return 800 + i
+            }
+        }
+        i += 1
+    }
+    return 0
+}
+
+func main() -> i27 {
+    val view = (Column.new()
+        .pad(24)
+        .gap(16)
+        .child(Text.headline_md("Dashboard").key("title"))
+        .child(
+            Row.new()
+                .gap(12)
+                .child(Button.primary("Save").key("save").on_click("save"))
+                .child(Button.secondary("Cancel").key("cancel").on_click("cancel"))
+                .child(Icon.meaningful(IconName.Settings))
+        )
+        .child(
+            Card.elevated()
+                .pad(20)
+                .gap(16)
+                .child(
+                    Grid.new(12)
+                        .child(InputField.search("", "Search...", "q").span(6))
+                        .child(Toggle.with_label("Dark Mode", true, "dark").span(6))
+                )
+                .child(Slider.continuous(500, 0, 1000, "vol"))
+                .child(Progressbar.linear(750))
+                .child(Loading.pill("Syncing"))
+                .child(
+                    UiList.new()
+                        .child(UiList.leading_icon(IconName.SuccessCircle, "Node A"))
+                        .child(UiList.two_line("Node B", "192.168.1.2"))
+                )
+        )
+        .child(Checkbox.standard("Enable", true, "chk"))
+        .child(
+            Radio.horizontal("a", "mode")
+                .child(Radio.option("a", "Fast"))
+                .child(Radio.option("b", "Safe"))
+        ))
+
+    var rt = UiRuntime.new(0, 1024, 768, true)
+    rt.layout_and_render(move view, "TestApp", ChromeConfig.default(), ThemePalette.light(), 0)
+
+    if rt.arena.len() < 16 {
+        return 1
+    }
+    if rt.dl.count() < 15 {
+        return 2
+    }
+    val geo_rc = check_geometry(rt.arena)
+    if geo_rc != 0 {
+        return geo_rc
+    }
+    val liveness_rc = check_draw_text_liveness(rt.dl)
+    if liveness_rc != 0 {
+        return liveness_rc
+    }
+
+    // Verify Scrollbar scrolling updates child position cleanly
+    var scroll_rt = UiRuntime.new(0, 360, 280, true)
+    val tall_v1 = Scrollbar.outer_viewport(
+        Column.new()
+            .pad(16)
+            .gap(16)
+            .child(Button.primary("Item 1"))
+            .child(Button.primary("Item 2"))
+            .child(Button.primary("Item 3"))
+            .child(Button.primary("Item 4"))
+            .child(Button.primary("Item 5"))
+            .child(Button.primary("Item 6"))
+    )
+    scroll_rt.layout_and_render(move tall_v1, "ScrollApp", ChromeConfig.default(), ThemePalette.light(), 0)
+    val sb_child_before = scroll_rt.arena.nodes[scroll_rt.arena.nodes[scroll_rt.arena.root].first_child].rect.y
+    var out: list<UiEvent> = list<UiEvent>.new()
+    val scroll_ev = RawEvent { kind: sys.GUI_EV_SCROLL, p0: 0, p1: -2000, p2: 100, p3: 100, p4: 0, p5: 0, timestamp_ms: 10 }
+    val res_scroll = scroll_rt.process_raw_event(scroll_ev, ChromeConfig.default(), out)
+    if not res_scroll.0 {
+        return 4
+    }
+    val tall_v2 = Scrollbar.outer_viewport(
+        Column.new()
+            .pad(16)
+            .gap(16)
+            .child(Button.primary("Item 1"))
+            .child(Button.primary("Item 2"))
+            .child(Button.primary("Item 3"))
+            .child(Button.primary("Item 4"))
+            .child(Button.primary("Item 5"))
+            .child(Button.primary("Item 6"))
+    )
+    scroll_rt.layout_and_render(move tall_v2, "ScrollApp", ChromeConfig.default(), ThemePalette.light(), 20)
+    val sb_child_after = scroll_rt.arena.nodes[scroll_rt.arena.nodes[scroll_rt.arena.root].first_child].rect.y
+    if sb_child_after >= sb_child_before {
+        return 5
+    }
+
+    // Verify retained state survival across reconcile
+    var arena = ElementArena.new()
+    var st = RetainedState.new()
+    val v1 = Column.new().child(Toggle.standard(false, "t1").key("my_tog"))
+    reconcile(arena, move v1, st, 0, false)
+    val v2 = Column.new().child(Toggle.standard(true, "t1").key("my_tog"))
+    reconcile(arena, move v2, st, 100, false)
+    if not st.has_active_animations(150) {
+        return 6
+    }
+    return 0
+}

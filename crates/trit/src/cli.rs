@@ -27,6 +27,7 @@ Usage:
   trit store list
   trit store add <file.dyna>
   trit store verify
+  trit store sync-official
   trit store gc [--manifest-path <path>]... [--lock <trit.lock>]...
   trit ldd <file.tef|file.dyna> [--store <dir>]... [--dyna-dir <dir>]...
   trit std precompile [--out <file.tlib>]
@@ -35,9 +36,9 @@ Usage:
   trit update [--manifest-path <path>]
   trit check [--manifest-path <path>] [--lib | --bin | --dyna | --example <name>] [--force | --no-cache] [--no-std-cache]
   trit build [--manifest-path <path>] [--lib | --bin | --dyna | --example <name>] [--emit=tef|mir|tasm] [--force | --no-cache] [--no-std-cache]
-  trit run [--manifest-path <path>] [--example <name>] [--force | --no-cache] [--no-std-cache] [--schedule <round-robin|parallel>] [--backend <auto|interp|simd|jit|gpu>] [--no-simd] [--no-jit] [--no-gpu] [--profile] [--trace] [--trace-limit <N>] [--max-steps <N>] [--dir <path>]... [--ro-dir <path>]... [--store <dir>]... [--dyna-dir <path>]... [-- <args>...]
+  trit run [--manifest-path <path>] [--example <name>] [--force | --no-cache] [--no-std-cache] [--schedule <round-robin|parallel>] [--backend <auto|interp|simd|jit|gpu>] [--no-simd] [--no-jit] [--no-gpu] [--no-gui] [--sandbox] [--non-interactive] [--profile] [--trace] [--trace-limit <N>] [--max-steps <N>] [--dir <path>]... [--ro-dir <path>]... [--store <dir>]... [--dyna-dir <path>]... [-- <args>...]
   trit debug [--manifest-path <path>] [--bin <name> | --example <name>] [--cmd <command>]... [--force | --no-cache] [--no-std-cache] [--max-steps <N>] [--dir <path>]... [--ro-dir <path>]... [--store <dir>]... [--dyna-dir <path>]... [-- <args>...]
-  trit test [<filter>] [--manifest-path <path>] [--force | --no-cache] [--no-std-cache] [--schedule <round-robin|parallel>] [--backend <auto|interp|simd|jit|gpu>] [--no-simd] [--no-jit] [--no-gpu] [--max-steps <N>] [--dir <path>]... [--ro-dir <path>]... [--store <dir>]... [--dyna-dir <path>]...
+  trit test [<filter>] [--manifest-path <path>] [--force | --no-cache] [--no-std-cache] [--schedule <round-robin|parallel>] [--backend <auto|interp|simd|jit|gpu>] [--no-simd] [--no-jit] [--no-gpu] [--no-gui] [--sandbox] [--non-interactive] [--max-steps <N>] [--dir <path>]... [--ro-dir <path>]... [--store <dir>]... [--dyna-dir <path>]...
   trit --help | -h
   trit --version | -V
 ";
@@ -456,6 +457,9 @@ fn handle_run(
             Some("--no-simd") => opts.no_simd = true,
             Some("--no-jit") => opts.no_jit = true,
             Some("--no-gpu") => opts.no_gpu = true,
+            Some("--no-gui") => opts.no_gui = true,
+            Some("--sandbox") => opts.sandbox = true,
+            Some("--non-interactive") => opts.non_interactive = true,
             Some("--profile") => opts.profile = true,
             Some("--trace") => opts.trace = true,
             Some("--trace-limit") => {
@@ -561,6 +565,9 @@ fn handle_test(
             Some("--no-simd") => opts.no_simd = true,
             Some("--no-jit") => opts.no_jit = true,
             Some("--no-gpu") => opts.no_gpu = true,
+            Some("--no-gui") => opts.no_gui = true,
+            Some("--sandbox") => opts.sandbox = true,
+            Some("--non-interactive") => opts.non_interactive = true,
             Some("--max-steps") => {
                 let v = it
                     .next()

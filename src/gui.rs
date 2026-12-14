@@ -1,16 +1,27 @@
 //! Core zero-dependency GUI protocol types and headless `MemoryDisplay` for deterministic tests.
 
-use std::collections::{BTreeMap, VecDeque};
+mod memory_display;
 
-use crate::host::{IoOpOutcome, SysError};
+pub use memory_display::{MemoryDisplay, MemoryWindow};
+
+use crate::host::SysError;
 
 pub const MAX_TITLE_BYTES: i64 = 1024;
 pub const MAX_DRAW_CMDS: i64 = 65_536;
 pub const MAX_TEXT_BYTES: i64 = 65_536;
 pub const MAX_TEXTURE_DIM: i64 = 4096;
 pub const MAX_CLIPBOARD_BYTES: i64 = 1_048_576;
+pub const MAX_TEXT_STYLE: u32 = 16_777_215;
+pub const MAX_CORNER_RADIUS: i64 = 64;
 pub const DRAW_CMD_WORDS: usize = 10;
 pub const GUI_EVENT_WORDS: usize = 8;
+
+pub const WIN_STATE_MAXIMIZED: i64 = 1;
+pub const WIN_STATE_MINIMIZED: i64 = 3;
+pub const WIN_STATE_FULLSCREEN: i64 = 9;
+pub const WIN_STATE_FOCUSED: i64 = 27;
+pub const WIN_STATE_PREFERS_DARK: i64 = 81;
+pub const WIN_STATE_REDUCED_MOTION: i64 = 243;
 
 /// Ternary `3^k` window configuration flags for `SYS_GUI_OPEN_WINDOW`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -19,6 +30,8 @@ pub struct WindowFlags {
     pub vsync: bool,
     pub fullscreen: bool,
     pub borderless: bool,
+    pub transparent: bool,
+    pub backdrop_acrylic: bool,
 }
 
 impl WindowFlags {
@@ -26,12 +39,14 @@ impl WindowFlags {
     pub const VSYNC: i64 = 3;
     pub const FULLSCREEN: i64 = 9;
     pub const BORDERLESS: i64 = 27;
+    pub const TRANSPARENT: i64 = 81;
+    pub const BACKDROP_ACRYLIC: i64 = 243;
 
     pub fn from_word(mut word: i64) -> Result<Self, SysError> {
         if word < 0 {
             return Err(SysError::Einval);
         }
-        let mut bits = [false; 4];
+        let mut bits = [false; 6];
         for slot in &mut bits {
             let digit = word % 3;
             if digit > 1 {
@@ -48,6 +63,8 @@ impl WindowFlags {
             vsync: bits[1],
             fullscreen: bits[2],
             borderless: bits[3],
+            transparent: bits[4],
+            backdrop_acrylic: bits[5],
         })
     }
 }
@@ -68,6 +85,18 @@ pub enum CursorKind {
     Text = 2,
     Crosshair = 3,
     NotAllowed = 4,
+    Move = 5,
+    Grab = 6,
+    Grabbing = 7,
+    ResizeN = 8,
+    ResizeS = 9,
+    ResizeE = 10,
+    ResizeW = 11,
+    ResizeNE = 12,
+    ResizeNW = 13,
+    ResizeSE = 14,
+    ResizeSW = 15,
+    Wait = 16,
 }
 
 impl CursorKind {
@@ -78,9 +107,114 @@ impl CursorKind {
             2 => Ok(Self::Text),
             3 => Ok(Self::Crosshair),
             4 => Ok(Self::NotAllowed),
+            5 => Ok(Self::Move),
+            6 => Ok(Self::Grab),
+            7 => Ok(Self::Grabbing),
+            8 => Ok(Self::ResizeN),
+            9 => Ok(Self::ResizeS),
+            10 => Ok(Self::ResizeE),
+            11 => Ok(Self::ResizeW),
+            12 => Ok(Self::ResizeNE),
+            13 => Ok(Self::ResizeNW),
+            14 => Ok(Self::ResizeSE),
+            15 => Ok(Self::ResizeSW),
+            16 => Ok(Self::Wait),
             _ => Err(SysError::Einval),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(i64)]
+pub enum ResizeDir {
+    North = 0,
+    South = 1,
+    East = 2,
+    West = 3,
+    NorthEast = 4,
+    NorthWest = 5,
+    SouthEast = 6,
+    SouthWest = 7,
+}
+
+impl ResizeDir {
+    pub fn from_word(word: i64) -> Result<Self, SysError> {
+        match word {
+            0 => Ok(Self::North),
+            1 => Ok(Self::South),
+            2 => Ok(Self::East),
+            3 => Ok(Self::West),
+            4 => Ok(Self::NorthEast),
+            5 => Ok(Self::NorthWest),
+            6 => Ok(Self::SouthEast),
+            7 => Ok(Self::SouthWest),
+            _ => Err(SysError::Einval),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(i64)]
+pub enum BackdropMode {
+    #[default]
+    None = 0,
+    Acrylic = 1,
+    Mica = 2,
+}
+
+impl BackdropMode {
+    pub fn from_word(word: i64) -> Result<Self, SysError> {
+        match word {
+            0 => Ok(Self::None),
+            1 => Ok(Self::Acrylic),
+            2 => Ok(Self::Mica),
+            _ => Err(SysError::Einval),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TextStyleSpec {
+    pub family: u8,
+    pub weight: u8,
+    pub flags: u8,
+    pub letter_spacing_twentieth_px: i16,
+}
+
+pub fn decode_text_style(style: u32) -> TextStyleSpec {
+    let family = (style % 8) as u8;
+    let weight = ((style / 8) % 8) as u8;
+    let flags = ((style / 64) % 16) as u8;
+    let ls_code = ((style / 1024) % 256) as i16;
+    let letter_spacing_twentieth_px = if ls_code == 0 {
+        0
+    } else if ls_code <= 127 {
+        ls_code
+    } else {
+        -(ls_code - 128)
+    };
+    TextStyleSpec {
+        family,
+        weight,
+        flags,
+        letter_spacing_twentieth_px,
+    }
+}
+
+pub fn encode_window_state(
+    maximized: bool,
+    minimized: bool,
+    fullscreen: bool,
+    focused: bool,
+    prefers_dark: bool,
+    reduced_motion: bool,
+) -> i64 {
+    i64::from(maximized) * WIN_STATE_MAXIMIZED
+        + i64::from(minimized) * WIN_STATE_MINIMIZED
+        + i64::from(fullscreen) * WIN_STATE_FULLSCREEN
+        + i64::from(focused) * WIN_STATE_FOCUSED
+        + i64::from(prefers_dark) * WIN_STATE_PREFERS_DARK
+        + i64::from(reduced_motion) * WIN_STATE_REDUCED_MOTION
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -94,6 +228,9 @@ pub enum GuiEventKind {
     Scroll = 6,
     Key = 7,
     TextInput = 8,
+    CursorLeft = 9,
+    WindowStateChanged = 10,
+    ImeStatus = 11,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -155,6 +292,30 @@ impl GuiEvent {
         Self {
             kind: GuiEventKind::Key,
             params: [code, i64::from(pressed), i64::from(repeat), mods, 0, 0],
+            timestamp_ms,
+        }
+    }
+
+    pub fn cursor_left(timestamp_ms: i64) -> Self {
+        Self {
+            kind: GuiEventKind::CursorLeft,
+            params: [0; 6],
+            timestamp_ms,
+        }
+    }
+
+    pub fn window_state_changed(state_bits: i64, timestamp_ms: i64) -> Self {
+        Self {
+            kind: GuiEventKind::WindowStateChanged,
+            params: [state_bits, 0, 0, 0, 0, 0],
+            timestamp_ms,
+        }
+    }
+
+    pub fn ime_status(active: bool, timestamp_ms: i64) -> Self {
+        Self {
+            kind: GuiEventKind::ImeStatus,
+            params: [i64::from(active), 0, 0, 0, 0, 0],
             timestamp_ms,
         }
     }
@@ -229,6 +390,55 @@ pub enum DrawCmd {
         src_w: i64,
         src_h: i64,
     },
+    BoxShadow {
+        x: i64,
+        y: i64,
+        w: i64,
+        h: i64,
+        rgba: u32,
+        radius: i64,
+        blur_px: i64,
+        spread_px: i64,
+        offset_y: i64,
+    },
+    BackdropBlurRect {
+        x: i64,
+        y: i64,
+        w: i64,
+        h: i64,
+        radius: i64,
+        blur_px: i64,
+        saturate_milli: i64,
+        tint_rgba: u32,
+        border_rgba: u32,
+    },
+    FillLinearGradient {
+        x: i64,
+        y: i64,
+        w: i64,
+        h: i64,
+        rgba_start: u32,
+        rgba_end: u32,
+        angle_deg_milli: i64,
+        radius: i64,
+    },
+    PushRoundedClip {
+        x: i64,
+        y: i64,
+        w: i64,
+        h: i64,
+        radius: i64,
+    },
+    Arc {
+        cx: i64,
+        cy: i64,
+        radius: i64,
+        start_deg_milli: i64,
+        sweep_deg_milli: i64,
+        rgba: u32,
+        thickness: i64,
+        cap_round: bool,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -243,251 +453,4 @@ pub struct TextureUpload {
 pub struct TextMetrics {
     pub width_px: i64,
     pub height_px: i64,
-}
-
-/// Deterministic, zero-dependency headless display embedded in `MemoryHost`.
-#[derive(Clone, Debug)]
-pub struct MemoryWindow {
-    pub title: String,
-    pub width: u32,
-    pub height: u32,
-    pub scale_milli: i64,
-    pub focused: bool,
-    pub fullscreen: bool,
-    pub cursor: CursorKind,
-    pub flags: WindowFlags,
-    pub events: VecDeque<GuiEvent>,
-    pub frames: Vec<Vec<DrawCmd>>,
-    pub textures: BTreeMap<i64, (u32, u32, Vec<u8>)>,
-    next_tex_id: i64,
-}
-
-#[derive(Clone, Debug)]
-pub struct MemoryDisplay {
-    windows: BTreeMap<i64, MemoryWindow>,
-    next_win_id: i64,
-    clipboard: String,
-}
-
-impl Default for MemoryDisplay {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl MemoryDisplay {
-    pub fn new() -> Self {
-        Self {
-            windows: BTreeMap::new(),
-            next_win_id: 1,
-            clipboard: String::new(),
-        }
-    }
-
-    pub fn window(&self, win_id: i64) -> Option<&MemoryWindow> {
-        self.windows.get(&win_id)
-    }
-
-    pub fn window_count(&self) -> usize {
-        self.windows.len()
-    }
-
-    pub fn push_event(&mut self, win_id: i64, event: GuiEvent) -> Result<(), SysError> {
-        let win = self.windows.get_mut(&win_id).ok_or(SysError::Ebadf)?;
-        if let GuiEventKind::FocusChanged = event.kind {
-            win.focused = event.params[0] != 0;
-        } else if let GuiEventKind::Resized = event.kind {
-            win.width = u32::try_from(event.params[0]).unwrap_or(win.width);
-            win.height = u32::try_from(event.params[1]).unwrap_or(win.height);
-            if event.params[2] > 0 {
-                win.scale_milli = event.params[2];
-            }
-        }
-        win.events.push_back(event);
-        Ok(())
-    }
-
-    pub fn set_focus(&mut self, win_id: i64, focused: bool) -> Result<(), SysError> {
-        let win = self.windows.get_mut(&win_id).ok_or(SysError::Ebadf)?;
-        win.focused = focused;
-        Ok(())
-    }
-
-    pub fn set_clipboard_host(&mut self, text: impl Into<String>) {
-        self.clipboard = text.into();
-    }
-
-    pub fn clipboard_host(&self) -> &str {
-        &self.clipboard
-    }
-
-    pub fn has_pending_events(&self) -> bool {
-        self.windows.values().any(|w| !w.events.is_empty())
-    }
-
-    pub fn any_window_focused_or_no_windows(&self) -> bool {
-        self.windows.is_empty() || self.windows.values().any(|w| w.focused)
-    }
-
-    pub fn open_window(&mut self, cfg: &WindowConfig) -> Result<i64, SysError> {
-        let win_id = self.next_win_id;
-        self.next_win_id += 1;
-        self.windows.insert(
-            win_id,
-            MemoryWindow {
-                title: cfg.title.clone(),
-                width: cfg.width,
-                height: cfg.height,
-                scale_milli: 1000,
-                focused: true,
-                fullscreen: cfg.flags.fullscreen,
-                cursor: CursorKind::Default,
-                flags: cfg.flags,
-                events: VecDeque::new(),
-                frames: Vec::new(),
-                textures: BTreeMap::new(),
-                next_tex_id: 1,
-            },
-        );
-        Ok(win_id)
-    }
-
-    pub fn close_window(&mut self, win_id: i64) -> Result<(), SysError> {
-        self.windows
-            .remove(&win_id)
-            .map(|_| ())
-            .ok_or(SysError::Ebadf)
-    }
-
-    pub fn poll_events(
-        &mut self,
-        win_id: i64,
-        max_events: usize,
-        timeout_ms: i64,
-    ) -> IoOpOutcome<(Vec<GuiEvent>, usize)> {
-        let Some(win) = self.windows.get_mut(&win_id) else {
-            return IoOpOutcome::Ready(Err(SysError::Ebadf));
-        };
-        if win.events.is_empty() {
-            if timeout_ms == 0 {
-                return IoOpOutcome::Ready(Ok((Vec::new(), 0)));
-            }
-            return IoOpOutcome::WouldBlock {
-                timeout_ms: (timeout_ms >= 0).then_some(timeout_ms),
-            };
-        }
-        let count = max_events.min(win.events.len());
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            if let Some(ev) = win.events.pop_front() {
-                out.push(ev);
-            }
-        }
-        let remaining = win.events.len();
-        IoOpOutcome::Ready(Ok((out, remaining)))
-    }
-
-    pub fn submit(
-        &mut self,
-        win_id: i64,
-        cmds: Vec<DrawCmd>,
-        _flags: i64,
-    ) -> Result<i64, SysError> {
-        let win = self.windows.get_mut(&win_id).ok_or(SysError::Ebadf)?;
-        for cmd in &cmds {
-            if let DrawCmd::BlitTexture { tex_id, .. } = cmd
-                && !win.textures.contains_key(tex_id)
-            {
-                return Err(SysError::Ebadf);
-            }
-        }
-        win.frames.push(cmds);
-        Ok(win.frames.len() as i64)
-    }
-
-    pub fn texture_upload(&mut self, win_id: i64, upload: TextureUpload) -> Result<i64, SysError> {
-        let win = self.windows.get_mut(&win_id).ok_or(SysError::Ebadf)?;
-        let tex_id = if upload.tex_id == 0 {
-            let id = win.next_tex_id;
-            win.next_tex_id += 1;
-            id
-        } else if upload.tex_id > 0 && win.textures.contains_key(&upload.tex_id) {
-            upload.tex_id
-        } else {
-            return Err(SysError::Ebadf);
-        };
-        win.textures
-            .insert(tex_id, (upload.width, upload.height, upload.rgba8));
-        Ok(tex_id)
-    }
-
-    pub fn texture_free(&mut self, win_id: i64, tex_id: i64) -> Result<(), SysError> {
-        let win = self.windows.get_mut(&win_id).ok_or(SysError::Ebadf)?;
-        win.textures
-            .remove(&tex_id)
-            .map(|_| ())
-            .ok_or(SysError::Ebadf)
-    }
-
-    pub fn measure_text(
-        &mut self,
-        win_id: i64,
-        text: &str,
-        size_px: u32,
-        _style: u32,
-    ) -> Result<TextMetrics, SysError> {
-        if !self.windows.contains_key(&win_id) {
-            return Err(SysError::Ebadf);
-        }
-        let chars = text.chars().count() as i64;
-        let adv = ((i64::from(size_px) * 6 + 9) / 10).max(1);
-        let height_px = ((i64::from(size_px) * 12 + 9) / 10).max(1);
-        Ok(TextMetrics {
-            width_px: chars * adv,
-            height_px,
-        })
-    }
-
-    pub fn get_size(&self, win_id: i64) -> Result<(i64, i64), SysError> {
-        let win = self.windows.get(&win_id).ok_or(SysError::Ebadf)?;
-        Ok((i64::from(win.width), i64::from(win.height)))
-    }
-
-    pub fn get_scale_and_focus(&self, win_id: i64) -> Result<(i64, i64), SysError> {
-        let win = self.windows.get(&win_id).ok_or(SysError::Ebadf)?;
-        Ok((win.scale_milli, i64::from(win.focused)))
-    }
-
-    pub fn set_title(&mut self, win_id: i64, title: &str) -> Result<(), SysError> {
-        let win = self.windows.get_mut(&win_id).ok_or(SysError::Ebadf)?;
-        win.title = title.to_string();
-        Ok(())
-    }
-
-    pub fn set_cursor(&mut self, win_id: i64, cursor: CursorKind) -> Result<(), SysError> {
-        let win = self.windows.get_mut(&win_id).ok_or(SysError::Ebadf)?;
-        win.cursor = cursor;
-        Ok(())
-    }
-
-    pub fn set_fullscreen(&mut self, win_id: i64, enable: bool) -> Result<(), SysError> {
-        let win = self.windows.get_mut(&win_id).ok_or(SysError::Ebadf)?;
-        win.fullscreen = enable;
-        Ok(())
-    }
-
-    pub fn clipboard_get(&self, win_id: i64) -> Result<String, SysError> {
-        if !self.windows.contains_key(&win_id) {
-            return Err(SysError::Ebadf);
-        }
-        Ok(self.clipboard.clone())
-    }
-
-    pub fn clipboard_set(&mut self, win_id: i64, text: &str) -> Result<(), SysError> {
-        if !self.windows.contains_key(&win_id) {
-            return Err(SysError::Ebadf);
-        }
-        self.clipboard = text.to_string();
-        Ok(())
-    }
 }

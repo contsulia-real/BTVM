@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use crate::dyna::DynaImage;
 use crate::gui::MemoryDisplay;
 use crate::host::{SysError, normalized_key};
-use crate::perm::{MemoryPermissionStore, PermissionGrant, PermissionRequest};
+use crate::perm::{MemoryPermissionStore, PermissionGrant, PermissionManifest, PermissionRequest};
 
 use super::{MemDir, MemFd, MemPipe, MemoryHost, PermHandler};
 
@@ -51,6 +51,19 @@ impl MemoryHost {
 
     pub fn last_permission_scope(&self) -> Option<&str> {
         self.last_scope.as_deref()
+    }
+
+    pub fn allow_net_rules(&mut self, raw_rules: Vec<String>) -> Result<(), String> {
+        self.cli_net_manifest = PermissionManifest::new(raw_rules)?;
+        Ok(())
+    }
+
+    pub fn add_dns_record(&mut self, host: &str, ips: Vec<String>) {
+        self.net.add_dns_record(host, ips);
+    }
+
+    pub fn set_tcp_max_read_chunk(&mut self, max_chunk: Option<usize>) {
+        self.net.set_tcp_max_read_chunk(max_chunk);
     }
 
     pub fn mount_manifest_fs_root(&mut self, read_only: bool) -> i64 {

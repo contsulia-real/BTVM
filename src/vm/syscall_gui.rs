@@ -1,7 +1,8 @@
 use crate::core::Width;
 use crate::gui::{
-    CursorKind, DRAW_CMD_WORDS, DrawCmd, GUI_EVENT_WORDS, MAX_CLIPBOARD_BYTES, MAX_DRAW_CMDS,
-    MAX_TEXT_BYTES, MAX_TEXTURE_DIM, MAX_TITLE_BYTES, TextureUpload, WindowConfig, WindowFlags,
+    BackdropMode, CursorKind, DRAW_CMD_WORDS, DrawCmd, GUI_EVENT_WORDS, MAX_CLIPBOARD_BYTES,
+    MAX_CORNER_RADIUS, MAX_DRAW_CMDS, MAX_TEXT_BYTES, MAX_TEXT_STYLE, MAX_TEXTURE_DIM,
+    MAX_TITLE_BYTES, ResizeDir, TextureUpload, WindowConfig, WindowFlags,
 };
 use crate::host::{IoOpOutcome, SysError};
 use crate::memory::AccessKind;
@@ -246,7 +247,9 @@ impl Vm {
                 }
                 let size_px = a3 % 65_536;
                 let style = a3 / 65_536;
-                if !(1..=512).contains(&size_px) || !(0..=i64::from(u32::MAX)).contains(&style) {
+                if !(1..=512).contains(&size_px)
+                    || !(0..=i64::from(MAX_TEXT_STYLE)).contains(&style)
+                {
                     return Err(SysError::Einval);
                 }
                 let text = self.read_utf8_trytes(a1, a2, MAX_TEXT_BYTES)?;
@@ -314,7 +317,7 @@ impl Vm {
             }),
             5 => Ok(DrawCmd::PopClip),
             6 => {
-                if !(1..=512).contains(&w[5]) || !(0..=i64::from(u32::MAX)).contains(&w[7]) {
+                if !(1..=512).contains(&w[5]) || !(0..=i64::from(MAX_TEXT_STYLE)).contains(&w[7]) {
                     return Err(SysError::Einval);
                 }
                 let text = self.read_utf8_trytes(w[3], w[4], MAX_TEXT_BYTES)?;
@@ -338,6 +341,80 @@ impl Vm {
                 src_w: w[8],
                 src_h: w[9],
             }),
+            8 => {
+                if w[6] < 0 || w[7] < 0 {
+                    return Err(SysError::Einval);
+                }
+                Ok(DrawCmd::BoxShadow {
+                    x: w[1],
+                    y: w[2],
+                    w: w[3],
+                    h: w[4],
+                    rgba: Self::decode_rgba_u32(w[5])?,
+                    radius: w[6],
+                    blur_px: w[7],
+                    spread_px: w[8],
+                    offset_y: w[9],
+                })
+            }
+            9 => {
+                if w[5] < 0 || w[6] < 0 || w[7] < 0 {
+                    return Err(SysError::Einval);
+                }
+                Ok(DrawCmd::BackdropBlurRect {
+                    x: w[1],
+                    y: w[2],
+                    w: w[3],
+                    h: w[4],
+                    radius: w[5],
+                    blur_px: w[6],
+                    saturate_milli: w[7],
+                    tint_rgba: Self::decode_rgba_u32(w[8])?,
+                    border_rgba: Self::decode_rgba_u32(w[9])?,
+                })
+            }
+            10 => {
+                if w[8] < 0 || w[9] != 0 {
+                    return Err(SysError::Einval);
+                }
+                Ok(DrawCmd::FillLinearGradient {
+                    x: w[1],
+                    y: w[2],
+                    w: w[3],
+                    h: w[4],
+                    rgba_start: Self::decode_rgba_u32(w[5])?,
+                    rgba_end: Self::decode_rgba_u32(w[6])?,
+                    angle_deg_milli: w[7],
+                    radius: w[8],
+                })
+            }
+            11 => {
+                if w[5] < 0 || w[6] != 0 || w[7] != 0 || w[8] != 0 || w[9] != 0 {
+                    return Err(SysError::Einval);
+                }
+                Ok(DrawCmd::PushRoundedClip {
+                    x: w[1],
+                    y: w[2],
+                    w: w[3],
+                    h: w[4],
+                    radius: w[5],
+                })
+            }
+            12 => {
+                if w[3] < 0 || w[7] < 0 || !matches!(w[8], 0 | 1) || w[9] != 0 {
+                    return Err(SysError::Einval);
+                }
+                Ok(DrawCmd::Arc {
+                    cx: w[1],
+                    cy: w[2],
+                    radius: w[3],
+                    start_deg_milli: w[4],
+                    sweep_deg_milli: w[5],
+                    rgba: Self::decode_rgba_u32(w[6])?,
+                    thickness: w[7],
+                    cap_round: w[8] == 1,
+                })
+            }
             _ => Err(SysError::Einval),
         }
     }
@@ -400,6 +477,90 @@ impl Vm {
             6 => {
                 let text = self.read_utf8_trytes(arg0, arg1, MAX_CLIPBOARD_BYTES)?;
                 self.host.gui_clipboard_set(win_id, &text)?;
+                Ok((0, 0))
+            }
+            7 => {
+                if arg0 != 0 || arg1 != 0 {
+                    return Err(SysError::Einval);
+                }
+                self.host.gui_drag_window(win_id)?;
+                Ok((0, 0))
+            }
+            8 => {
+                if arg1 != 0 {
+                    return Err(SysError::Einval);
+                }
+                let dir = ResizeDir::from_word(arg0)?;
+                self.host.gui_drag_resize(win_id, dir)?;
+                Ok((0, 0))
+            }
+            9 => {
+                if arg1 != 0 {
+                    return Err(SysError::Einval);
+                }
+                let enable = match arg0 {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(SysError::Einval),
+                };
+                self.host.gui_set_minimized(win_id, enable)?;
+                Ok((0, 0))
+            }
+            10 => {
+                if arg1 != 0 {
+                    return Err(SysError::Einval);
+                }
+                let enable = match arg0 {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(SysError::Einval),
+                };
+                self.host.gui_set_maximized(win_id, enable)?;
+                Ok((0, 0))
+            }
+            11 => {
+                if arg0 != 0 || arg1 != 0 {
+                    return Err(SysError::Einval);
+                }
+                let state = self.host.gui_get_window_state(win_id)?;
+                Ok((state, 0))
+            }
+            12 => {
+                if arg0 == 0 && arg1 == 0 {
+                    self.host.gui_set_min_size(win_id, 0, 0)?;
+                } else if (1..=MAX_TEXTURE_DIM).contains(&arg0)
+                    && (1..=MAX_TEXTURE_DIM).contains(&arg1)
+                {
+                    self.host
+                        .gui_set_min_size(win_id, arg0 as u32, arg1 as u32)?;
+                } else {
+                    return Err(SysError::Einval);
+                }
+                Ok((0, 0))
+            }
+            13 => {
+                if arg0 == 0 && arg1 == 0 {
+                    self.host.gui_set_max_size(win_id, 0, 0)?;
+                } else if (1..=MAX_TEXTURE_DIM).contains(&arg0)
+                    && (1..=MAX_TEXTURE_DIM).contains(&arg1)
+                {
+                    self.host
+                        .gui_set_max_size(win_id, arg0 as u32, arg1 as u32)?;
+                } else {
+                    return Err(SysError::Einval);
+                }
+                Ok((0, 0))
+            }
+            14 => {
+                let mode = BackdropMode::from_word(arg0)?;
+                if !(0..=MAX_CORNER_RADIUS).contains(&arg1) {
+                    return Err(SysError::Einval);
+                }
+                self.host.gui_set_backdrop(win_id, mode, arg1 as u32)?;
+                Ok((0, 0))
+            }
+            15 => {
+                self.host.gui_set_ime_cursor(win_id, arg0, arg1)?;
                 Ok((0, 0))
             }
             _ => Err(SysError::Einval),

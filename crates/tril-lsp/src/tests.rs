@@ -213,6 +213,8 @@ func main() -> i27 {
     );
     assert!(std_comps.iter().any(|c| c["label"] == "io"));
     assert!(std_comps.iter().any(|c| c["label"] == "json"));
+    assert!(std_comps.iter().any(|c| c["label"] == "net"));
+    assert!(std_comps.iter().any(|c| c["label"] == "http"));
 
     // Member completion on `helpers.`
     let mut open3 = HashMap::new();

@@ -144,6 +144,8 @@ pub const STD_MODULES: &[&str] = &[
     "algo",
     "test",
     "json",
+    "net",
+    "http",
 ];
 
 /// Built-in reserved `std.*` modules.
@@ -167,6 +169,8 @@ pub fn builtin_std_source(path: &[String]) -> Option<&'static str> {
             "algo" => Some(include_str!("../std/algo.tril")),
             "test" => Some(include_str!("../std/test.tril")),
             "json" => Some(include_str!("../std/json.tril")),
+            "net" => Some(include_str!("../std/net.tril")),
+            "http" => Some(include_str!("../std/http.tril")),
             _ => None,
         }
     } else {

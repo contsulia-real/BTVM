@@ -1,0 +1,553 @@
+use std.collections.StringBuilder
+use std.math
+use std.str
+use std.sys
+use arena.{ElementArena, RetainedState}
+use sys_gui
+use tokens.Rect
+use widget.WidgetKind
+
+pub enum UiEvent {
+    Click(val action: string)
+    DoubleClick(val action: string)
+    Toggle(val action: string, val value: bool)
+    CheckboxChanged(val action: string, val checked: bool)
+    RadioSelected(val action: string, val value: string)
+    TextChanged(val action: string, val value: string)
+    TextSubmitted(val action: string, val value: string)
+    SliderChanged(val action: string, val value_milli: i27)
+    RangeChanged(val action: string, val start_milli: i27, val end_milli: i27)
+    MenuSelected(val action: string, val item_id: string)
+    ListItemSelected(val action: string, val index: i27)
+    WindowResized(val width: i27, val height: i27, val scale_milli: i27)
+    WindowCloseRequested
+    ThemeChanged(val is_dark: bool)
+    Tick(val dt_ms: i27)
+}
+
+pub func is_interactive_kind(kind: WidgetKind) -> bool {
+    return match kind {
+        WidgetKind.Button -> true
+        WidgetKind.InputField -> true
+        WidgetKind.Checkbox -> true
+        WidgetKind.RadioOption -> true
+        WidgetKind.Toggle -> true
+        WidgetKind.Slider -> true
+        WidgetKind.ListItem -> true
+        WidgetKind.MenuItem -> true
+        WidgetKind.Card -> true
+        WidgetKind.Tooltip -> true
+        _ -> false
+    }
+}
+
+pub func is_focusable_kind(kind: WidgetKind) -> bool {
+    return match kind {
+        WidgetKind.Button -> true
+        WidgetKind.InputField -> true
+        WidgetKind.Checkbox -> true
+        WidgetKind.RadioOption -> true
+        WidgetKind.Toggle -> true
+        WidgetKind.Slider -> true
+        _ -> false
+    }
+}
+
+pub func hit_test(arena: ElementArena, px: i27, py: i27) -> i27 {
+    if arena.root < 0 {
+        return -1
+    }
+    return hit_test_node(arena, arena.root, px, py)
+}
+
+func hit_test_node(arena: ElementArena, node_id: i27, px: i27, py: i27) -> i27 {
+    if node_id < 0 or arena.nodes[node_id].widget.disabled {
+        return -1
+    }
+    if not arena.nodes[node_id].clip.contains(px, py) {
+        return -1
+    }
+    // Collect children in order, then test in reverse (topmost visual child first).
+    var kids: list<i27> = list<i27>.new()
+    var cur = arena.nodes[node_id].first_child
+    while cur >= 0 {
+        kids.push(cur)
+        cur = arena.nodes[cur].next_sibling
+    }
+    var i = kids.len() - 1
+    while i >= 0 {
+        val hit = hit_test_node(arena, kids[i], px, py)
+        if hit >= 0 {
+            return hit
+        }
+        i -= 1
+    }
+
+    val kind = arena.nodes[node_id].widget.kind
+    if is_interactive_kind(kind) {
+        val allow = match kind {
+            WidgetKind.Card -> arena.nodes[node_id].widget.variant == 2
+            WidgetKind.ListItem -> arena.nodes[node_id].widget.action_id != ""
+            _ -> true
+        }
+        if allow {
+            return node_id
+        }
+        return -1
+    }
+    return -1
+}
+
+pub func bubble_action_node(arena: ElementArena, start_id: i27) -> i27 {
+    var cur = start_id
+    while cur >= 0 {
+        if arena.nodes[cur].widget.action_id != "" and not arena.nodes[cur].widget.disabled {
+            return cur
+        }
+        cur = arena.nodes[cur].parent
+    }
+    return -1
+}
+
+pub func cursor_for_node(arena: ElementArena, node_id: i27) -> i27 {
+    if node_id < 0 {
+        return sys.GUI_CURSOR_DEFAULT
+    }
+    if arena.nodes[node_id].widget.disabled {
+        return sys.GUI_CURSOR_NOT_ALLOWED
+    }
+    return match arena.nodes[node_id].widget.kind {
+        WidgetKind.InputField -> sys.GUI_CURSOR_TEXT
+        WidgetKind.Button -> sys.GUI_CURSOR_POINTER
+        WidgetKind.Checkbox -> sys.GUI_CURSOR_POINTER
+        WidgetKind.RadioOption -> sys.GUI_CURSOR_POINTER
+        WidgetKind.Toggle -> sys.GUI_CURSOR_POINTER
+        WidgetKind.MenuItem -> sys.GUI_CURSOR_POINTER
+        WidgetKind.ListItem -> sys.GUI_CURSOR_POINTER
+        WidgetKind.Slider -> sys.GUI_CURSOR_GRAB
+        WidgetKind.Card -> if arena.nodes[node_id].widget.variant == 2 { sys.GUI_CURSOR_POINTER } else { sys.GUI_CURSOR_DEFAULT }
+        _ -> sys.GUI_CURSOR_DEFAULT
+    }
+}
+
+pub func slider_value_at_x(node_rect: Rect, px: i27, min_milli: i27, max_milli: i27, step_milli: i27) -> i27 {
+    val track_x = node_rect.x + 4
+    val track_w = math.max(1, node_rect.w - 8)
+    val rel = math.clamp(px - track_x, 0, track_w)
+    val span = math.max(1, max_milli - min_milli)
+    var val_m = min_milli + (rel * span) / track_w
+    if step_milli > 0 {
+        val steps = (val_m - min_milli + step_milli / 2) / step_milli
+        val_m = min_milli + steps * step_milli
+    }
+    return math.clamp(val_m, min_milli, max_milli)
+}
+
+pub func handle_pointer_down(
+    arena: ElementArena,
+    var state: RetainedState,
+    px: i27,
+    py: i27,
+    now_ms: i27,
+    reduced_motion: bool,
+    var out_events: list<UiEvent>,
+) -> bool {
+    val hit = hit_test(arena, px, py)
+    if hit < 0 {
+        state.focused_key = ""
+        state.keyboard_focus_visible = false
+        return false
+    }
+    val key = "${arena.nodes[hit].stable_key}"
+    state.pressed_key = "${key}"
+    state.keyboard_focus_visible = false
+    if is_focusable_kind(arena.nodes[hit].widget.kind) {
+        state.focused_key = "${key}"
+    }
+    state.set_hover_target(key, 1000, now_ms, reduced_motion)
+
+    val kind = arena.nodes[hit].widget.kind
+    match kind {
+        WidgetKind.Slider -> {
+            state.active_slider_key = key
+            val min_m = arena.nodes[hit].widget.min_milli
+            val max_m = arena.nodes[hit].widget.max_milli
+            val step_m = arena.nodes[hit].widget.step_milli
+            val new_v = slider_value_at_x(arena.nodes[hit].rect, px, min_m, max_m, step_m)
+            val act = "${arena.nodes[hit].widget.action_id}"
+            if arena.nodes[hit].widget.is_range {
+                val v1 = arena.nodes[hit].widget.value_milli
+                val v2 = arena.nodes[hit].widget.value2_milli
+                val d1 = math.abs(new_v - v1)
+                val d2 = math.abs(new_v - v2)
+                if d1 <= d2 {
+                    state.active_slider_thumb = 0
+                    if act != "" {
+                        out_events.push(UiEvent.RangeChanged(act, math.min(new_v, v2), v2))
+                    }
+                } else {
+                    state.active_slider_thumb = 1
+                    if act != "" {
+                        out_events.push(UiEvent.RangeChanged(act, v1, math.max(new_v, v1)))
+                    }
+                }
+            } else {
+                state.active_slider_thumb = 0
+                if act != "" {
+                    out_events.push(UiEvent.SliderChanged(act, new_v))
+                }
+            }
+            return true
+        }
+        WidgetKind.InputField -> {
+            val tlen = arena.nodes[hit].widget.value_str.len()
+            var ts = state.get_text_state(key, tlen)
+            ts.cursor = math.clamp(tlen, 0, tlen)
+            state.set_text_state(key, move ts)
+            return true
+        }
+        _ -> {}
+    }
+    return true
+}
+
+pub func handle_pointer_up(
+    arena: ElementArena,
+    var state: RetainedState,
+    px: i27,
+    py: i27,
+    now_ms: i27,
+    var out_events: list<UiEvent>,
+) -> bool {
+    val was_pressed = "${state.pressed_key}"
+    state.pressed_key = ""
+    state.active_slider_key = ""
+    if was_pressed == "" {
+        return false
+    }
+    val hit = hit_test(arena, px, py)
+    if hit < 0 or arena.nodes[hit].stable_key != was_pressed {
+        return true
+    }
+
+    val kind = arena.nodes[hit].widget.kind
+    val act = "${arena.nodes[hit].widget.action_id}"
+    match kind {
+        WidgetKind.Button -> {
+            if act != "" {
+                if state.last_click_key == was_pressed and (now_ms - state.last_click_ms) <= 350 {
+                    out_events.push(UiEvent.DoubleClick("${act}"))
+                }
+                state.last_click_key = "${was_pressed}"
+                state.last_click_ms = now_ms
+                out_events.push(UiEvent.Click("${act}"))
+            }
+        }
+        WidgetKind.Card -> {
+            if act != "" {
+                if state.last_click_key == was_pressed and (now_ms - state.last_click_ms) <= 350 {
+                    out_events.push(UiEvent.DoubleClick("${act}"))
+                }
+                state.last_click_key = "${was_pressed}"
+                state.last_click_ms = now_ms
+                out_events.push(UiEvent.Click("${act}"))
+            }
+        }
+        WidgetKind.Toggle -> {
+            if act != "" {
+                out_events.push(UiEvent.Toggle(act, not arena.nodes[hit].widget.checked))
+            }
+        }
+        WidgetKind.Checkbox -> {
+            if act != "" {
+                out_events.push(UiEvent.CheckboxChanged(act, not arena.nodes[hit].widget.checked))
+            }
+        }
+        WidgetKind.RadioOption -> {
+            val p = arena.nodes[hit].parent
+            if p >= 0 {
+                val p_act = "${arena.nodes[p].widget.action_id}"
+                if p_act != "" {
+                    out_events.push(UiEvent.RadioSelected(p_act, "${arena.nodes[hit].widget.value_str}"))
+                }
+            }
+        }
+        WidgetKind.MenuItem -> {
+            val p = arena.nodes[hit].parent
+            val p_act = if p >= 0 { "${arena.nodes[p].widget.action_id}" } else { act }
+            if p_act != "" {
+                out_events.push(UiEvent.MenuSelected(p_act, "${arena.nodes[hit].widget.value_str}"))
+            }
+        }
+        WidgetKind.ListItem -> {
+            if act != "" {
+                out_events.push(UiEvent.ListItemSelected(act, hit))
+            }
+        }
+        WidgetKind.Tooltip -> {
+            if arena.nodes[hit].widget.dismissible {
+                val _ins = state.dismissed_tooltips.insert(was_pressed)
+                if act != "" {
+                    out_events.push(UiEvent.Click(act))
+                }
+            }
+        }
+        _ -> {}
+    }
+    return true
+}
+
+pub func handle_scroll(
+    arena: ElementArena,
+    var state: RetainedState,
+    px: i27,
+    py: i27,
+    dy_milli: i27,
+) -> bool {
+    if dy_milli == 0 or arena.root < 0 {
+        return false
+    }
+    var target_sb: i27 = -1
+    var first_sb: i27 = -1
+    var i: i27 = 0
+    while i < arena.nodes.len() {
+        val is_sb = match arena.nodes[i].widget.kind {
+            WidgetKind.Scrollbar -> true
+            _ -> false
+        }
+        if is_sb {
+            if first_sb < 0 {
+                first_sb = i
+            }
+            if arena.nodes[i].clip.contains(px, py) {
+                target_sb = i
+            }
+        }
+        i += 1
+    }
+    if target_sb < 0 {
+        target_sb = first_sb
+    }
+    if target_sb < 0 {
+        return false
+    }
+    val pad = arena.nodes[target_sb].widget.padding
+    val view_h = math.max(0, arena.nodes[target_sb].rect.h - pad.top - pad.bottom)
+    val content_h = arena.nodes[target_sb].content_h
+    val max_off = math.max(0, content_h - view_h)
+    if max_off <= 0 {
+        return false
+    }
+    val sb_key = "${arena.nodes[target_sb].stable_key}"
+    var ss = state.get_scroll_state(sb_key)
+    var step = -(dy_milli * 48) / 1000
+    if step == 0 {
+        step = if dy_milli > 0 { -24 } else { 24 }
+    }
+    val next_off = math.clamp(ss.offset_y + step, 0, max_off)
+    if next_off == ss.offset_y {
+        return false
+    }
+    ss.offset_y = next_off
+    state.set_scroll_state(sb_key, move ss)
+    return true
+}
+
+func focus_cycle(arena: ElementArena, var state: RetainedState, reverse: bool) -> bool {
+    var keys: list<string> = list<string>.new()
+    var i: i27 = 0
+    while i < arena.nodes.len() {
+        if not arena.nodes[i].widget.disabled and is_focusable_kind(arena.nodes[i].widget.kind) {
+            keys.push("${arena.nodes[i].stable_key}")
+        }
+        i += 1
+    }
+    val count = keys.len()
+    if count <= 0 {
+        return false
+    }
+    var cur_idx: i27 = -1
+    var k: i27 = 0
+    while k < count {
+        if keys[k] == state.focused_key {
+            cur_idx = k
+            break
+        }
+        k += 1
+    }
+    var next_idx: i27 = 0
+    if cur_idx < 0 {
+        if reverse {
+            next_idx = count - 1
+        } else {
+            next_idx = 0
+        }
+    } else if reverse {
+        next_idx = (cur_idx + count - 1) % count
+    } else {
+        next_idx = (cur_idx + 1) % count
+    }
+    state.focused_key = "${keys[next_idx]}"
+    state.keyboard_focus_visible = true
+    return true
+}
+
+func emit_node_activation(
+    arena: ElementArena,
+    node_id: i27,
+    var out_events: list<UiEvent>,
+) -> bool {
+    val kind = arena.nodes[node_id].widget.kind
+    val act = "${arena.nodes[node_id].widget.action_id}"
+    match kind {
+        WidgetKind.Button -> {
+            if act != "" {
+                out_events.push(UiEvent.Click(act))
+                return true
+            }
+        }
+        WidgetKind.Card -> {
+            if act != "" {
+                out_events.push(UiEvent.Click(act))
+                return true
+            }
+        }
+        WidgetKind.Toggle -> {
+            if act != "" {
+                out_events.push(UiEvent.Toggle(act, not arena.nodes[node_id].widget.checked))
+                return true
+            }
+        }
+        WidgetKind.Checkbox -> {
+            if act != "" {
+                out_events.push(UiEvent.CheckboxChanged(act, not arena.nodes[node_id].widget.checked))
+                return true
+            }
+        }
+        WidgetKind.RadioOption -> {
+            val p = arena.nodes[node_id].parent
+            if p >= 0 {
+                val p_act = "${arena.nodes[p].widget.action_id}"
+                if p_act != "" {
+                    out_events.push(UiEvent.RadioSelected(p_act, "${arena.nodes[node_id].widget.value_str}"))
+                    return true
+                }
+            }
+        }
+        _ -> {}
+    }
+    return false
+}
+
+pub func handle_text_input(
+    arena: ElementArena,
+    var state: RetainedState,
+    scalar: i27,
+    mods: i27,
+    var out_events: list<UiEvent>,
+) -> bool {
+    // Tab (9): cycle keyboard focus across focusable controls
+    if scalar == 9 {
+        return focus_cycle(arena, state, (mods % 3) == 1)
+    }
+    if state.focused_key == "" {
+        return false
+    }
+    var target: i27 = -1
+    var i: i27 = 0
+    while i < arena.nodes.len() {
+        if arena.nodes[i].stable_key == state.focused_key {
+            target = i
+            break
+        }
+        i += 1
+    }
+    if target < 0 or arena.nodes[target].widget.disabled {
+        return false
+    }
+    val is_input = match arena.nodes[target].widget.kind {
+        WidgetKind.InputField -> true
+        _ -> false
+    }
+    if not is_input {
+        if scalar == 13 or scalar == 10 or scalar == 32 {
+            return emit_node_activation(arena, target, out_events)
+        }
+        return false
+    }
+    val cur_val = "${arena.nodes[target].widget.value_str}"
+    val act = "${arena.nodes[target].widget.action_id}"
+    val submit_act = "${arena.nodes[target].widget.secondary_text}"
+    var ts = state.get_text_state(state.focused_key, cur_val.len())
+
+    // Enter (13 / 10)
+    if scalar == 13 or scalar == 10 {
+        val ev_act = if submit_act != "" { submit_act } else { act }
+        if ev_act != "" {
+            out_events.push(UiEvent.TextSubmitted(ev_act, cur_val))
+        }
+        return true
+    }
+    // Backspace (8)
+    if scalar == 8 {
+        if cur_val.len() > 0 {
+            val next_val = match cur_val.slice(0, cur_val.len() - 1) {
+                Ok(s) -> s
+                Err(_) -> ""
+            }
+            ts.cursor = next_val.len()
+            val fk = "${state.focused_key}"
+            state.set_text_state(fk, move ts)
+            if act != "" {
+                out_events.push(UiEvent.TextChanged("${act}", "${next_val}"))
+            }
+        }
+        return true
+    }
+    // Printable Unicode scalar -> UTF-8 via StringBuilder
+    if scalar >= 32 and scalar <= 1114111 and scalar != 127 {
+        var sb = StringBuilder.new()
+        var ok = true
+        if scalar <= 127 {
+            match sb.push_byte(scalar to i9) { Ok -> {}, Err(_) -> { ok = false } }
+        } else if scalar <= 2047 {
+            val b0 = 192 + (scalar / 64)
+            val b1 = 128 + (scalar % 64)
+            match sb.push_byte(b0 to i9) { Ok -> {}, Err(_) -> { ok = false } }
+            match sb.push_byte(b1 to i9) { Ok -> {}, Err(_) -> { ok = false } }
+        } else if scalar <= 65535 {
+            val b0 = 224 + (scalar / 4096)
+            val b1 = 128 + ((scalar / 64) % 64)
+            val b2 = 128 + (scalar % 64)
+            match sb.push_byte(b0 to i9) { Ok -> {}, Err(_) -> { ok = false } }
+            match sb.push_byte(b1 to i9) { Ok -> {}, Err(_) -> { ok = false } }
+            match sb.push_byte(b2 to i9) { Ok -> {}, Err(_) -> { ok = false } }
+        } else {
+            val b0 = 240 + (scalar / 262144)
+            val b1 = 128 + ((scalar / 4096) % 64)
+            val b2 = 128 + ((scalar / 64) % 64)
+            val b3 = 128 + (scalar % 64)
+            match sb.push_byte(b0 to i9) { Ok -> {}, Err(_) -> { ok = false } }
+            match sb.push_byte(b1 to i9) { Ok -> {}, Err(_) -> { ok = false } }
+            match sb.push_byte(b2 to i9) { Ok -> {}, Err(_) -> { ok = false } }
+            match sb.push_byte(b3 to i9) { Ok -> {}, Err(_) -> { ok = false } }
+        }
+        if ok {
+            val ch_str = match sb.build() {
+                Ok(s) -> s
+                Err(_) -> ""
+            }
+            if ch_str != "" {
+                val next_val = "${cur_val}${ch_str}"
+                ts.cursor = next_val.len()
+                val fk2 = "${state.focused_key}"
+                state.set_text_state(fk2, move ts)
+                if act != "" {
+                    out_events.push(UiEvent.TextChanged("${act}", "${next_val}"))
+                }
+            }
+        }
+        return true
+    }
+    return false
+}

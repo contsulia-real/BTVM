@@ -11,6 +11,48 @@ pub struct RasterizedText {
     pub rgba8: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DecodedTextStyle {
+    pub family: u8,
+    pub weight: u8,
+    pub flags: u8,
+    pub letter_spacing_twentieth_px: i16,
+}
+
+impl DecodedTextStyle {
+    pub fn decode(style: u32) -> Self {
+        let family = (style % 8) as u8;
+        let weight = ((style / 8) % 8) as u8;
+        let flags = ((style / 64) % 16) as u8;
+        let ls_code = ((style / 1024) % 256) as i16;
+        let letter_spacing_twentieth_px = if ls_code == 0 {
+            0
+        } else if ls_code <= 127 {
+            ls_code
+        } else {
+            -(ls_code - 128)
+        };
+        Self {
+            family,
+            weight,
+            flags,
+            letter_spacing_twentieth_px,
+        }
+    }
+
+    pub fn letter_spacing_px(self) -> f32 {
+        f32::from(self.letter_spacing_twentieth_px) * 0.05
+    }
+
+    pub fn has_underline(self) -> bool {
+        (self.flags & 2) != 0
+    }
+
+    pub fn has_strikethrough(self) -> bool {
+        (self.flags & 4) != 0
+    }
+}
+
 #[derive(Clone, Hash, Eq, PartialEq)]
 struct TextCacheKey {
     text: String,
@@ -23,7 +65,15 @@ const MAX_CACHE_ENTRIES: usize = 512;
 
 /// Host-side font loader and glyph rasterizer backed by `fontdue` with 8x8 ASCII fallback.
 pub struct FontCache {
-    fonts: Vec<fontdue::Font>,
+    sans_regular: Vec<fontdue::Font>,
+    sans_medium: Vec<fontdue::Font>,
+    sans_bold: Vec<fontdue::Font>,
+    display_regular: Vec<fontdue::Font>,
+    display_medium: Vec<fontdue::Font>,
+    display_bold: Vec<fontdue::Font>,
+    mono_regular: Vec<fontdue::Font>,
+    mono_bold: Vec<fontdue::Font>,
+    fallback_cjk: Vec<fontdue::Font>,
     raster_cache: HashMap<TextCacheKey, RasterizedText>,
 }
 
@@ -35,58 +85,85 @@ impl Default for FontCache {
 
 impl FontCache {
     pub fn new() -> Self {
-        let mut fonts = Vec::new();
-        for path in candidate_font_paths() {
-            let p = Path::new(path);
-            if p.is_file()
-                && let Ok(bytes) = fs::read(p)
-                && let Ok(font) = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default())
-            {
-                fonts.push(font);
-                if fonts.len() >= 3 {
-                    break;
-                }
-            }
-        }
+        let sans_regular = load_fonts(sans_regular_paths(), 2);
+        let sans_medium = load_fonts(sans_medium_paths(), 2);
+        let sans_bold = load_fonts(sans_bold_paths(), 2);
+        let display_regular = load_fonts(display_regular_paths(), 2);
+        let display_medium = load_fonts(display_medium_paths(), 2);
+        let display_bold = load_fonts(display_bold_paths(), 2);
+        let mono_regular = load_fonts(mono_regular_paths(), 2);
+        let mono_bold = load_fonts(mono_bold_paths(), 2);
+        let fallback_cjk = load_fonts(cjk_fallback_paths(), 2);
         Self {
-            fonts,
+            sans_regular,
+            sans_medium,
+            sans_bold,
+            display_regular,
+            display_medium,
+            display_bold,
+            mono_regular,
+            mono_bold,
+            fallback_cjk,
             raster_cache: HashMap::new(),
         }
     }
 
-    pub fn measure_text(&mut self, text: &str, size_px: u32, _style: u32) -> TextMetrics {
+    pub fn measure_text(&mut self, text: &str, size_px: u32, style: u32) -> TextMetrics {
         let size = size_px.clamp(1, 512);
+        let spec = DecodedTextStyle::decode(style);
+        let px = size as f32;
+        let base_font = self
+            .primary_pool(spec)
+            .first()
+            .or_else(|| self.sans_regular.first())
+            .or_else(|| self.fallback_cjk.first());
+        let line_h = if !self.has_any_font() {
+            let scale = (size / 8).max(1);
+            i64::from(8 * scale).max(i64::from(size))
+        } else {
+            base_font
+                .and_then(|f| f.horizontal_line_metrics(px))
+                .map(|m| m.new_line_size.ceil() as i64)
+                .unwrap_or((px * 1.25).ceil() as i64)
+                .max(i64::from(size))
+        };
         if text.is_empty() {
             return TextMetrics {
                 width_px: 0,
-                height_px: i64::from(size),
+                height_px: line_h,
             };
         }
-        if self.fonts.is_empty() {
+        let ls = spec.letter_spacing_px();
+        let chars: Vec<char> = text.chars().collect();
+        if !self.has_any_font() {
             let scale = (size / 8).max(1);
-            let w = (text.chars().count() as i64) * i64::from(8 * scale);
-            let h = i64::from(8 * scale).max(i64::from(size));
+            let base_w = (chars.len() as f32) * (8 * scale) as f32;
+            let extra = if chars.len() > 1 {
+                (chars.len() - 1) as f32 * ls
+            } else {
+                0.0
+            };
             return TextMetrics {
-                width_px: w,
-                height_px: h,
+                width_px: (base_w + extra).ceil().max(0.0) as i64,
+                height_px: line_h,
             };
         }
 
-        let px = size as f32;
         let mut total_w = 0.0_f32;
-        let mut max_h = px;
-        for ch in text.chars() {
-            if let Some((font, _)) = self.pick_font(ch) {
+        for (idx, &ch) in chars.iter().enumerate() {
+            if let Some(font) = self.pick_font(ch, spec) {
                 let (metrics, _) = font.rasterize(ch, px);
                 total_w += metrics.advance_width.max(metrics.width as f32);
-                max_h = max_h.max(metrics.height as f32);
             } else {
                 total_w += px * 0.6;
             }
+            if idx + 1 < chars.len() {
+                total_w += ls;
+            }
         }
         TextMetrics {
-            width_px: total_w.ceil() as i64,
-            height_px: max_h.ceil() as i64,
+            width_px: total_w.ceil().max(0.0) as i64,
+            height_px: line_h,
         }
     }
 
@@ -111,25 +188,93 @@ impl FontCache {
             self.raster_cache.clear();
         }
 
-        let built = if self.fonts.is_empty() {
-            rasterize_fallback_ascii(text, size, rgba)
+        let spec = DecodedTextStyle::decode(style);
+        let built = if !self.has_any_font() {
+            rasterize_fallback_ascii(text, size, rgba, spec)
         } else {
-            self.rasterize_fontdue(text, size, rgba)
+            self.rasterize_fontdue(text, size, rgba, spec)
         };
         self.raster_cache.insert(key, built.clone());
         built
     }
 
-    fn pick_font(&self, ch: char) -> Option<(&fontdue::Font, usize)> {
-        for (idx, font) in self.fonts.iter().enumerate() {
-            if font.lookup_glyph_index(ch) != 0 {
-                return Some((font, idx));
-            }
-        }
-        self.fonts.first().map(|f| (f, 0))
+    fn has_any_font(&self) -> bool {
+        !self.sans_regular.is_empty()
+            || !self.display_regular.is_empty()
+            || !self.mono_regular.is_empty()
+            || !self.fallback_cjk.is_empty()
     }
 
-    fn rasterize_fontdue(&self, text: &str, size_px: u32, rgba: u32) -> RasterizedText {
+    fn primary_pool(&self, spec: DecodedTextStyle) -> &[fontdue::Font] {
+        let semibold = spec.weight == 1 || spec.weight == 2;
+        let bold = spec.weight >= 3;
+        match spec.family {
+            1 => {
+                if bold && !self.display_bold.is_empty() {
+                    &self.display_bold
+                } else if semibold && !self.display_medium.is_empty() {
+                    &self.display_medium
+                } else if !self.display_regular.is_empty() {
+                    &self.display_regular
+                } else if semibold && !self.sans_medium.is_empty() {
+                    &self.sans_medium
+                } else if bold && !self.sans_bold.is_empty() {
+                    &self.sans_bold
+                } else {
+                    &self.sans_regular
+                }
+            }
+            2 => {
+                if bold && !self.mono_bold.is_empty() {
+                    &self.mono_bold
+                } else if !self.mono_regular.is_empty() {
+                    &self.mono_regular
+                } else {
+                    &self.sans_regular
+                }
+            }
+            _ => {
+                if bold && !self.sans_bold.is_empty() {
+                    &self.sans_bold
+                } else if semibold && !self.sans_medium.is_empty() {
+                    &self.sans_medium
+                } else {
+                    &self.sans_regular
+                }
+            }
+        }
+    }
+
+    fn pick_font(&self, ch: char, spec: DecodedTextStyle) -> Option<&fontdue::Font> {
+        let primary = self.primary_pool(spec);
+        for font in primary {
+            if font.lookup_glyph_index(ch) != 0 {
+                return Some(font);
+            }
+        }
+        for font in &self.sans_regular {
+            if font.lookup_glyph_index(ch) != 0 {
+                return Some(font);
+            }
+        }
+        for font in &self.fallback_cjk {
+            if font.lookup_glyph_index(ch) != 0 {
+                return Some(font);
+            }
+        }
+        primary
+            .first()
+            .or_else(|| self.sans_regular.first())
+            .or_else(|| self.fallback_cjk.first())
+    }
+
+    fn rasterize_fontdue(
+        &self,
+        text: &str,
+        size_px: u32,
+        rgba: u32,
+        spec: DecodedTextStyle,
+    ) -> RasterizedText {
         if text.is_empty() {
             return RasterizedText {
                 width: 1,
@@ -138,27 +283,40 @@ impl FontCache {
             };
         }
         let px = size_px as f32;
-        let ascent = self.fonts[0]
-            .horizontal_line_metrics(px)
+        let base_font = self
+            .primary_pool(spec)
+            .first()
+            .or_else(|| self.sans_regular.first())
+            .or_else(|| self.fallback_cjk.first());
+        let line_metrics = base_font.and_then(|f| f.horizontal_line_metrics(px));
+        let ascent = line_metrics
             .map(|m| m.ascent.ceil() as i32)
             .unwrap_or((px * 0.85).ceil() as i32);
-        let line_h = self.fonts[0]
-            .horizontal_line_metrics(px)
+        let descent = line_metrics
+            .map(|m| m.descent.floor() as i32)
+            .unwrap_or(-((px * 0.2).ceil() as i32));
+        let line_h = line_metrics
             .map(|m| m.new_line_size.ceil() as i32)
             .unwrap_or((px * 1.25).ceil() as i32)
             .max(size_px as i32);
+        let baseline_y = ((line_h - (ascent - descent)).max(0) / 2) + ascent;
 
-        let mut glyphs = Vec::with_capacity(text.chars().count());
+        let chars: Vec<char> = text.chars().collect();
+        let ls = spec.letter_spacing_px();
+        let mut glyphs = Vec::with_capacity(chars.len());
         let mut cursor_x = 0.0_f32;
-        for ch in text.chars() {
-            if let Some((font, _)) = self.pick_font(ch) {
+        for (idx, &ch) in chars.iter().enumerate() {
+            if let Some(font) = self.pick_font(ch, spec) {
                 let (metrics, cov) = font.rasterize(ch, px);
                 let gx = cursor_x.round() as i32 + metrics.xmin;
-                let gy = ascent - metrics.ymin - (metrics.height as i32);
+                let gy = baseline_y - metrics.ymin - (metrics.height as i32);
                 cursor_x += metrics.advance_width.max(1.0);
                 glyphs.push((gx, gy, metrics, cov));
             } else {
                 cursor_x += px * 0.6;
+            }
+            if idx + 1 < chars.len() {
+                cursor_x = (cursor_x + ls).max(0.0);
             }
         }
 
@@ -182,17 +340,19 @@ impl FontCache {
                     if alpha == 0 {
                         continue;
                     }
-                    let final_a = ((u16::from(alpha) * u16::from(base_a)) / 255) as u8;
+                    let src_a = (u16::from(alpha) * u16::from(base_a)) / 255;
                     let idx = ((py as usize) * (width as usize) + (px_i as usize)) * 4;
-                    if final_a > buf[idx + 3] {
-                        buf[idx] = r;
-                        buf[idx + 1] = g;
-                        buf[idx + 2] = b;
-                        buf[idx + 3] = final_a;
-                    }
+                    let dst_a = u16::from(buf[idx + 3]);
+                    let out_a = (src_a + (dst_a * (255 - src_a)) / 255).min(255) as u8;
+                    buf[idx] = r;
+                    buf[idx + 1] = g;
+                    buf[idx + 2] = b;
+                    buf[idx + 3] = out_a;
                 }
             }
         }
+
+        draw_decorations(&mut buf, width, height, baseline_y, size_px, rgba, spec);
 
         RasterizedText {
             width,
@@ -202,20 +362,150 @@ impl FontCache {
     }
 }
 
-fn candidate_font_paths() -> &'static [&'static str] {
+fn draw_decorations(
+    buf: &mut [u8],
+    width: u32,
+    height: u32,
+    ascent: i32,
+    size_px: u32,
+    rgba: u32,
+    spec: DecodedTextStyle,
+) {
+    let [r, g, b, a] = rgba.to_be_bytes();
+    let thickness = (size_px / 14).max(1) as i32;
+    if spec.has_underline() {
+        let y0 = (ascent + 2).clamp(0, height as i32 - 1);
+        draw_hline(buf, width, height, y0, thickness, [r, g, b, a]);
+    }
+    if spec.has_strikethrough() {
+        let y0 = (ascent - (size_px as i32 / 3)).clamp(0, height as i32 - 1);
+        draw_hline(buf, width, height, y0, thickness, [r, g, b, a]);
+    }
+}
+
+fn draw_hline(buf: &mut [u8], width: u32, height: u32, y0: i32, thickness: i32, rgba: [u8; 4]) {
+    for dy in 0..thickness {
+        let py = y0 + dy;
+        if py < 0 || py >= height as i32 {
+            continue;
+        }
+        for px in 0..width as usize {
+            let idx = ((py as usize) * (width as usize) + px) * 4;
+            if rgba[3] > buf[idx + 3] {
+                buf[idx] = rgba[0];
+                buf[idx + 1] = rgba[1];
+                buf[idx + 2] = rgba[2];
+                buf[idx + 3] = rgba[3];
+            }
+        }
+    }
+}
+
+fn load_fonts(paths: &[&str], limit: usize) -> Vec<fontdue::Font> {
+    let mut out = Vec::new();
+    for path in paths {
+        let p = Path::new(path);
+        if p.is_file()
+            && let Ok(bytes) = fs::read(p)
+            && let Ok(font) = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default())
+        {
+            out.push(font);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn sans_regular_paths() -> &'static [&'static str] {
     &[
-        "C:\\Windows\\Fonts\\msyh.ttc",
+        "C:\\Windows\\Fonts\\SplineSans-Regular.ttf",
         "C:\\Windows\\Fonts\\segoeui.ttf",
         "C:\\Windows\\Fonts\\arial.ttf",
-        "/System/Library/Fonts/PingFang.ttc",
         "/System/Library/Fonts/Helvetica.ttc",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
     ]
 }
 
-fn rasterize_fallback_ascii(text: &str, size_px: u32, rgba: u32) -> RasterizedText {
+fn sans_medium_paths() -> &'static [&'static str] {
+    &[
+        "C:\\Windows\\Fonts\\SplineSans-Medium.ttf",
+        "C:\\Windows\\Fonts\\seguisb.ttf",
+        "C:\\Windows\\Fonts\\segoeuib.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    ]
+}
+
+fn sans_bold_paths() -> &'static [&'static str] {
+    &[
+        "C:\\Windows\\Fonts\\SplineSans-SemiBold.ttf",
+        "C:\\Windows\\Fonts\\segoeuib.ttf",
+        "C:\\Windows\\Fonts\\arialbd.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    ]
+}
+
+fn display_regular_paths() -> &'static [&'static str] {
+    &[
+        "C:\\Windows\\Fonts\\Sora-SemiBold.ttf",
+        "C:\\Windows\\Fonts\\Sora-Regular.ttf",
+        "C:\\Windows\\Fonts\\seguisb.ttf",
+        "C:\\Windows\\Fonts\\segoeui.ttf",
+    ]
+}
+
+fn display_medium_paths() -> &'static [&'static str] {
+    &[
+        "C:\\Windows\\Fonts\\Sora-SemiBold.ttf",
+        "C:\\Windows\\Fonts\\seguisb.ttf",
+        "C:\\Windows\\Fonts\\segoeuib.ttf",
+    ]
+}
+
+fn display_bold_paths() -> &'static [&'static str] {
+    &[
+        "C:\\Windows\\Fonts\\Sora-Bold.ttf",
+        "C:\\Windows\\Fonts\\Sora-SemiBold.ttf",
+        "C:\\Windows\\Fonts\\segoeuib.ttf",
+        "C:\\Windows\\Fonts\\arialbd.ttf",
+    ]
+}
+
+fn mono_regular_paths() -> &'static [&'static str] {
+    &[
+        "C:\\Windows\\Fonts\\JetBrainsMono-Medium.ttf",
+        "C:\\Windows\\Fonts\\JetBrainsMono-Regular.ttf",
+        "C:\\Windows\\Fonts\\consola.ttf",
+        "/System/Library/Fonts/Menlo.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    ]
+}
+
+fn mono_bold_paths() -> &'static [&'static str] {
+    &[
+        "C:\\Windows\\Fonts\\JetBrainsMono-Bold.ttf",
+        "C:\\Windows\\Fonts\\consolab.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+    ]
+}
+
+fn cjk_fallback_paths() -> &'static [&'static str] {
+    &[
+        "C:\\Windows\\Fonts\\msyh.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    ]
+}
+
+fn rasterize_fallback_ascii(
+    text: &str,
+    size_px: u32,
+    rgba: u32,
+    spec: DecodedTextStyle,
+) -> RasterizedText {
     let scale = (size_px / 8).max(1) as usize;
     let chars: Vec<char> = text.chars().collect();
     let w = (chars.len() * 8 * scale).max(1);
@@ -243,6 +533,15 @@ fn rasterize_fallback_ascii(text: &str, size_px: u32, rgba: u32) -> RasterizedTe
             }
         }
     }
+    draw_decorations(
+        &mut buf,
+        w as u32,
+        h as u32,
+        (7 * scale) as i32,
+        size_px,
+        rgba,
+        spec,
+    );
 
     RasterizedText {
         width: w as u32,

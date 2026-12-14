@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
-use std::fs;
 use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cap_std::ambient_authority;
@@ -9,17 +8,29 @@ use cap_std::fs::{Dir, File, OpenOptions};
 
 use super::{
     ClockId, FileKind, Host, IoOpOutcome, OpenFlags, SeekWhence, Stat, SysError, Timestamp,
-    normalized_key, pick_best_dyna_candidate, validate_relative_path,
+    normalized_key, validate_relative_path,
 };
 use crate::core::H;
-use crate::gui::{CursorKind, DrawCmd, GuiEvent, TextMetrics, TextureUpload, WindowConfig};
+use crate::gui::{
+    BackdropMode, CursorKind, DrawCmd, GuiEvent, ResizeDir, TextMetrics, TextureUpload,
+    WindowConfig,
+};
+use crate::net::{NetCtlResult, PollEntry};
 use crate::perm::store::FilePermissionStore;
 use crate::perm::{
-    PermissionEnforcer, PermissionGrant, PermissionKind, PermissionRequest, ProgramIdentity,
+    PermissionEnforcer, PermissionGrant, PermissionKind, PermissionManifest, PermissionRequest,
+    ProgramIdentity,
 };
 use crate::pkg_meta::DynaNeed;
 
-const MAX_STD_DYNA_BYTES: u64 = 64 * 1024 * 1024;
+mod dyna;
+#[cfg(feature = "gui")]
+mod gui;
+mod net;
+mod net_ctl;
+
+pub use dyna::MountedDynaDir;
+use net::{StdNetState, StdTcpListener, StdTcpStream, StdUdpSocket};
 
 pub struct MountedDir {
     dir: Dir,
@@ -33,24 +44,14 @@ impl MountedDir {
     }
 }
 
-pub struct MountedDynaDir {
-    dir: Dir,
-    canon_root: PathBuf,
-}
-
-impl MountedDynaDir {
-    pub fn open(path: &Path) -> io::Result<Self> {
-        let canon_root = fs::canonicalize(path)?;
-        let dir = Dir::open_ambient_dir(&canon_root, ambient_authority())?;
-        Ok(Self { dir, canon_root })
-    }
-}
-
 enum StdFd {
     Stdin(Box<dyn Read>),
     Stdout(Box<dyn Write>),
     Stderr(Box<dyn Write>),
     File { file: File, read: bool, write: bool },
+    TcpListener(StdTcpListener),
+    TcpStream(StdTcpStream),
+    UdpSocket(StdUdpSocket),
 }
 
 /// Capability-sandboxed host backed by `cap-std = "4.0.3"`.
@@ -65,8 +66,11 @@ pub struct StdHost {
     perm_store: Option<FilePermissionStore>,
     session_in_use: bool,
     manifest_fs_root: Option<Dir>,
+    net: StdNetState,
     #[cfg(feature = "gui")]
     gui: Option<super::GuiBridge>,
+    #[cfg(feature = "gui")]
+    pending_window_auth: Option<super::gui_host::PendingWindowAuth>,
 }
 
 impl StdHost {
@@ -92,8 +96,11 @@ impl StdHost {
             perm_store: None,
             session_in_use: true,
             manifest_fs_root: None,
+            net: StdNetState::new(),
             #[cfg(feature = "gui")]
             gui: None,
+            #[cfg(feature = "gui")]
+            pending_window_auth: None,
         }
     }
 
@@ -105,6 +112,11 @@ impl StdHost {
 
     pub fn with_sandbox_only(mut self, sandbox_only: bool) -> Self {
         self.perm_enforcer.sandbox_only = sandbox_only;
+        self
+    }
+
+    pub fn with_cli_net_permissions(mut self, manifest: PermissionManifest) -> Self {
+        self.net.cli_net_manifest = manifest;
         self
     }
 
@@ -173,6 +185,29 @@ impl StdHost {
         }
         fd
     }
+
+    fn has_net_fds(&self) -> bool {
+        self.fds.values().any(|f| {
+            matches!(
+                f,
+                StdFd::TcpListener(_) | StdFd::TcpStream(_) | StdFd::UdpSocket(_)
+            )
+        })
+    }
+
+    fn authorize_net(&mut self, kind: PermissionKind, target: &str) -> Result<(), SysError> {
+        if self.net.cli_net_manifest.allows(kind, target) {
+            return Ok(());
+        }
+        self.authorize(kind, target)
+    }
+
+    fn authorize_net_connect(&mut self, host: &str, canon_target: &str) -> Result<(), SysError> {
+        if !crate::net::is_ip_literal(host) {
+            self.authorize_net(PermissionKind::NetDns, host)?;
+        }
+        self.authorize_net(PermissionKind::NetConnect, canon_target)
+    }
 }
 
 fn map_io_error(error: io::Error) -> SysError {
@@ -194,7 +229,13 @@ impl Host for StdHost {
                 }
                 reader.read(buf).map_err(map_io_error)
             }
-            StdFd::Stdout(_) | StdFd::Stderr(_) => Err(SysError::Ebadf),
+            StdFd::Stdout(_) | StdFd::Stderr(_) | StdFd::TcpListener(_) | StdFd::UdpSocket(_) => {
+                Err(SysError::Ebadf)
+            }
+            StdFd::TcpStream(stream) => match net::tcp_read(stream, buf) {
+                IoOpOutcome::Ready(res) => res,
+                IoOpOutcome::WouldBlock { .. } => Err(SysError::Eagain),
+            },
             StdFd::File { file, read, .. } => {
                 if !*read {
                     return Err(SysError::Ebadf);
@@ -217,7 +258,11 @@ impl Host for StdHost {
                 writer.flush().map_err(map_io_error)?;
                 Ok(n)
             }
-            StdFd::Stdin(_) => Err(SysError::Ebadf),
+            StdFd::Stdin(_) | StdFd::TcpListener(_) | StdFd::UdpSocket(_) => Err(SysError::Ebadf),
+            StdFd::TcpStream(stream) => match net::tcp_write(stream, buf) {
+                IoOpOutcome::Ready(res) => res,
+                IoOpOutcome::WouldBlock { .. } => Err(SysError::Eagain),
+            },
             StdFd::File { file, write, .. } => {
                 if !*write {
                     return Err(SysError::Ebadf);
@@ -272,12 +317,24 @@ impl Host for StdHost {
     }
 
     fn close(&mut self, fd: i64) -> Result<(), SysError> {
-        self.fds.remove(&fd).map(|_| ()).ok_or(SysError::Ebadf)
+        let removed = self.fds.remove(&fd).ok_or(SysError::Ebadf)?;
+        if matches!(
+            removed,
+            StdFd::TcpListener(_) | StdFd::TcpStream(_) | StdFd::UdpSocket(_)
+        ) {
+            self.net.mark_progress();
+        }
+        Ok(())
     }
 
     fn seek(&mut self, fd: i64, offset: i64, whence: SeekWhence) -> Result<i64, SysError> {
         let file = match self.fds.get_mut(&fd).ok_or(SysError::Ebadf)? {
-            StdFd::Stdin(_) | StdFd::Stdout(_) | StdFd::Stderr(_) => {
+            StdFd::Stdin(_)
+            | StdFd::Stdout(_)
+            | StdFd::Stderr(_)
+            | StdFd::TcpListener(_)
+            | StdFd::TcpStream(_)
+            | StdFd::UdpSocket(_) => {
                 return Err(SysError::Espipe);
             }
             StdFd::File { file, .. } => file,
@@ -305,9 +362,15 @@ impl Host for StdHost {
 
     fn stat(&mut self, fd: i64) -> Result<Stat, SysError> {
         match self.fds.get(&fd).ok_or(SysError::Ebadf)? {
-            StdFd::Stdin(_) | StdFd::Stdout(_) | StdFd::Stderr(_) => Ok(Stat {
+            StdFd::Stdin(_) | StdFd::Stdout(_) | StdFd::Stderr(_) | StdFd::TcpStream(_) => {
+                Ok(Stat {
+                    size: 0,
+                    kind: FileKind::Stream,
+                })
+            }
+            StdFd::TcpListener(_) | StdFd::UdpSocket(_) => Ok(Stat {
                 size: 0,
-                kind: FileKind::Stream,
+                kind: FileKind::Other,
             }),
             StdFd::File { file, .. } => {
                 let meta = file.metadata().map_err(map_io_error)?;
@@ -357,106 +420,11 @@ impl Host for StdHost {
     }
 
     fn load_dyna(&mut self, dir_id: i64, path: &str) -> Result<(String, Vec<u8>), SysError> {
-        let idx = usize::try_from(dir_id).map_err(|_| SysError::Enoent)?;
-        let mounted = self.dyna_dirs.get(idx).ok_or(SysError::Enoent)?;
-        let rel = validate_relative_path(path)?;
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        let file = mounted.dir.open_with(&rel, &opts).map_err(map_io_error)?;
-        let meta = file.metadata().map_err(map_io_error)?;
-        if meta.len() > MAX_STD_DYNA_BYTES {
-            return Err(SysError::Enomem);
-        }
-        let mut bytes = Vec::with_capacity(meta.len() as usize);
-        file.take(MAX_STD_DYNA_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(map_io_error)?;
-        if bytes.len() as u64 > MAX_STD_DYNA_BYTES {
-            return Err(SysError::Enomem);
-        }
-        let canon_key = mounted.canon_root.join(&rel).to_string_lossy().into_owned();
-        Ok((canon_key, bytes))
+        self.load_dyna_impl(dir_id, path)
     }
 
     fn resolve_dyna_need(&mut self, need: &DynaNeed) -> Result<(String, Vec<u8>), SysError> {
-        let read_bounded = |dir: &Dir, rel: &Path| -> Option<Vec<u8>> {
-            let mut opts = OpenOptions::new();
-            opts.read(true);
-            let file = dir.open_with(rel, &opts).ok()?;
-            let meta = file.metadata().ok()?;
-            if !meta.is_file() || meta.len() > MAX_STD_DYNA_BYTES {
-                return None;
-            }
-            let mut bytes = Vec::with_capacity(meta.len() as usize);
-            file.take(MAX_STD_DYNA_BYTES + 1)
-                .read_to_end(&mut bytes)
-                .ok()?;
-            (bytes.len() as u64 <= MAX_STD_DYNA_BYTES).then_some(bytes)
-        };
-
-        let mut raw_candidates: Vec<(String, Vec<u8>)> = Vec::new();
-        let pkg_file = format!("{}.dyna", need.name);
-
-        for store in &self.dyna_stores {
-            if let Ok(entries) = store.dir.entries() {
-                for entry in entries.flatten() {
-                    let Ok(ft) = entry.file_type() else {
-                        continue;
-                    };
-                    let entry_name = entry.file_name();
-                    if ft.is_dir() {
-                        let rel = Path::new(&entry_name).join(&pkg_file);
-                        if let Some(bytes) = read_bounded(&store.dir, &rel) {
-                            let canon = store.canon_root.join(&rel).to_string_lossy().into_owned();
-                            raw_candidates.push((canon, bytes));
-                        }
-                    } else if ft.is_file()
-                        && Path::new(&entry_name)
-                            .extension()
-                            .is_some_and(|e| e == "dyna")
-                        && let Some(bytes) = read_bounded(&store.dir, Path::new(&entry_name))
-                    {
-                        let canon = store
-                            .canon_root
-                            .join(&entry_name)
-                            .to_string_lossy()
-                            .into_owned();
-                        raw_candidates.push((canon, bytes));
-                    }
-                }
-            }
-        }
-
-        for dir in &self.dyna_dirs {
-            if let Ok(entries) = dir.dir.entries() {
-                for entry in entries.flatten() {
-                    let Ok(ft) = entry.file_type() else {
-                        continue;
-                    };
-                    let entry_name = entry.file_name();
-                    if ft.is_file()
-                        && Path::new(&entry_name)
-                            .extension()
-                            .is_some_and(|e| e == "dyna")
-                        && let Some(bytes) = read_bounded(&dir.dir, Path::new(&entry_name))
-                    {
-                        let canon = dir
-                            .canon_root
-                            .join(&entry_name)
-                            .to_string_lossy()
-                            .into_owned();
-                        raw_candidates.push((canon, bytes));
-                    }
-                }
-            }
-        }
-
-        pick_best_dyna_candidate(
-            need,
-            raw_candidates
-                .iter()
-                .map(|(k, b)| (k.clone(), b.as_slice())),
-        )
+        self.resolve_dyna_need_impl(need)
     }
 
     fn set_program_identity(&mut self, identity: Option<ProgramIdentity>) {
@@ -496,46 +464,136 @@ impl Host for StdHost {
             })
     }
 
+    fn read_cooperative(&mut self, fd: i64, buf: &mut [u8]) -> IoOpOutcome<usize> {
+        if let Some(StdFd::TcpStream(stream)) = self.fds.get_mut(&fd) {
+            let outcome = net::tcp_read(stream, buf);
+            if matches!(outcome, IoOpOutcome::Ready(Ok(n)) if n > 0) {
+                self.net.mark_progress();
+            }
+            return outcome;
+        }
+        IoOpOutcome::Ready(self.read(fd, buf))
+    }
+
+    fn write_cooperative(&mut self, fd: i64, buf: &[u8]) -> IoOpOutcome<usize> {
+        if let Some(StdFd::TcpStream(stream)) = self.fds.get_mut(&fd) {
+            let outcome = net::tcp_write(stream, buf);
+            if matches!(outcome, IoOpOutcome::Ready(Ok(n)) if n > 0) {
+                self.net.mark_progress();
+            }
+            return outcome;
+        }
+        IoOpOutcome::Ready(self.write(fd, buf))
+    }
+
+    fn cancel_pending_io(&mut self, controller_idx: usize) {
+        self.net.cancel_controller(controller_idx);
+    }
+
     fn poll_waiters(&mut self, timeout_ms: u64) -> bool {
+        let net_active = self.has_net_fds() || self.net.has_pending_connects();
+        if self.net.take_progress() {
+            return true;
+        }
         #[cfg(feature = "gui")]
         if let Some(gui) = &self.gui {
-            return gui.wait_for_events(timeout_ms);
+            let capped = if net_active {
+                timeout_ms.min(2)
+            } else {
+                timeout_ms
+            };
+            return gui.wait_for_events(capped) || net_active;
         }
         if timeout_ms > 0 {
-            std::thread::sleep(Duration::from_millis(timeout_ms.min(5)));
+            std::thread::sleep(Duration::from_millis(timeout_ms.min(2)));
         }
-        false
+        net_active
     }
 
     fn has_external_event_source(&self) -> bool {
+        let net_active = self.has_net_fds() || self.net.has_pending_connects();
         #[cfg(feature = "gui")]
         {
-            self.gui.is_some()
+            self.gui.is_some() || net_active
         }
         #[cfg(not(feature = "gui"))]
         {
-            false
+            net_active
         }
+    }
+
+    fn net_tcp_listen(
+        &mut self,
+        addr: &str,
+        _backlog: i64,
+        _flags: i64,
+    ) -> Result<(i64, u16), SysError> {
+        self.net_tcp_listen_impl(addr)
+    }
+
+    fn net_tcp_accept(&mut self, listener_fd: i64, timeout_ms: i64) -> IoOpOutcome<(i64, String)> {
+        self.net_tcp_accept_impl(listener_fd, timeout_ms)
+    }
+
+    fn net_tcp_connect(
+        &mut self,
+        controller_idx: usize,
+        addr: &str,
+        timeout_ms: i64,
+        _flags: i64,
+    ) -> IoOpOutcome<i64> {
+        self.net_tcp_connect_impl(controller_idx, addr, timeout_ms)
+    }
+
+    fn net_udp_bind(&mut self, addr: &str, _flags: i64) -> Result<(i64, u16), SysError> {
+        self.net_udp_bind_impl(addr)
+    }
+
+    fn net_udp_sendto(
+        &mut self,
+        fd: i64,
+        addr: &str,
+        data: &[u8],
+        _flags: i64,
+    ) -> Result<usize, SysError> {
+        self.net_udp_sendto_impl(fd, addr, data)
+    }
+
+    fn net_udp_recvfrom(
+        &mut self,
+        fd: i64,
+        buf: &mut [u8],
+        timeout_ms: i64,
+    ) -> IoOpOutcome<(usize, String)> {
+        self.net_udp_recvfrom_impl(fd, buf, timeout_ms)
+    }
+
+    fn net_ctl(
+        &mut self,
+        fd: i64,
+        cmd: i64,
+        arg0: i64,
+        _arg1: i64,
+    ) -> Result<NetCtlResult, SysError> {
+        self.net_ctl_impl(fd, cmd, arg0)
+    }
+
+    fn net_poll(&mut self, entries: &mut [PollEntry], timeout_ms: i64) -> IoOpOutcome<usize> {
+        self.net_poll_impl(entries, timeout_ms)
+    }
+
+    fn net_resolve(&mut self, host: &str) -> Result<Vec<String>, SysError> {
+        self.net_resolve_impl(host)
     }
 
     #[cfg(feature = "gui")]
     fn gui_open_window(&mut self, cfg: &WindowConfig) -> Result<i64, SysError> {
-        if self.gui.is_none() {
-            return Err(SysError::Enosys);
-        }
-        self.authorize(PermissionKind::GuiWindow, "")?;
-        if cfg.flags.fullscreen {
-            self.authorize(PermissionKind::GuiFullscreen, "")?;
-        }
-        self.gui.as_ref().ok_or(SysError::Enosys)?.open_window(cfg)
+        self.gui_open_window_impl(cfg)
     }
 
     #[cfg(feature = "gui")]
     fn gui_close_window(&mut self, win_id: i64) -> Result<(), SysError> {
-        self.gui
-            .as_ref()
-            .ok_or(SysError::Enosys)?
-            .close_window(win_id)
+        self.gui_close_window_impl(win_id)
     }
 
     #[cfg(feature = "gui")]
@@ -545,10 +603,7 @@ impl Host for StdHost {
         max_events: usize,
         timeout_ms: i64,
     ) -> IoOpOutcome<(Vec<GuiEvent>, usize)> {
-        let Some(gui) = &self.gui else {
-            return IoOpOutcome::Ready(Err(SysError::Enosys));
-        };
-        gui.poll_events(win_id, max_events, timeout_ms)
+        self.gui_poll_events_impl(win_id, max_events, timeout_ms)
     }
 
     #[cfg(feature = "gui")]
@@ -558,26 +613,17 @@ impl Host for StdHost {
         cmds: Vec<DrawCmd>,
         _flags: i64,
     ) -> Result<i64, SysError> {
-        self.gui
-            .as_ref()
-            .ok_or(SysError::Enosys)?
-            .submit(win_id, cmds)
+        self.gui_submit_impl(win_id, cmds)
     }
 
     #[cfg(feature = "gui")]
     fn gui_texture_upload(&mut self, win_id: i64, upload: TextureUpload) -> Result<i64, SysError> {
-        self.gui
-            .as_ref()
-            .ok_or(SysError::Enosys)?
-            .texture_upload(win_id, upload)
+        self.gui_texture_upload_impl(win_id, upload)
     }
 
     #[cfg(feature = "gui")]
     fn gui_texture_free(&mut self, win_id: i64, tex_id: i64) -> Result<(), SysError> {
-        self.gui
-            .as_ref()
-            .ok_or(SysError::Enosys)?
-            .texture_free(win_id, tex_id)
+        self.gui_texture_free_impl(win_id, tex_id)
     }
 
     #[cfg(feature = "gui")]
@@ -588,77 +634,92 @@ impl Host for StdHost {
         size_px: u32,
         style: u32,
     ) -> Result<TextMetrics, SysError> {
-        self.gui
-            .as_ref()
-            .ok_or(SysError::Enosys)?
-            .measure_text(win_id, text, size_px, style)
+        self.gui_measure_text_impl(win_id, text, size_px, style)
     }
 
     #[cfg(feature = "gui")]
     fn gui_get_size(&self, win_id: i64) -> Result<(i64, i64), SysError> {
-        self.gui.as_ref().ok_or(SysError::Enosys)?.get_size(win_id)
+        self.gui_get_size_impl(win_id)
     }
 
     #[cfg(feature = "gui")]
     fn gui_get_scale_and_focus(&self, win_id: i64) -> Result<(i64, i64), SysError> {
-        self.gui
-            .as_ref()
-            .ok_or(SysError::Enosys)?
-            .get_scale_and_focus(win_id)
+        self.gui_get_scale_and_focus_impl(win_id)
     }
 
     #[cfg(feature = "gui")]
     fn gui_set_title(&mut self, win_id: i64, title: &str) -> Result<(), SysError> {
-        self.gui
-            .as_ref()
-            .ok_or(SysError::Enosys)?
-            .set_title(win_id, title)
+        self.gui_set_title_impl(win_id, title)
     }
 
     #[cfg(feature = "gui")]
     fn gui_set_cursor(&mut self, win_id: i64, cursor: CursorKind) -> Result<(), SysError> {
-        self.gui
-            .as_ref()
-            .ok_or(SysError::Enosys)?
-            .set_cursor(win_id, cursor)
+        self.gui_set_cursor_impl(win_id, cursor)
     }
 
     #[cfg(feature = "gui")]
     fn gui_set_fullscreen(&mut self, win_id: i64, enable: bool) -> Result<(), SysError> {
-        if self.gui.is_none() {
-            return Err(SysError::Enosys);
-        }
-        if enable {
-            self.authorize(PermissionKind::GuiFullscreen, "")?;
-        }
-        self.gui
-            .as_ref()
-            .ok_or(SysError::Enosys)?
-            .set_fullscreen(win_id, enable)
+        self.gui_set_fullscreen_impl(win_id, enable)
     }
 
     #[cfg(feature = "gui")]
     fn gui_clipboard_get(&mut self, win_id: i64) -> Result<String, SysError> {
-        if self.gui.is_none() {
-            return Err(SysError::Enosys);
-        }
-        self.authorize(PermissionKind::GuiClipboardRead, "")?;
-        self.gui
-            .as_ref()
-            .ok_or(SysError::Enosys)?
-            .clipboard_get(win_id)
+        self.gui_clipboard_get_impl(win_id)
     }
 
     #[cfg(feature = "gui")]
     fn gui_clipboard_set(&mut self, win_id: i64, text: &str) -> Result<(), SysError> {
-        if self.gui.is_none() {
-            return Err(SysError::Enosys);
-        }
-        self.authorize(PermissionKind::GuiClipboardWrite, "")?;
-        self.gui
-            .as_ref()
-            .ok_or(SysError::Enosys)?
-            .clipboard_set(win_id, text)
+        self.gui_clipboard_set_impl(win_id, text)
+    }
+
+    #[cfg(feature = "gui")]
+    fn gui_drag_window(&mut self, win_id: i64) -> Result<(), SysError> {
+        self.gui_drag_window_impl(win_id)
+    }
+
+    #[cfg(feature = "gui")]
+    fn gui_drag_resize(&mut self, win_id: i64, dir: ResizeDir) -> Result<(), SysError> {
+        self.gui_drag_resize_impl(win_id, dir)
+    }
+
+    #[cfg(feature = "gui")]
+    fn gui_set_minimized(&mut self, win_id: i64, enable: bool) -> Result<(), SysError> {
+        self.gui_set_minimized_impl(win_id, enable)
+    }
+
+    #[cfg(feature = "gui")]
+    fn gui_set_maximized(&mut self, win_id: i64, enable: bool) -> Result<(), SysError> {
+        self.gui_set_maximized_impl(win_id, enable)
+    }
+
+    #[cfg(feature = "gui")]
+    fn gui_get_window_state(&self, win_id: i64) -> Result<i64, SysError> {
+        self.gui_get_window_state_impl(win_id)
+    }
+
+    #[cfg(feature = "gui")]
+    fn gui_set_min_size(&mut self, win_id: i64, min_w: u32, min_h: u32) -> Result<(), SysError> {
+        self.gui_set_min_size_impl(win_id, min_w, min_h)
+    }
+
+    #[cfg(feature = "gui")]
+    fn gui_set_max_size(&mut self, win_id: i64, max_w: u32, max_h: u32) -> Result<(), SysError> {
+        self.gui_set_max_size_impl(win_id, max_w, max_h)
+    }
+
+    #[cfg(feature = "gui")]
+    fn gui_set_backdrop(
+        &mut self,
+        win_id: i64,
+        mode: BackdropMode,
+        corner_radius: u32,
+    ) -> Result<(), SysError> {
+        self.gui_set_backdrop_impl(win_id, mode, corner_radius)
+    }
+
+    #[cfg(feature = "gui")]
+    fn gui_set_ime_cursor(&mut self, win_id: i64, x: i64, y: i64) -> Result<(), SysError> {
+        self.gui_set_ime_cursor_impl(win_id, x, y)
     }
 }
 

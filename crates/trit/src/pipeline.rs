@@ -48,6 +48,9 @@ pub struct RunOptions {
     pub no_simd: bool,
     pub no_jit: bool,
     pub no_gpu: bool,
+    pub no_gui: bool,
+    pub sandbox: bool,
+    pub non_interactive: bool,
     pub profile: bool,
     pub trace: bool,
     pub trace_limit: Option<usize>,
@@ -399,6 +402,15 @@ fn append_run_flags(args: &mut Vec<OsString>, artifact: &BuiltArtifact, opts: &R
     if opts.no_gpu {
         args.push(OsString::from("--no-gpu"));
     }
+    if opts.no_gui {
+        args.push(OsString::from("--no-gui"));
+    }
+    if opts.sandbox {
+        args.push(OsString::from("--sandbox"));
+    }
+    if opts.non_interactive {
+        args.push(OsString::from("--non-interactive"));
+    }
     if opts.profile {
         args.push(OsString::from("--profile"));
     }
@@ -478,6 +490,11 @@ fn merged_stores(ctx: &ProjectContext, explicit: &[PathBuf]) -> Vec<PathBuf> {
     let view_dir = ctx.target_dir.join("tril").join("dyna");
     if view_dir.is_dir() {
         push(view_dir);
+    }
+    if let Ok(store_root) = crate::store::default_store_dir()
+        && store_root.is_dir()
+    {
+        push(store_root);
     }
     out
 }

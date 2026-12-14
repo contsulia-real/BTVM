@@ -1,0 +1,6 @@
+[package]
+name = "btvm_ui"
+version = "0.1.0"
+kind = "dyna"
+
+[dependencies]

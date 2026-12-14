@@ -13,6 +13,7 @@ pub mod gui;
 pub mod host;
 pub mod isa;
 pub mod memory;
+pub mod net;
 pub mod perm;
 pub mod pkg_meta;
 pub mod tcim;

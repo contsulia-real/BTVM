@@ -1,0 +1,155 @@
+use std.math
+
+pub enum MotionCurve : Clone {
+    StateChange
+    PillMorph
+    SurfaceEnter
+    SurfaceExit
+
+    pub func clone(self) -> Self {
+        return match self {
+            MotionCurve.StateChange -> MotionCurve.StateChange
+            MotionCurve.PillMorph -> MotionCurve.PillMorph
+            MotionCurve.SurfaceEnter -> MotionCurve.SurfaceEnter
+            MotionCurve.SurfaceExit -> MotionCurve.SurfaceExit
+        }
+    }
+}
+
+pub func curve_duration_ms(curve: MotionCurve, reduced_motion: bool) -> i27 {
+    if reduced_motion {
+        return 0
+    }
+    return match curve {
+        MotionCurve.StateChange -> 140
+        MotionCurve.PillMorph -> 220
+        MotionCurve.SurfaceEnter -> 260
+        MotionCurve.SurfaceExit -> 160
+    }
+}
+
+func bezier_coord(p1: f54, p2: f54, t: f54) -> f54 {
+    val inv = 1.0 - t
+    return 3.0 * inv * inv * t * p1 + 3.0 * inv * t * t * p2 + t * t * t
+}
+
+func bezier_deriv(p1: f54, p2: f54, t: f54) -> f54 {
+    val inv = 1.0 - t
+    return 3.0 * inv * inv * p1 + 6.0 * inv * t * (p2 - p1) + 3.0 * t * t * (1.0 - p2)
+}
+
+pub func eval_cubic_bezier(p1x: f54, p1y: f54, p2x: f54, p2y: f54, x: f54) -> f54 {
+    if x <= 0.0 {
+        return 0.0
+    }
+    if x >= 1.0 {
+        return 1.0
+    }
+    var lo: f54 = 0.0
+    var hi: f54 = 1.0
+    var t: f54 = x
+    var i: i27 = 0
+    while i < 10 {
+        val cur_x = bezier_coord(p1x, p2x, t) - x
+        if math.abs_f54(cur_x) < 0.0001 {
+            break
+        }
+        if cur_x < 0.0 {
+            lo = t
+        } else {
+            hi = t
+        }
+        val d = bezier_deriv(p1x, p2x, t)
+        if math.abs_f54(d) > 0.001 {
+            val next = t - cur_x / d
+            if next > lo and next < hi {
+                t = next
+            } else {
+                t = (lo + hi) * 0.5
+            }
+        } else {
+            t = (lo + hi) * 0.5
+        }
+        i += 1
+    }
+    return bezier_coord(p1y, p2y, t)
+}
+
+pub func sample_curve(curve: MotionCurve, t: f54) -> f54 {
+    return match curve {
+        MotionCurve.StateChange -> eval_cubic_bezier(0.2, 0.0, 0.0, 1.0, t)
+        MotionCurve.PillMorph -> eval_cubic_bezier(0.34, 1.56, 0.64, 1.0, t)
+        MotionCurve.SurfaceEnter -> eval_cubic_bezier(0.16, 1.0, 0.3, 1.0, t)
+        MotionCurve.SurfaceExit -> eval_cubic_bezier(0.3, 0.0, 1.0, 1.0, t)
+    }
+}
+
+pub struct MotionTrack : Clone {
+    pub var from_milli: i27
+    pub var to_milli: i27
+    pub var start_ms: i27
+    pub var duration_ms: i27
+    pub var curve: MotionCurve
+
+    pub func clone(self) -> Self {
+        return MotionTrack {
+            from_milli: self.from_milli,
+            to_milli: self.to_milli,
+            start_ms: self.start_ms,
+            duration_ms: self.duration_ms,
+            curve: self.curve.clone(),
+        }
+    }
+
+    pub func settled(val_milli: i27) -> MotionTrack {
+        return MotionTrack {
+            from_milli: val_milli,
+            to_milli: val_milli,
+            start_ms: 0,
+            duration_ms: 0,
+            curve: MotionCurve.StateChange,
+        }
+    }
+
+    pub func is_active(self, now_ms: i27) -> bool {
+        if self.duration_ms <= 0 or self.from_milli == self.to_milli {
+            return false
+        }
+        return (now_ms - self.start_ms) < self.duration_ms
+    }
+
+    pub func sample_milli(self, now_ms: i27) -> i27 {
+        if self.duration_ms <= 0 or self.from_milli == self.to_milli {
+            return self.to_milli
+        }
+        val elapsed = now_ms - self.start_ms
+        if elapsed <= 0 {
+            return self.from_milli
+        }
+        if elapsed >= self.duration_ms {
+            return self.to_milli
+        }
+        val t = (elapsed as f54) / (self.duration_ms as f54)
+        val eased = sample_curve(self.curve, t)
+        val delta = (self.to_milli - self.from_milli) as f54
+        return self.from_milli + ((delta * eased) to i27)
+    }
+
+    pub func retarget(
+        var self,
+        target_milli: i27,
+        now_ms: i27,
+        curve: MotionCurve,
+        reduced_motion: bool,
+    ) -> unit {
+        if self.to_milli == target_milli {
+            return
+        }
+        val cur = self.sample_milli(now_ms)
+        self.from_milli = cur
+        self.to_milli = target_milli
+        self.start_ms = now_ms
+        self.curve = curve
+        self.duration_ms = curve_duration_ms(curve, reduced_motion)
+    }
+}

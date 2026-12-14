@@ -4,11 +4,13 @@ use std::sync::{Arc, Mutex};
 
 use crate::core::H;
 use crate::gui::{
-    CursorKind, DrawCmd, GuiEvent, MemoryDisplay, TextMetrics, TextureUpload, WindowConfig,
+    BackdropMode, CursorKind, DrawCmd, GuiEvent, MemoryDisplay, ResizeDir, TextMetrics,
+    TextureUpload, WindowConfig,
 };
+use crate::net::{NetCtlResult, PollEntry, is_ip_literal};
 use crate::perm::{
-    MemoryPermissionStore, PermissionEnforcer, PermissionGrant, PermissionKind, PermissionRequest,
-    ProgramIdentity,
+    MemoryPermissionStore, PermissionEnforcer, PermissionGrant, PermissionKind, PermissionManifest,
+    PermissionRequest, ProgramIdentity,
 };
 use crate::pkg_meta::DynaNeed;
 
@@ -17,7 +19,14 @@ use super::{
     normalized_key, pick_best_dyna_candidate,
 };
 
+mod gui;
+mod net;
+mod net_ops;
+#[cfg(test)]
+mod net_tests;
 mod setup;
+
+use net::MemoryNet;
 
 #[derive(Clone, Debug)]
 struct MemDir {
@@ -67,6 +76,15 @@ enum MemFd {
     PipeWrite {
         pipe_id: usize,
     },
+    TcpListener {
+        id: usize,
+    },
+    TcpStream {
+        end_id: usize,
+    },
+    UdpSocket {
+        id: usize,
+    },
 }
 
 /// Default per-file memory cap (64 MiB) for `MemoryHost` to avoid unbounded host allocation.
@@ -103,6 +121,8 @@ pub struct MemoryHost {
     next_pipe_id: usize,
     poll_clock_step_ns: i128,
     display: MemoryDisplay,
+    net: MemoryNet,
+    cli_net_manifest: PermissionManifest,
 }
 
 impl Default for MemoryHost {
@@ -145,7 +165,23 @@ impl MemoryHost {
             next_pipe_id: 0,
             poll_clock_step_ns: 0,
             display: MemoryDisplay::new(),
+            net: MemoryNet::new(),
+            cli_net_manifest: PermissionManifest::default(),
         }
+    }
+
+    fn authorize_net(&mut self, kind: PermissionKind, target: &str) -> Result<(), SysError> {
+        if self.cli_net_manifest.allows(kind, target) {
+            return Ok(());
+        }
+        self.authorize(kind, target)
+    }
+
+    fn authorize_net_connect(&mut self, host: &str, canon_target: &str) -> Result<(), SysError> {
+        if !is_ip_literal(host) {
+            self.authorize_net(PermissionKind::NetDns, host)?;
+        }
+        self.authorize_net(PermissionKind::NetConnect, canon_target)
     }
 
     pub fn read_file(&self, dir_id: i64, path: &str) -> Option<&[u8]> {
@@ -194,7 +230,18 @@ impl Host for MemoryHost {
                 *pos += n;
                 Ok(n)
             }
-            MemFd::Stdout | MemFd::Stderr | MemFd::PipeWrite { .. } => Err(SysError::Ebadf),
+            MemFd::Stdout
+            | MemFd::Stderr
+            | MemFd::PipeWrite { .. }
+            | MemFd::TcpListener { .. }
+            | MemFd::UdpSocket { .. } => Err(SysError::Ebadf),
+            MemFd::TcpStream { end_id } => {
+                let id = *end_id;
+                match self.net.tcp_read(id, buf) {
+                    IoOpOutcome::Ready(res) => res,
+                    IoOpOutcome::WouldBlock { .. } => Err(SysError::Eagain),
+                }
+            }
             MemFd::PipeRead { pipe_id } => {
                 let pipe = self.pipes.get_mut(pipe_id).ok_or(SysError::Ebadf)?;
                 if pipe.buf.is_empty() {
@@ -244,7 +291,17 @@ impl Host for MemoryHost {
                 self.stderr.extend_from_slice(buf);
                 Ok(buf.len())
             }
-            MemFd::Stdin { .. } | MemFd::PipeRead { .. } => Err(SysError::Ebadf),
+            MemFd::Stdin { .. }
+            | MemFd::PipeRead { .. }
+            | MemFd::TcpListener { .. }
+            | MemFd::UdpSocket { .. } => Err(SysError::Ebadf),
+            MemFd::TcpStream { end_id } => {
+                let id = *end_id;
+                match self.net.tcp_write(id, buf) {
+                    IoOpOutcome::Ready(res) => res,
+                    IoOpOutcome::WouldBlock { .. } => Err(SysError::Eagain),
+                }
+            }
             MemFd::PipeWrite { pipe_id } => {
                 let pipe = self.pipes.get_mut(pipe_id).ok_or(SysError::Ebadf)?;
                 if pipe.closed_write {
@@ -334,10 +391,16 @@ impl Host for MemoryHost {
 
     fn close(&mut self, fd: i64) -> Result<(), SysError> {
         let removed = self.fds.remove(&fd).ok_or(SysError::Ebadf)?;
-        if let MemFd::PipeWrite { pipe_id } = removed
-            && let Some(pipe) = self.pipes.get_mut(&pipe_id)
-        {
-            pipe.closed_write = true;
+        match removed {
+            MemFd::PipeWrite { pipe_id } => {
+                if let Some(pipe) = self.pipes.get_mut(&pipe_id) {
+                    pipe.closed_write = true;
+                }
+            }
+            MemFd::TcpListener { id } => self.net.close_listener(id),
+            MemFd::TcpStream { end_id } => self.net.close_stream(end_id),
+            MemFd::UdpSocket { id } => self.net.close_udp(id),
+            _ => {}
         }
         Ok(())
     }
@@ -348,7 +411,10 @@ impl Host for MemoryHost {
             | MemFd::Stdout
             | MemFd::Stderr
             | MemFd::PipeRead { .. }
-            | MemFd::PipeWrite { .. } => return Err(SysError::Espipe),
+            | MemFd::PipeWrite { .. }
+            | MemFd::TcpListener { .. }
+            | MemFd::TcpStream { .. }
+            | MemFd::UdpSocket { .. } => return Err(SysError::Espipe),
             MemFd::File {
                 dir_id, key, pos, ..
             } => (*dir_id, key.clone(), *pos),
@@ -377,9 +443,14 @@ impl Host for MemoryHost {
             | MemFd::Stdout
             | MemFd::Stderr
             | MemFd::PipeRead { .. }
-            | MemFd::PipeWrite { .. } => Ok(Stat {
+            | MemFd::PipeWrite { .. }
+            | MemFd::TcpStream { .. } => Ok(Stat {
                 size: 0,
                 kind: FileKind::Stream,
+            }),
+            MemFd::TcpListener { .. } | MemFd::UdpSocket { .. } => Ok(Stat {
+                size: 0,
+                kind: FileKind::Other,
             }),
             MemFd::File { dir_id, key, .. } => {
                 let len = i128::from(self.file_len(*dir_id, key));
@@ -496,6 +567,9 @@ impl Host for MemoryHost {
             self.fail_next_io = false;
             return IoOpOutcome::Ready(Err(SysError::Eio));
         }
+        if let Some(&MemFd::TcpStream { end_id }) = self.fds.get(&fd) {
+            return self.net.tcp_read(end_id, buf);
+        }
         if let Some(&MemFd::PipeRead { pipe_id }) = self.fds.get(&fd) {
             let Some(pipe) = self.pipes.get_mut(&pipe_id) else {
                 return IoOpOutcome::Ready(Err(SysError::Ebadf));
@@ -520,11 +594,23 @@ impl Host for MemoryHost {
         IoOpOutcome::Ready(self.read(fd, buf))
     }
 
+    fn write_cooperative(&mut self, fd: i64, buf: &[u8]) -> IoOpOutcome<usize> {
+        if self.fail_next_io {
+            self.fail_next_io = false;
+            return IoOpOutcome::Ready(Err(SysError::Eio));
+        }
+        if let Some(&MemFd::TcpStream { end_id }) = self.fds.get(&fd) {
+            return self.net.tcp_write(end_id, buf);
+        }
+        IoOpOutcome::Ready(self.write(fd, buf))
+    }
+
     fn poll_waiters(&mut self, _timeout_ms: u64) -> bool {
         if self.poll_clock_step_ns != 0 {
             self.monotonic.1 += self.poll_clock_step_ns;
         }
-        self.display.has_pending_events()
+        self.net.take_progress()
+            || self.display.has_pending_events()
             || self.fds.values().any(|fd| {
                 if let MemFd::PipeRead { pipe_id } = fd
                     && let Some(pipe) = self.pipes.get(pipe_id)
@@ -536,12 +622,72 @@ impl Host for MemoryHost {
             })
     }
 
+    fn net_tcp_listen(
+        &mut self,
+        addr: &str,
+        _backlog: i64,
+        _flags: i64,
+    ) -> Result<(i64, u16), SysError> {
+        self.net_tcp_listen_impl(addr)
+    }
+
+    fn net_tcp_accept(&mut self, listener_fd: i64, timeout_ms: i64) -> IoOpOutcome<(i64, String)> {
+        self.net_tcp_accept_impl(listener_fd, timeout_ms)
+    }
+
+    fn net_tcp_connect(
+        &mut self,
+        _controller_idx: usize,
+        addr: &str,
+        _timeout_ms: i64,
+        _flags: i64,
+    ) -> IoOpOutcome<i64> {
+        self.net_tcp_connect_impl(addr)
+    }
+
+    fn net_udp_bind(&mut self, addr: &str, _flags: i64) -> Result<(i64, u16), SysError> {
+        self.net_udp_bind_impl(addr)
+    }
+
+    fn net_udp_sendto(
+        &mut self,
+        fd: i64,
+        addr: &str,
+        data: &[u8],
+        _flags: i64,
+    ) -> Result<usize, SysError> {
+        self.net_udp_sendto_impl(fd, addr, data)
+    }
+
+    fn net_udp_recvfrom(
+        &mut self,
+        fd: i64,
+        buf: &mut [u8],
+        timeout_ms: i64,
+    ) -> IoOpOutcome<(usize, String)> {
+        self.net_udp_recvfrom_impl(fd, buf, timeout_ms)
+    }
+
+    fn net_ctl(
+        &mut self,
+        fd: i64,
+        cmd: i64,
+        arg0: i64,
+        _arg1: i64,
+    ) -> Result<NetCtlResult, SysError> {
+        self.net_ctl_impl(fd, cmd, arg0)
+    }
+
+    fn net_poll(&mut self, entries: &mut [PollEntry], timeout_ms: i64) -> IoOpOutcome<usize> {
+        self.net_poll_impl(entries, timeout_ms)
+    }
+
+    fn net_resolve(&mut self, host: &str) -> Result<Vec<String>, SysError> {
+        self.net_resolve_impl(host)
+    }
+
     fn gui_open_window(&mut self, cfg: &WindowConfig) -> Result<i64, SysError> {
-        self.authorize(PermissionKind::GuiWindow, "")?;
-        if cfg.flags.fullscreen {
-            self.authorize(PermissionKind::GuiFullscreen, "")?;
-        }
-        self.display.open_window(cfg)
+        self.gui_open_window_impl(cfg)
     }
 
     fn gui_close_window(&mut self, win_id: i64) -> Result<(), SysError> {
@@ -596,28 +742,55 @@ impl Host for MemoryHost {
     }
 
     fn gui_set_fullscreen(&mut self, win_id: i64, enable: bool) -> Result<(), SysError> {
-        if self.display.window(win_id).is_none() {
-            return Err(SysError::Ebadf);
-        }
-        if enable {
-            self.authorize(PermissionKind::GuiFullscreen, "")?;
-        }
-        self.display.set_fullscreen(win_id, enable)
+        self.gui_set_fullscreen_impl(win_id, enable)
     }
 
     fn gui_clipboard_get(&mut self, win_id: i64) -> Result<String, SysError> {
-        if self.display.window(win_id).is_none() {
-            return Err(SysError::Ebadf);
-        }
-        self.authorize(PermissionKind::GuiClipboardRead, "")?;
-        self.display.clipboard_get(win_id)
+        self.gui_clipboard_get_impl(win_id)
     }
 
     fn gui_clipboard_set(&mut self, win_id: i64, text: &str) -> Result<(), SysError> {
-        if self.display.window(win_id).is_none() {
-            return Err(SysError::Ebadf);
-        }
-        self.authorize(PermissionKind::GuiClipboardWrite, "")?;
-        self.display.clipboard_set(win_id, text)
+        self.gui_clipboard_set_impl(win_id, text)
+    }
+
+    fn gui_drag_window(&mut self, win_id: i64) -> Result<(), SysError> {
+        self.display.drag_window(win_id)
+    }
+
+    fn gui_drag_resize(&mut self, win_id: i64, dir: ResizeDir) -> Result<(), SysError> {
+        self.display.drag_resize(win_id, dir)
+    }
+
+    fn gui_set_minimized(&mut self, win_id: i64, enable: bool) -> Result<(), SysError> {
+        self.display.set_minimized(win_id, enable)
+    }
+
+    fn gui_set_maximized(&mut self, win_id: i64, enable: bool) -> Result<(), SysError> {
+        self.display.set_maximized(win_id, enable)
+    }
+
+    fn gui_get_window_state(&self, win_id: i64) -> Result<i64, SysError> {
+        self.display.get_window_state(win_id)
+    }
+
+    fn gui_set_min_size(&mut self, win_id: i64, min_w: u32, min_h: u32) -> Result<(), SysError> {
+        self.display.set_min_size(win_id, min_w, min_h)
+    }
+
+    fn gui_set_max_size(&mut self, win_id: i64, max_w: u32, max_h: u32) -> Result<(), SysError> {
+        self.display.set_max_size(win_id, max_w, max_h)
+    }
+
+    fn gui_set_backdrop(
+        &mut self,
+        win_id: i64,
+        mode: BackdropMode,
+        corner_radius: u32,
+    ) -> Result<(), SysError> {
+        self.display.set_backdrop(win_id, mode, corner_radius)
+    }
+
+    fn gui_set_ime_cursor(&mut self, win_id: i64, x: i64, y: i64) -> Result<(), SysError> {
+        self.display.set_ime_cursor(win_id, x, y)
     }
 }

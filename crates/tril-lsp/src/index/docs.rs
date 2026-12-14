@@ -28,6 +28,10 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("env", "CLI arguments (`args`) and environment helpers"),
     ("fs", "Sandboxed capability-based file & directory I/O"),
     (
+        "http",
+        "Pure Tril HTTP/1.1 client, server, URL, and header utilities",
+    ),
+    (
         "io",
         "Dual-mode byte/trit streams, buffered readers/writers, stdin/stdout",
     ),
@@ -35,6 +39,10 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     (
         "math",
         "Balanced ternary & BTF mathematical functions (`Float27`/`Float54`)",
+    ),
+    (
+        "net",
+        "TCP, UDP, polling, and DNS primitives with RAII socket handles",
     ),
     (
         "ops",

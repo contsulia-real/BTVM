@@ -397,3 +397,101 @@ fn trit_test_with_std_test_reports_pass_and_failure_backtrace() {
         "expected std.test diagnostic in trit test output:\n{fail_combined}"
     );
 }
+
+#[test]
+fn trit_net_permissions_std_net_http_end_to_end() {
+    let tmp = TempDir::new("net_e2e");
+    let btvm_exe = ensure_btvm_binary(&tmp.0);
+    let trit_exe = env!("CARGO_BIN_EXE_trit");
+    let pkg_dir = tmp.0.join("net_app");
+    fs::create_dir_all(pkg_dir.join("src")).unwrap();
+    fs::write(
+        pkg_dir.join("trit.toml"),
+        "[package]\nname = \"net_app\"\nversion = \"0.1.0\"\n\n[permissions]\nnet = [\"local\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg_dir.join("src").join("main.tril"),
+        r#"
+use std.http.{Server, get}
+use std.parallel.{JoinOutcome, Scope, Task}
+
+struct ClientTask : Task {
+    val url: string
+    func run(var self) -> i27 {
+        match get(self.url) {
+            Ok(resp) -> {
+                if resp.status == 200 and resp.body == "ok-trit" {
+                    return 0
+                }
+                return 2
+            }
+            Err(_e) -> return 3
+        }
+    }
+}
+
+func main() -> Result<i27, Error> {
+    var srv = Server.bind("127.0.0.1:0")?
+    val url = "http://${srv.local_addr()?}/hi"
+    var task = ClientTask { url: url }
+    var sc = Scope.new()
+    sc.spawn(task as var Task)?
+    var (req, mut_w) = srv.accept_timeout(5000)?
+    if req.path != "/hi" {
+        return Ok(1)
+    }
+    mut_w.respond(200, "text/plain", "ok-trit")?
+    srv.close()?
+    val outcomes = sc.join_all()?
+    match outcomes[0] {
+        JoinOutcome.Completed(code) -> return Ok(code)
+        JoinOutcome.Faulted -> return Ok(9)
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let build_out = Command::new(trit_exe)
+        .current_dir(&pkg_dir)
+        .env("BTVM_BIN", &btvm_exe)
+        .args(["build"])
+        .output()
+        .unwrap();
+    assert!(
+        build_out.status.success(),
+        "trit build failed: {}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    let tef_path = pkg_dir.join("target").join("tril").join("net_app.tef");
+    assert!(tef_path.is_file());
+
+    // Without authorization in non-interactive mode, default zero-pre-grant denies Server.bind (non-zero exit).
+    let denied_out = Command::new(&btvm_exe)
+        .args(["run", tef_path.to_str().unwrap(), "--non-interactive"])
+        .output()
+        .unwrap();
+    assert!(
+        !denied_out.status.success(),
+        "expected EACCES denial without interactive/CLI net grant"
+    );
+
+    // With explicit `--sandbox --net local`, the app succeeds on OS loopback.
+    let run_out = Command::new(&btvm_exe)
+        .args([
+            "run",
+            tef_path.to_str().unwrap(),
+            "--sandbox",
+            "--net",
+            "local",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "btvm run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+}

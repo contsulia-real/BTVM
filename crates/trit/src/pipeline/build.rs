@@ -67,12 +67,12 @@ impl BuildClosure {
                 dirs.push(out_base.to_path_buf());
             }
             let closure = collect_dyna_closure(&self.seeds, &self.extra_needs, &dirs, &store_root)?;
-            let view_entries: Vec<StoredDyna> = closure
+            let store_entries: Vec<StoredDyna> = closure
                 .iter()
                 .filter(|s| s.path.starts_with(&store_root))
                 .cloned()
                 .collect();
-            for stored in &view_entries {
+            for stored in &store_entries {
                 let already = locked.iter().any(|p| {
                     p.store_key.as_deref() == Some(stored.store_key.as_str())
                         || (p.name == stored.meta.name
@@ -93,7 +93,17 @@ impl BuildClosure {
                     locked.push(locked_dyna_from_meta(&stored.meta, "store", needs));
                 }
             }
-            sync_project_view(&view_dir, &view_entries)?;
+            let view_entries: Vec<StoredDyna> = store_entries
+                .into_iter()
+                .filter(|s| !crate::official::is_official_package(&s.meta.name))
+                .collect();
+            if view_entries.is_empty() {
+                if view_dir.is_dir() {
+                    let _ = fs::remove_dir_all(&view_dir);
+                }
+            } else {
+                sync_project_view(&view_dir, &view_entries)?;
+            }
         }
         let lock = Lockfile {
             version: 1,

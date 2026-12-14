@@ -1,0 +1,256 @@
+use std.math
+use sys_gui
+
+pub val SPACE_XS: i27 = 4
+pub val SPACE_SM: i27 = 8
+pub val SPACE_MD: i27 = 16
+pub val SPACE_LG: i27 = 24
+pub val SPACE_XL: i27 = 32
+pub val SPACE_SECTION: i27 = 48
+pub val PAGE_MARGIN: i27 = 24
+pub val PAGE_MARGIN_MOBILE: i27 = 16
+
+pub val RADIUS_SM: i27 = 6
+pub val RADIUS_DEFAULT: i27 = 8
+pub val RADIUS_MD: i27 = 12
+pub val RADIUS_LG: i27 = 16
+pub val RADIUS_XL: i27 = 20
+pub val RADIUS_FULL: i27 = 9999
+
+pub val BREAKPOINT_MOBILE: i27 = 768
+pub val BREAKPOINT_DESKTOP: i27 = 1024
+pub val MIN_TOUCH_TARGET: i27 = 44
+
+pub struct Color {
+    pub val r: i27
+    pub val g: i27
+    pub val b: i27
+    pub val a: i27
+
+    pub func rgba(r: i27, g: i27, b: i27, a: i27) -> Color {
+        return Color {
+            r: math.clamp(r, 0, 255),
+            g: math.clamp(g, 0, 255),
+            b: math.clamp(b, 0, 255),
+            a: math.clamp(a, 0, 255),
+        }
+    }
+
+    pub func rgb(r: i27, g: i27, b: i27) -> Color {
+        return Color.rgba(r, g, b, 255)
+    }
+
+    pub func transparent() -> Color {
+        return Color { r: 0, g: 0, b: 0, a: 0 }
+    }
+
+    pub func with_alpha(self, alpha: i27) -> Color {
+        return Color {
+            r: self.r,
+            g: self.g,
+            b: self.b,
+            a: math.clamp(alpha, 0, 255),
+        }
+    }
+
+    pub func scale_alpha(self, factor_milli: i27) -> Color {
+        val na = (self.a * math.clamp(factor_milli, 0, 1000)) / 1000
+        return Color { r: self.r, g: self.g, b: self.b, a: math.clamp(na, 0, 255) }
+    }
+
+    pub func lerp(self, other: Color, t_milli: i27) -> Color {
+        val t = math.clamp(t_milli, 0, 1000)
+        val inv = 1000 - t
+        return Color {
+            r: (self.r * inv + other.r * t) / 1000,
+            g: (self.g * inv + other.g * t) / 1000,
+            b: (self.b * inv + other.b * t) / 1000,
+            a: (self.a * inv + other.a * t) / 1000,
+        }
+    }
+
+    pub func to_u32(self) -> i27 {
+        return ((self.r * 256 + self.g) * 256 + self.b) * 256 + self.a
+    }
+}
+
+pub struct Edges {
+    pub val top: i27
+    pub val right: i27
+    pub val bottom: i27
+    pub val left: i27
+
+    pub func zero() -> Edges {
+        return Edges { top: 0, right: 0, bottom: 0, left: 0 }
+    }
+
+    pub func all(v: i27) -> Edges {
+        return Edges { top: v, right: v, bottom: v, left: v }
+    }
+
+    pub func symmetric(vertical: i27, horizontal: i27) -> Edges {
+        return Edges { top: vertical, right: horizontal, bottom: vertical, left: horizontal }
+    }
+
+    pub func trbl(top: i27, right: i27, bottom: i27, left: i27) -> Edges {
+        return Edges { top: top, right: right, bottom: bottom, left: left }
+    }
+}
+
+pub struct Size {
+    pub val w: i27
+    pub val h: i27
+
+    pub func new(w: i27, h: i27) -> Size {
+        return Size { w: w, h: h }
+    }
+}
+
+pub struct Rect {
+    pub val x: i27
+    pub val y: i27
+    pub val w: i27
+    pub val h: i27
+
+    pub func zero() -> Rect {
+        return Rect { x: 0, y: 0, w: 0, h: 0 }
+    }
+
+    pub func new(x: i27, y: i27, w: i27, h: i27) -> Rect {
+        return Rect { x: x, y: y, w: w, h: h }
+    }
+
+    pub func contains(self, px: i27, py: i27) -> bool {
+        return px >= self.x and px < self.x + self.w and py >= self.y and py < self.y + self.h
+    }
+
+    pub func intersect(self, other: Rect) -> Rect {
+        val x0 = math.max(self.x, other.x)
+        val y0 = math.max(self.y, other.y)
+        val x1 = math.min(self.x + self.w, other.x + other.w)
+        val y1 = math.min(self.y + self.h, other.y + other.h)
+        return Rect {
+            x: x0,
+            y: y0,
+            w: math.max(0, x1 - x0),
+            h: math.max(0, y1 - y0),
+        }
+    }
+}
+
+pub enum Align {
+    Start
+    Center
+    End
+    Stretch
+}
+
+pub enum Justify {
+    Start
+    Center
+    End
+    SpaceBetween
+    SpaceAround
+}
+
+pub enum ThemeMode {
+    System
+    Light
+    Dark
+}
+
+pub enum BackdropMode {
+    None
+    Acrylic
+    Mica
+}
+
+pub enum AcrylicPreset {
+    None
+    Surface
+    ElevatedCard
+    FloatingOverlay
+}
+
+pub enum Elevation {
+    None
+    Low
+    Medium
+    High
+}
+
+pub enum TextStyle {
+    DisplayLg
+    DisplayLgMobile
+    HeadlineLg
+    HeadlineLgMobile
+    HeadlineMd
+    TitleLg
+    TitleMd
+    BodyLg
+    BodyMd
+    LabelLg
+    LabelMd
+    LabelSm
+    MonoMd
+    MonoSm
+}
+
+pub enum IconName {
+    None
+    Minimize
+    Maximize
+    Restore
+    Close
+    Search
+    Menu
+    ChevronDown
+    ChevronRight
+    ArrowLeft
+    ArrowRight
+    Plus
+    Minus
+    Edit
+    Trash
+    Copy
+    Settings
+    Refresh
+    Check
+    Info
+    Warning
+    ErrorCircle
+    SuccessCircle
+    Eye
+    EyeOff
+    MoreVertical
+}
+
+pub struct TypographySpec {
+    pub val size_px: i27
+    pub val line_height: i27
+    pub val style_code: i27
+}
+
+pub func typography_spec(style: TextStyle, mobile: bool) -> TypographySpec {
+    val effective = match style {
+        TextStyle.DisplayLg -> if mobile { TextStyle.DisplayLgMobile } else { TextStyle.DisplayLg }
+        TextStyle.HeadlineLg -> if mobile { TextStyle.HeadlineLgMobile } else { TextStyle.HeadlineLg }
+        _ -> style
+    }
+    return match effective {
+        TextStyle.DisplayLg -> TypographySpec { size_px: 32, line_height: 40, style_code: sys_gui.pack_text_style(1, 3, 0, -6) }
+        TextStyle.DisplayLgMobile -> TypographySpec { size_px: 26, line_height: 32, style_code: sys_gui.pack_text_style(1, 3, 0, -4) }
+        TextStyle.HeadlineLg -> TypographySpec { size_px: 22, line_height: 28, style_code: sys_gui.pack_text_style(1, 2, 0, -3) }
+        TextStyle.HeadlineLgMobile -> TypographySpec { size_px: 20, line_height: 26, style_code: sys_gui.pack_text_style(1, 2, 0, -2) }
+        TextStyle.HeadlineMd -> TypographySpec { size_px: 18, line_height: 24, style_code: sys_gui.pack_text_style(1, 2, 0, -2) }
+        TextStyle.TitleLg -> TypographySpec { size_px: 15, line_height: 20, style_code: sys_gui.pack_text_style(1, 2, 0, 0) }
+        TextStyle.TitleMd -> TypographySpec { size_px: 14, line_height: 20, style_code: sys_gui.pack_text_style(0, 2, 0, 0) }
+        TextStyle.BodyLg -> TypographySpec { size_px: 14, line_height: 20, style_code: sys_gui.pack_text_style(0, 0, 0, 0) }
+        TextStyle.BodyMd -> TypographySpec { size_px: 13, line_height: 18, style_code: sys_gui.pack_text_style(0, 0, 0, 0) }
+        TextStyle.LabelLg -> TypographySpec { size_px: 13, line_height: 18, style_code: sys_gui.pack_text_style(0, 2, 0, 2) }
+        TextStyle.LabelMd -> TypographySpec { size_px: 12, line_height: 16, style_code: sys_gui.pack_text_style(0, 1, 0, 2) }
+        TextStyle.LabelSm -> TypographySpec { size_px: 11, line_height: 14, style_code: sys_gui.pack_text_style(0, 1, 0, 4) }
+        TextStyle.MonoMd -> TypographySpec { size_px: 12, line_height: 16, style_code: sys_gui.pack_text_style(2, 1, 8, 0) }
+        TextStyle.MonoSm -> TypographySpec { size_px: 11, line_height: 14, style_code: sys_gui.pack_text_style(2, 1, 8, 0) }
+    }
+}

@@ -1,0 +1,239 @@
+use tokens.{IconName, RADIUS_DEFAULT, RADIUS_FULL, RADIUS_SM, SPACE_SM}
+use widget.{Widget, WidgetKind, WidgetNode}
+
+// InputField variants: 0=text, 1=error, 2=with_icon, 3=search
+pub struct InputField {
+    dummy: i27
+    pub func text(value: string, placeholder: string, action_id: string) -> Widget {
+        var n = WidgetNode.default_with_kind(WidgetKind.InputField)
+        n.variant = 0
+        n.value_str = "${value}"
+        n.placeholder = "${placeholder}"
+        n.action_id = "${action_id}"
+        n.radius = RADIUS_DEFAULT
+        n.fill_w = true
+        return Widget.from_node(move n)
+    }
+
+    pub func error(value: string, placeholder: string, err_hint: string, action_id: string) -> Widget {
+        var n = WidgetNode.default_with_kind(WidgetKind.InputField)
+        n.variant = 1
+        n.value_str = "${value}"
+        n.placeholder = "${placeholder}"
+        n.label = "${err_hint}"
+        n.action_id = "${action_id}"
+        n.radius = RADIUS_DEFAULT
+        n.fill_w = true
+        return Widget.from_node(move n)
+    }
+
+    pub func with_icon(icon: IconName, value: string, placeholder: string, action_id: string) -> Widget {
+        var n = WidgetNode.default_with_kind(WidgetKind.InputField)
+        n.variant = 2
+        n.icon = icon
+        n.value_str = "${value}"
+        n.placeholder = "${placeholder}"
+        n.action_id = "${action_id}"
+        n.radius = RADIUS_DEFAULT
+        n.fill_w = true
+        return Widget.from_node(move n)
+    }
+
+    pub func search(value: string, placeholder: string, action_id: string) -> Widget {
+        var n = WidgetNode.default_with_kind(WidgetKind.InputField)
+        n.variant = 3
+        n.icon = IconName.Search
+        n.value_str = "${value}"
+        n.placeholder = "${placeholder}"
+        n.action_id = "${action_id}"
+        n.radius = RADIUS_FULL
+        n.fill_w = true
+        return Widget.from_node(move n)
+    }
+}
+
+pub struct Checkbox {
+    dummy: i27
+    pub func standard(label: string, checked: bool, action_id: string) -> Widget {
+        var n = WidgetNode.default_with_kind(WidgetKind.Checkbox)
+        n.label = "${label}"
+        n.checked = checked
+        n.action_id = "${action_id}"
+        n.radius = RADIUS_SM
+        return Widget.from_node(move n)
+    }
+
+    pub func indeterminate(label: string, action_id: string) -> Widget {
+        var n = WidgetNode.default_with_kind(WidgetKind.Checkbox)
+        n.label = "${label}"
+        n.indeterminate = true
+        n.action_id = "${action_id}"
+        n.radius = RADIUS_SM
+        return Widget.from_node(move n)
+    }
+
+    pub func group() -> Widget {
+        var n = WidgetNode.default_with_kind(WidgetKind.Column)
+        n.gap = SPACE_SM
+        return Widget.from_node(move n)
+    }
+}
+
+// Radio variants: 0=standard(column), 1=horizontal(row), 2=card_group
+pub struct Radio {
+    dummy: i27
+    pub func standard(selected: string, action_id: string) -> Widget {
+        var n = WidgetNode.default_with_kind(WidgetKind.Radio)
+        n.variant = 0
+        n.value_str = "${selected}"
+        n.action_id = "${action_id}"
+        n.gap = SPACE_SM
+        return Widget.from_node(move n)
+    }
+
+    pub func horizontal(selected: string, action_id: string) -> Widget {
+        var n = WidgetNode.default_with_kind(WidgetKind.Radio)
+        n.variant = 1
+        n.value_str = "${selected}"
+        n.action_id = "${action_id}"
+        n.gap = SPACE_SM
+        return Widget.from_node(move n)
+    }
+
+    pub func card_group(selected: string, action_id: string) -> Widget {
+        var n = WidgetNode.default_with_kind(WidgetKind.Radio)
+        n.variant = 2
+        n.value_str = "${selected}"
+        n.action_id = "${action_id}"
+        n.gap = SPACE_SM
+        return Widget.from_node(move n)
+    }
+
+    pub func option(value: string, label: string) -> Widget {
+        var n = WidgetNode.default_with_kind(WidgetKind.RadioOption)
+        n.value_str = "${value}"
+        n.label = "${label}"
+        n.radius = RADIUS_FULL
+        return Widget.from_node(move n)
+    }
+
+    pub func card_option(value: string, label: string, desc: string) -> Widget {
+        var n = WidgetNode.default_with_kind(WidgetKind.RadioOption)
+        n.value_str = "${value}"
+        n.label = "${label}"
+        n.secondary_text = "${desc}"
+        n.radius = RADIUS_DEFAULT
+        return Widget.from_node(move n)
+    }
+}
+
+// Toggle variants: 0=standard, 1=with_label, 2=with_description
+pub struct Toggle {
+    dummy: i27
+    pub func standard(on: bool, action_id: string) -> Widget {
+        var n = WidgetNode.default_with_kind(WidgetKind.Toggle)
+        n.variant = 0
+        n.checked = on
+        n.action_id = "${action_id}"
+        n.radius = RADIUS_FULL
+        return Widget.from_node(move n)
+    }
+
+    pub func with_label(label: string, on: bool, action_id: string) -> Widget {
+        var n = WidgetNode.default_with_kind(WidgetKind.Toggle)
+        n.variant = 1
+        n.label = "${label}"
+        n.checked = on
+        n.action_id = "${action_id}"
+        n.radius = RADIUS_FULL
+        return Widget.from_node(move n)
+    }
+
+    pub func with_description(label: string, desc: string, on: bool, action_id: string) -> Widget {
+        var n = WidgetNode.default_with_kind(WidgetKind.Toggle)
+        n.variant = 2
+        n.label = "${label}"
+        n.secondary_text = "${desc}"
+        n.checked = on
+        n.action_id = "${action_id}"
+        n.radius = RADIUS_FULL
+        return Widget.from_node(move n)
+    }
+}
+
+// Slider variants: 0=continuous, 1=discrete, 2=range
+pub struct Slider {
+    dummy: i27
+    pub func continuous(value_milli: i27, min_milli: i27, max_milli: i27, action_id: string) -> Widget {
+        var n = WidgetNode.default_with_kind(WidgetKind.Slider)
+        n.variant = 0
+        n.value_milli = value_milli
+        n.min_milli = min_milli
+        n.max_milli = max_milli
+        n.action_id = "${action_id}"
+        n.radius = RADIUS_FULL
+        n.fill_w = true
+        return Widget.from_node(move n)
+    }
+
+    pub func discrete(
+        value_milli: i27,
+        min_milli: i27,
+        max_milli: i27,
+        step_milli: i27,
+        action_id: string,
+    ) -> Widget {
+        var n = WidgetNode.default_with_kind(WidgetKind.Slider)
+        n.variant = 1
+        n.value_milli = value_milli
+        n.min_milli = min_milli
+        n.max_milli = max_milli
+        n.step_milli = if step_milli > 0 { step_milli } else { 100 }
+        n.action_id = "${action_id}"
+        n.radius = RADIUS_FULL
+        n.fill_w = true
+        return Widget.from_node(move n)
+    }
+
+    pub func range(
+        start_milli: i27,
+        end_milli: i27,
+        min_milli: i27,
+        max_milli: i27,
+        action_id: string,
+    ) -> Widget {
+        var n = WidgetNode.default_with_kind(WidgetKind.Slider)
+        n.variant = 2
+        n.value_milli = start_milli
+        n.value2_milli = end_milli
+        n.min_milli = min_milli
+        n.max_milli = max_milli
+        n.is_range = true
+        n.action_id = "${action_id}"
+        n.radius = RADIUS_FULL
+        n.fill_w = true
+        return Widget.from_node(move n)
+    }
+}
+
+// Scrollbar variants: 0=in_container, 1=outer_viewport
+pub struct Scrollbar {
+    dummy: i27
+    pub func in_container(move content: Widget) -> Widget {
+        var n = WidgetNode.default_with_kind(WidgetKind.Scrollbar)
+        n.variant = 0
+        n.radius = RADIUS_FULL
+        n.fill_w = true
+        n.fill_h = true
+        return Widget.from_node(move n).child(move content)
+    }
+
+    pub func outer_viewport(move content: Widget) -> Widget {
+        var n = WidgetNode.default_with_kind(WidgetKind.Scrollbar)
+        n.variant = 1
+        n.radius = RADIUS_FULL
+        n.fill_w = true
+        n.fill_h = true
+        return Widget.from_node(move n).child(move content)
+    }
+}

@@ -1,8 +1,18 @@
+use std::sync::mpsc;
+
 use crate::gui::{
-    CursorKind, DrawCmd, GuiEvent, GuiEventKind, TextMetrics, TextureUpload, WindowConfig,
+    BackdropMode, CursorKind, DrawCmd, GuiEvent, GuiEventKind, ResizeDir, TextMetrics,
+    TextureUpload, WindowConfig,
 };
 use crate::host::{IoOpOutcome, SysError};
 use crate::perm::{PermissionGrant, PermissionRequest};
+
+/// Deferred `GuiWindow` elevation prompt state attached to an already-rendered window.
+pub struct PendingWindowAuth {
+    pub win_id: i64,
+    pub deferred_fullscreen: bool,
+    pub decision_rx: Option<mpsc::Receiver<btvm_gui::TrustedPromptDecision>>,
+}
 
 /// Bridge between `StdHost` (VM worker thread) and `btvm-gui` (OS main-thread event loop).
 pub struct GuiBridge {
@@ -23,32 +33,20 @@ impl GuiBridge {
     }
 
     pub fn request_trusted_permission(&self, req: &PermissionRequest<'_>) -> PermissionGrant {
-        let payload = btvm_gui::TrustedPromptRequest {
-            pkg_name: req.pkg_name.map(str::to_string),
-            pkg_version: req.pkg_version.map(str::to_string),
-            content_hash_short: req.content_hash_short.map(str::to_string),
-            display_scope: req.display_scope(),
-        };
-        match self.handle.request_trusted_prompt(payload) {
-            btvm_gui::TrustedPromptDecision::Always => PermissionGrant::Always,
-            btvm_gui::TrustedPromptDecision::WhileInUse => PermissionGrant::WhileInUse,
-            btvm_gui::TrustedPromptDecision::Once => PermissionGrant::Once,
-            btvm_gui::TrustedPromptDecision::Deny => PermissionGrant::Deny,
-        }
+        let payload = convert_prompt_request(req);
+        map_decision(self.handle.request_trusted_prompt(payload))
+    }
+
+    pub fn start_trusted_permission(
+        &self,
+        req: &PermissionRequest<'_>,
+    ) -> mpsc::Receiver<btvm_gui::TrustedPromptDecision> {
+        let payload = convert_prompt_request(req);
+        self.handle.start_trusted_prompt(payload)
     }
 
     pub fn open_window(&self, cfg: &WindowConfig) -> Result<i64, SysError> {
-        let spec = btvm_gui::WindowSpec {
-            title: cfg.title.clone(),
-            width: cfg.width,
-            height: cfg.height,
-            flags: btvm_gui::WindowFlags {
-                resizable: cfg.flags.resizable,
-                vsync: cfg.flags.vsync,
-                fullscreen: cfg.flags.fullscreen,
-                borderless: cfg.flags.borderless,
-            },
-        };
+        let spec = convert_window_config(cfg);
         self.handle.open_window(spec).map_err(map_gui_err)
     }
 
@@ -142,6 +140,18 @@ impl GuiBridge {
             CursorKind::Text => btvm_gui::CursorStyle::Text,
             CursorKind::Crosshair => btvm_gui::CursorStyle::Crosshair,
             CursorKind::NotAllowed => btvm_gui::CursorStyle::NotAllowed,
+            CursorKind::Move => btvm_gui::CursorStyle::Move,
+            CursorKind::Grab => btvm_gui::CursorStyle::Grab,
+            CursorKind::Grabbing => btvm_gui::CursorStyle::Grabbing,
+            CursorKind::ResizeN => btvm_gui::CursorStyle::ResizeN,
+            CursorKind::ResizeS => btvm_gui::CursorStyle::ResizeS,
+            CursorKind::ResizeE => btvm_gui::CursorStyle::ResizeE,
+            CursorKind::ResizeW => btvm_gui::CursorStyle::ResizeW,
+            CursorKind::ResizeNE => btvm_gui::CursorStyle::ResizeNE,
+            CursorKind::ResizeNW => btvm_gui::CursorStyle::ResizeNW,
+            CursorKind::ResizeSE => btvm_gui::CursorStyle::ResizeSE,
+            CursorKind::ResizeSW => btvm_gui::CursorStyle::ResizeSW,
+            CursorKind::Wait => btvm_gui::CursorStyle::Wait,
         };
         self.handle.set_cursor(win_id, style).map_err(map_gui_err)
     }
@@ -160,6 +170,108 @@ impl GuiBridge {
         self.handle
             .clipboard_set(win_id, text.to_string())
             .map_err(map_gui_err)
+    }
+
+    pub fn drag_window(&self, win_id: i64) -> Result<(), SysError> {
+        self.handle.drag_window(win_id).map_err(map_gui_err)
+    }
+
+    pub fn drag_resize(&self, win_id: i64, dir: ResizeDir) -> Result<(), SysError> {
+        let mapped = match dir {
+            ResizeDir::North => btvm_gui::ResizeDirection::North,
+            ResizeDir::South => btvm_gui::ResizeDirection::South,
+            ResizeDir::East => btvm_gui::ResizeDirection::East,
+            ResizeDir::West => btvm_gui::ResizeDirection::West,
+            ResizeDir::NorthEast => btvm_gui::ResizeDirection::NorthEast,
+            ResizeDir::NorthWest => btvm_gui::ResizeDirection::NorthWest,
+            ResizeDir::SouthEast => btvm_gui::ResizeDirection::SouthEast,
+            ResizeDir::SouthWest => btvm_gui::ResizeDirection::SouthWest,
+        };
+        self.handle.drag_resize(win_id, mapped).map_err(map_gui_err)
+    }
+
+    pub fn set_minimized(&self, win_id: i64, enable: bool) -> Result<(), SysError> {
+        self.handle
+            .set_minimized(win_id, enable)
+            .map_err(map_gui_err)
+    }
+
+    pub fn set_maximized(&self, win_id: i64, enable: bool) -> Result<(), SysError> {
+        self.handle
+            .set_maximized(win_id, enable)
+            .map_err(map_gui_err)
+    }
+
+    pub fn get_window_state(&self, win_id: i64) -> Result<i64, SysError> {
+        self.handle.get_window_state(win_id).map_err(map_gui_err)
+    }
+
+    pub fn set_min_size(&self, win_id: i64, min_w: u32, min_h: u32) -> Result<(), SysError> {
+        self.handle
+            .set_min_size(win_id, min_w, min_h)
+            .map_err(map_gui_err)
+    }
+
+    pub fn set_max_size(&self, win_id: i64, max_w: u32, max_h: u32) -> Result<(), SysError> {
+        self.handle
+            .set_max_size(win_id, max_w, max_h)
+            .map_err(map_gui_err)
+    }
+
+    pub fn set_backdrop(
+        &self,
+        win_id: i64,
+        mode: BackdropMode,
+        corner_radius: u32,
+    ) -> Result<(), SysError> {
+        let mapped = match mode {
+            BackdropMode::None => btvm_gui::BackdropMode::None,
+            BackdropMode::Acrylic => btvm_gui::BackdropMode::Acrylic,
+            BackdropMode::Mica => btvm_gui::BackdropMode::Mica,
+        };
+        self.handle
+            .set_backdrop(win_id, mapped, corner_radius)
+            .map_err(map_gui_err)
+    }
+
+    pub fn set_ime_cursor(&self, win_id: i64, x: i64, y: i64) -> Result<(), SysError> {
+        self.handle
+            .set_ime_cursor(win_id, x, y)
+            .map_err(map_gui_err)
+    }
+}
+
+fn convert_prompt_request(req: &PermissionRequest<'_>) -> btvm_gui::TrustedPromptRequest {
+    btvm_gui::TrustedPromptRequest {
+        pkg_name: req.pkg_name.map(str::to_string),
+        pkg_version: req.pkg_version.map(str::to_string),
+        content_hash_short: req.content_hash_short.map(str::to_string),
+        display_scope: req.display_scope(),
+    }
+}
+
+fn convert_window_config(cfg: &WindowConfig) -> btvm_gui::WindowSpec {
+    btvm_gui::WindowSpec {
+        title: cfg.title.clone(),
+        width: cfg.width,
+        height: cfg.height,
+        flags: btvm_gui::WindowFlags {
+            resizable: cfg.flags.resizable,
+            vsync: cfg.flags.vsync,
+            fullscreen: cfg.flags.fullscreen,
+            borderless: true,
+            transparent: cfg.flags.transparent,
+            backdrop_acrylic: cfg.flags.backdrop_acrylic,
+        },
+    }
+}
+
+pub fn map_decision(decision: btvm_gui::TrustedPromptDecision) -> PermissionGrant {
+    match decision {
+        btvm_gui::TrustedPromptDecision::Always => PermissionGrant::Always,
+        btvm_gui::TrustedPromptDecision::WhileInUse => PermissionGrant::WhileInUse,
+        btvm_gui::TrustedPromptDecision::Once => PermissionGrant::Once,
+        btvm_gui::TrustedPromptDecision::Deny => PermissionGrant::Deny,
     }
 }
 
@@ -181,6 +293,9 @@ fn convert_event(ev: btvm_gui::GuiEvent) -> GuiEvent {
         btvm_gui::GuiEventKind::Scroll => GuiEventKind::Scroll,
         btvm_gui::GuiEventKind::Key => GuiEventKind::Key,
         btvm_gui::GuiEventKind::TextInput => GuiEventKind::TextInput,
+        btvm_gui::GuiEventKind::CursorLeft => GuiEventKind::CursorLeft,
+        btvm_gui::GuiEventKind::WindowStateChanged => GuiEventKind::WindowStateChanged,
+        btvm_gui::GuiEventKind::ImeStatus => GuiEventKind::ImeStatus,
     };
     GuiEvent {
         kind,
@@ -276,6 +391,89 @@ fn convert_cmd(cmd: DrawCmd) -> btvm_gui::DrawCmd {
             src_y,
             src_w,
             src_h,
+        },
+        DrawCmd::BoxShadow {
+            x,
+            y,
+            w,
+            h,
+            rgba,
+            radius,
+            blur_px,
+            spread_px,
+            offset_y,
+        } => btvm_gui::DrawCmd::BoxShadow {
+            x,
+            y,
+            w,
+            h,
+            rgba,
+            radius,
+            blur_px,
+            spread_px,
+            offset_y,
+        },
+        DrawCmd::BackdropBlurRect {
+            x,
+            y,
+            w,
+            h,
+            radius,
+            blur_px,
+            saturate_milli,
+            tint_rgba,
+            border_rgba,
+        } => btvm_gui::DrawCmd::BackdropBlurRect {
+            x,
+            y,
+            w,
+            h,
+            radius,
+            blur_px,
+            saturate_milli,
+            tint_rgba,
+            border_rgba,
+        },
+        DrawCmd::FillLinearGradient {
+            x,
+            y,
+            w,
+            h,
+            rgba_start,
+            rgba_end,
+            angle_deg_milli,
+            radius,
+        } => btvm_gui::DrawCmd::FillLinearGradient {
+            x,
+            y,
+            w,
+            h,
+            rgba_start,
+            rgba_end,
+            angle_deg_milli,
+            radius,
+        },
+        DrawCmd::PushRoundedClip { x, y, w, h, radius } => {
+            btvm_gui::DrawCmd::PushRoundedClip { x, y, w, h, radius }
+        }
+        DrawCmd::Arc {
+            cx,
+            cy,
+            radius,
+            start_deg_milli,
+            sweep_deg_milli,
+            rgba,
+            thickness,
+            cap_round,
+        } => btvm_gui::DrawCmd::Arc {
+            cx,
+            cy,
+            radius,
+            start_deg_milli,
+            sweep_deg_milli,
+            rgba,
+            thickness,
+            cap_round,
         },
     }
 }

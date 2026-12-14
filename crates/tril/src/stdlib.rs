@@ -34,7 +34,7 @@ pub fn std_tlib_cache_filename() -> String {
     format!("std-{}.tlib", &fp[..16])
 }
 
-/// Compiles all 17 built-in `std.*` modules into a single precompiled `TlibArchive`.
+/// Compiles all 19 built-in `std.*` modules into a single precompiled `TlibArchive`.
 pub fn build_std_tlib() -> Result<TlibArchive, CompileError> {
     let graph = load_std_bundle_graph()?;
     let meta = PackageMeta::new("std", SemVer::ZERO_ONE_ZERO, ContentHash::ZERO);

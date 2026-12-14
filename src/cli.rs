@@ -8,16 +8,19 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::backend::{BackendConfig, BackendPolicy};
-use crate::host::{MountedDir, MountedDynaDir, StdHost};
+use crate::host::StdHost;
 use crate::tef::TefProgram;
 use crate::vm::{ScheduleMode, Vm};
 
 pub mod debug;
+mod mount;
 mod perm;
 mod report;
 mod symbols;
 #[cfg(test)]
 mod tests;
+
+use mount::mount_host_dirs;
 
 use report::{write_diagnostics, write_memory_view, write_profile, write_trace};
 use symbols::SymbolMap;
@@ -27,8 +30,9 @@ const DEFAULT_TRACE_LIMIT: usize = 200;
 
 const HELP: &str = "\
 Usage:
-  btvm run <input.tef> [--schedule <round-robin|parallel>] [--backend <auto|interp|simd|jit|gpu>] [--no-simd] [--no-jit] [--no-gpu] [--no-gui] [--sandbox] [--non-interactive] [--profile] [--symbols <file.map>] [--trace] [--trace-limit <N>] [--max-steps <N>] [--dir <path>]... [--ro-dir <path>]... [--dyna-dir <path>]... [--store <path>]... [--no-local-dyna] [--memory <address>:<length>]... [-- <prog_args>...]
-  btvm debug <input.tef> [--symbols <file.map> | --map <file.map>] [--cmd <command>]... [--sandbox] [--non-interactive] [--max-steps <N>] [--dir <path>]... [--ro-dir <path>]... [--dyna-dir <path>]... [--store <path>]... [--no-local-dyna] [-- <prog_args>...]
+  btvm <input.tef> [run options...]
+  btvm run <input.tef> [--schedule <round-robin|parallel>] [--backend <auto|interp|simd|jit|gpu>] [--no-simd] [--no-jit] [--no-gpu] [--no-gui] [--sandbox] [--non-interactive] [--net <rule>]... [--profile] [--symbols <file.map>] [--trace] [--trace-limit <N>] [--max-steps <N>] [--dir <path>]... [--ro-dir <path>]... [--dyna-dir <path>]... [--store <path>]... [--no-local-dyna] [--memory <address>:<length>]... [-- <prog_args>...]
+  btvm debug <input.tef> [--symbols <file.map> | --map <file.map>] [--cmd <command>]... [--sandbox] [--non-interactive] [--net <rule>]... [--max-steps <N>] [--dir <path>]... [--ro-dir <path>]... [--dyna-dir <path>]... [--store <path>]... [--no-local-dyna] [-- <prog_args>...]
   btvm perm <list | revoke <pkg_or_hash> [perm] | clear>
   btvm --help | -h
   btvm --version | -V
@@ -54,6 +58,7 @@ struct Options {
     no_gui: bool,
     sandbox: bool,
     non_interactive: bool,
+    net_rules: Vec<String>,
     profile: bool,
     symbols: Option<PathBuf>,
     trace_limit: Option<usize>,
@@ -116,6 +121,7 @@ impl Command {
         let mut no_gui = false;
         let mut sandbox = false;
         let mut non_interactive = false;
+        let mut net_rules = Vec::new();
         let mut profile = false;
         let mut symbols = None;
         let mut trace_enabled = false;
@@ -202,6 +208,20 @@ impl Command {
                 Some("--no-gui") => no_gui = true,
                 Some("--sandbox") => sandbox = true,
                 Some("--non-interactive") => non_interactive = true,
+                Some("--net") => {
+                    let raw = args
+                        .next()
+                        .filter(|p| !looks_like_option(p))
+                        .ok_or("--net requires a permission rule")?
+                        .into_string()
+                        .map_err(|_| "--net rule must be valid UTF-8".to_string())?;
+                    let normalized = if raw.starts_with("net:") {
+                        raw
+                    } else {
+                        format!("net:{raw}")
+                    };
+                    net_rules.push(normalized);
+                }
                 Some("--profile") => profile = true,
                 Some("--symbols" | "--map") => {
                     if symbols.is_some() {
@@ -262,6 +282,7 @@ impl Command {
         if no_gpu {
             backend_config.enable_gpu = false;
         }
+        let _ = crate::perm::PermissionManifest::new(net_rules.clone())?;
         Ok(Options {
             input,
             memory,
@@ -270,6 +291,7 @@ impl Command {
             no_gui,
             sandbox,
             non_interactive,
+            net_rules,
             profile,
             symbols,
             trace_limit,
@@ -299,6 +321,7 @@ impl Command {
             no_gui,
             sandbox,
             non_interactive,
+            net_rules,
             profile,
             symbols,
             trace_limit,
@@ -324,12 +347,14 @@ impl Command {
         let program = TefProgram::from_bytes(&read_file(&input)?)?;
 
         let interactive = live_stdio && !non_interactive && io::stdin().is_terminal();
+        let net_manifest = crate::perm::PermissionManifest::new(net_rules)?;
 
         match self {
             Self::Run => {
                 #[cfg(feature = "gui")]
                 if live_stdio && !no_gui && program.permissions.has_gui() {
                     let gui_interactive = !non_interactive && !sandbox;
+                    let net_manifest_gui = net_manifest.clone();
                     let code = btvm_gui::run_gui_main_thread(move |gui_handle| {
                         let mut stdout = io::stdout();
                         let mut stderr = io::stderr();
@@ -347,6 +372,7 @@ impl Command {
                                 .with_default_permission_store()
                                 .with_sandbox_only(sandbox)
                                 .with_interactive(gui_interactive)
+                                .with_cli_net_permissions(net_manifest_gui)
                                 .with_gui(crate::host::GuiBridge::new(gui_handle));
                             let _ = host.set_manifest_fs_root(Path::new("."));
                             run_vm_session(
@@ -395,7 +421,8 @@ impl Command {
                 .with_dyna_stores(mounted_stores)
                 .with_default_permission_store()
                 .with_sandbox_only(sandbox)
-                .with_interactive(interactive);
+                .with_interactive(interactive)
+                .with_cli_net_permissions(net_manifest);
                 let _ = host.set_manifest_fs_root(Path::new("."));
                 run_vm_session(
                     &program,
@@ -429,7 +456,8 @@ impl Command {
                 .with_dyna_stores(mounted_stores)
                 .with_default_permission_store()
                 .with_sandbox_only(sandbox)
-                .with_interactive(interactive);
+                .with_interactive(interactive)
+                .with_cli_net_permissions(net_manifest);
                 let _ = host.set_manifest_fs_root(Path::new("."));
                 let mut vm = Vm::load_with_host(&program, Box::new(host))?;
                 vm.set_schedule_mode(ScheduleMode::RoundRobin);
@@ -468,8 +496,6 @@ impl Command {
         }
     }
 }
-
-type MountedHostDirs = (Vec<MountedDir>, Vec<MountedDynaDir>, Vec<MountedDynaDir>);
 
 #[allow(clippy::too_many_arguments)]
 fn run_vm_session(
@@ -548,53 +574,18 @@ fn run_vm_session(
     ))
 }
 
-fn mount_host_dirs(
-    input: &Path,
-    dirs: Vec<(PathBuf, bool)>,
-    dyna_dirs: Vec<PathBuf>,
-    dyna_stores: Vec<PathBuf>,
-    no_local_dyna: bool,
-) -> Result<MountedHostDirs, Box<dyn Error>> {
-    let mut mounted = Vec::with_capacity(dirs.len());
-    for (path, read_only) in dirs {
-        let dir = MountedDir::open(&path, read_only)
-            .map_err(|e| file_error("open directory", &path, e))?;
-        mounted.push(dir);
-    }
-    let mut mounted_dyna = Vec::with_capacity(dyna_dirs.len() + 1);
-    for path in dyna_dirs {
-        let dir =
-            MountedDynaDir::open(&path).map_err(|e| file_error("open dyna directory", &path, e))?;
-        mounted_dyna.push(dir);
-    }
-    let mut mounted_stores = Vec::with_capacity(dyna_stores.len() + 1);
-    for path in dyna_stores {
-        let dir = MountedDynaDir::open(&path)
-            .map_err(|e| file_error("open store directory", &path, e))?;
-        mounted_stores.push(dir);
-    }
-    if !no_local_dyna {
-        let parent = input
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        if parent.is_dir()
-            && let Ok(local_dir) = MountedDynaDir::open(parent)
-        {
-            mounted_dyna.push(local_dir);
-        }
-        let local_store = parent.join("dyna");
-        if local_store.is_dir()
-            && let Ok(store_dir) = MountedDynaDir::open(&local_store)
-        {
-            mounted_stores.push(store_dir);
-        }
-    }
-    Ok((mounted, mounted_dyna, mounted_stores))
-}
-
 fn looks_like_option(arg: &OsStr) -> bool {
     arg.as_encoded_bytes().starts_with(b"-")
+}
+
+fn is_direct_run_target(arg: &OsStr) -> bool {
+    if looks_like_option(arg) {
+        return false;
+    }
+    let path = Path::new(arg);
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("tef"))
+        || path.is_file()
 }
 
 fn parse_range(arg: &OsStr) -> Result<(i128, usize), String> {
@@ -610,7 +601,7 @@ fn parse_range(arg: &OsStr) -> Result<(i128, usize), String> {
     Ok((address, length))
 }
 
-fn file_error(action: &str, path: &Path, error: io::Error) -> String {
+pub(super) fn file_error(action: &str, path: &Path, error: io::Error) -> String {
     format!("could not {action} '{}': {error}", path.display())
 }
 
@@ -640,8 +631,15 @@ where
         }
         return perm::parse_perm_args(rest).map(CliAction::Perm);
     }
-    let command = Command::parse(&first)?;
-    let rest: Vec<_> = args.collect();
+    let (command, rest) = match Command::parse(&first) {
+        Ok(cmd) => (cmd, args.collect::<Vec<_>>()),
+        Err(_) if is_direct_run_target(&first) => {
+            let mut direct_args = vec![first];
+            direct_args.extend(args);
+            (Command::Run, direct_args)
+        }
+        Err(err) => return Err(err),
+    };
     let check_until = rest
         .iter()
         .position(|arg| arg == "--")

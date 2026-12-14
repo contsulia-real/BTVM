@@ -612,4 +612,23 @@ fn perm_subcommand_list_revoke_clear_and_sandbox_flag() {
         image.as_os_str(),
     ]);
     assert_eq!(status, 0, "{err}");
+
+    // Direct standalone `.tef` invocation (`btvm <input.tef>`) works without `run`.
+    let direct_tef = dir.0.join("direct.tef");
+    let direct_bytes = tril::compile_to_tef_bytes(
+        "use std.io.println\nfunc main() -> i27 {\n    println(\"direct-ok\")\n    return 0\n}\n",
+    )
+    .unwrap();
+    fs::write(&direct_tef, direct_bytes).unwrap();
+    let (status, out, err) = invoke([direct_tef.as_os_str()]);
+    assert_eq!(status, 0, "{err}");
+    assert_eq!(out, "direct-ok\n");
+    let (status, out, err) = invoke([direct_tef.as_os_str(), "--help".as_ref()]);
+    assert_eq!(status, 0, "{err}");
+    assert!(out.contains("btvm <input.tef>"));
+
+    let missing_tef = dir.0.join("does_not_exist.tef");
+    let (status, _, err) = invoke([missing_tef.as_os_str()]);
+    assert_eq!(status, 1);
+    assert!(err.contains("could not read"), "{err}");
 }

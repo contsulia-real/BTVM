@@ -337,6 +337,125 @@ impl PermissionEnforcer {
         self.session_grants.clear();
     }
 
+    /// Checks Stages 1-2 without prompting: returns `Ok(true)` only when interactive UI prompt is required.
+    pub fn needs_interactive_prompt<S: PermissionStore + ?Sized>(
+        &self,
+        kind: PermissionKind,
+        target: &str,
+        store: Option<&S>,
+    ) -> Result<bool, SysError> {
+        if self.sandbox_only {
+            return Err(SysError::Eacces);
+        }
+        let Some(identity) = self.identity.as_ref() else {
+            return Err(SysError::Eacces);
+        };
+        if !identity.permissions.allows(kind, target) {
+            return Err(SysError::Eacces);
+        }
+        let canonical_key = kind.canonical_key(target);
+        if let Some(grant) = self.session_grants.get(&canonical_key).copied() {
+            return match grant {
+                PermissionGrant::Always | PermissionGrant::Once | PermissionGrant::WhileInUse => {
+                    Ok(false)
+                }
+                PermissionGrant::Deny => Err(SysError::Eacces),
+            };
+        }
+        if let (Some(store_ref), Some((pkg_name, _, hash_hex))) =
+            (store, identity.persistent_identity())
+            && let Ok(Some(_)) = store_ref.lookup(pkg_name, &hash_hex, &canonical_key)
+        {
+            return Ok(false);
+        }
+        if !self.interactive {
+            return Err(SysError::Eacces);
+        }
+        Ok(true)
+    }
+
+    pub fn with_request<F, R>(&self, kind: PermissionKind, target: &str, f: F) -> Option<R>
+    where
+        F: FnOnce(&PermissionRequest<'_>) -> R,
+    {
+        let identity = self.identity.as_ref()?;
+        let pkg_name = identity.meta.as_ref().map(|m| m.name.as_str());
+        let pkg_version = identity.meta.as_ref().map(|m| m.version.to_string());
+        let hash_hex = (!identity.actual_hash.is_zero()).then(|| identity.actual_hash.to_hex());
+        let hash_short =
+            (!identity.actual_hash.is_zero()).then(|| identity.actual_hash.short_hex());
+        let req = PermissionRequest {
+            pkg_name,
+            pkg_version: pkg_version.as_deref(),
+            content_hash_short: hash_short.as_deref(),
+            content_hash_hex: hash_hex.as_deref(),
+            kind,
+            target,
+        };
+        Some(f(&req))
+    }
+
+    pub fn apply_decision<S: PermissionStore + ?Sized>(
+        &mut self,
+        kind: PermissionKind,
+        target: &str,
+        decision: PermissionGrant,
+        in_use: bool,
+        store: Option<&mut S>,
+    ) -> Result<(), SysError> {
+        let Some(identity) = self.identity.as_ref() else {
+            return Err(SysError::Eacces);
+        };
+        if !identity.permissions.allows(kind, target) {
+            return Err(SysError::Eacces);
+        }
+        let canonical_key = kind.canonical_key(target);
+        match decision {
+            PermissionGrant::Always => {
+                self.session_grants
+                    .insert(canonical_key.clone(), PermissionGrant::Always);
+                if let (Some(store_mut), Some((name, ver, hex))) =
+                    (store, identity.persistent_identity())
+                {
+                    let _ = store_mut.record(PersistentGrantEntry {
+                        pkg_name: name.to_string(),
+                        pkg_version: ver,
+                        content_hash_hex: hex,
+                        permission: canonical_key,
+                        grant: PersistentGrant::Always,
+                    });
+                }
+                Ok(())
+            }
+            PermissionGrant::WhileInUse => {
+                self.session_grants
+                    .insert(canonical_key.clone(), PermissionGrant::WhileInUse);
+                if let (Some(store_mut), Some((name, ver, hex))) =
+                    (store, identity.persistent_identity())
+                {
+                    let _ = store_mut.record(PersistentGrantEntry {
+                        pkg_name: name.to_string(),
+                        pkg_version: ver,
+                        content_hash_hex: hex,
+                        permission: canonical_key,
+                        grant: PersistentGrant::WhileInUse,
+                    });
+                }
+                if in_use {
+                    Ok(())
+                } else {
+                    Err(SysError::Eacces)
+                }
+            }
+            PermissionGrant::Once => {
+                self.session_grants
+                    .insert(canonical_key, PermissionGrant::Once);
+                Ok(())
+            }
+            PermissionGrant::Deny => Err(SysError::Eacces),
+        }
+    }
+
     /// Executes the 3-stage adjudication flow for `(kind, target)`.
     pub fn authorize<S, P>(
         &mut self,
@@ -406,65 +525,9 @@ impl PermissionEnforcer {
             return Err(SysError::Eacces);
         }
 
-        let pkg_name = identity.meta.as_ref().map(|m| m.name.as_str());
-        let pkg_version = identity.meta.as_ref().map(|m| m.version.to_string());
-        let hash_hex = (!identity.actual_hash.is_zero()).then(|| identity.actual_hash.to_hex());
-        let hash_short =
-            (!identity.actual_hash.is_zero()).then(|| identity.actual_hash.short_hex());
-        let req = PermissionRequest {
-            pkg_name,
-            pkg_version: pkg_version.as_deref(),
-            content_hash_short: hash_short.as_deref(),
-            content_hash_hex: hash_hex.as_deref(),
-            kind,
-            target,
+        let Some(decision) = self.with_request(kind, target, prompt) else {
+            return Err(SysError::Eacces);
         };
-        let decision = prompt(&req);
-
-        match decision {
-            PermissionGrant::Always => {
-                self.session_grants
-                    .insert(canonical_key.clone(), PermissionGrant::Always);
-                if let (Some(store_mut), Some((name, ver, hex))) =
-                    (store, identity.persistent_identity())
-                {
-                    let _ = store_mut.record(PersistentGrantEntry {
-                        pkg_name: name.to_string(),
-                        pkg_version: ver,
-                        content_hash_hex: hex,
-                        permission: canonical_key,
-                        grant: PersistentGrant::Always,
-                    });
-                }
-                Ok(())
-            }
-            PermissionGrant::WhileInUse => {
-                // Anonymous or unverified programs cannot persist grants across sessions.
-                self.session_grants
-                    .insert(canonical_key.clone(), PermissionGrant::WhileInUse);
-                if let (Some(store_mut), Some((name, ver, hex))) =
-                    (store, identity.persistent_identity())
-                {
-                    let _ = store_mut.record(PersistentGrantEntry {
-                        pkg_name: name.to_string(),
-                        pkg_version: ver,
-                        content_hash_hex: hex,
-                        permission: canonical_key,
-                        grant: PersistentGrant::WhileInUse,
-                    });
-                }
-                if in_use {
-                    Ok(())
-                } else {
-                    Err(SysError::Eacces)
-                }
-            }
-            PermissionGrant::Once => {
-                self.session_grants
-                    .insert(canonical_key, PermissionGrant::Once);
-                Ok(())
-            }
-            PermissionGrant::Deny => Err(SysError::Eacces),
-        }
+        self.apply_decision(kind, target, decision, in_use, store)
     }
 }

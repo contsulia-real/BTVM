@@ -99,7 +99,7 @@ impl Vm {
         let wait_ms = match min_rem_ns {
             Some(rem) if rem <= 0 => 0,
             Some(rem) => ((rem + 999_999) / 1_000_000).clamp(1, 1) as u64,
-            None if self.host.has_external_event_source() => 1,
+            None if self.host.has_external_event_source() => 50,
             None => 0,
         };
         let woke = self.host.poll_waiters(wait_ms);

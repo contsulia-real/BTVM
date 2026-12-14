@@ -1,0 +1,206 @@
+use std.math
+use std.sys
+use icon.draw_icon
+use sys_gui
+use sys_gui.{DrawList, WindowState}
+use theme.ThemePalette
+use tokens.{IconName, RADIUS_SM, Rect}
+
+pub struct ChromeConfig {
+    pub val titlebar_height: i27
+    pub val corner_radius: i27
+    pub val show_titlebar: bool
+    pub val show_minimize: bool
+    pub val show_maximize: bool
+    pub val show_close: bool
+
+    pub func default() -> ChromeConfig {
+        return ChromeConfig {
+            titlebar_height: 40,
+            corner_radius: 8,
+            show_titlebar: true,
+            show_minimize: true,
+            show_maximize: true,
+            show_close: true,
+        }
+    }
+
+    pub func compact() -> ChromeConfig {
+        return ChromeConfig {
+            titlebar_height: 34,
+            corner_radius: 8,
+            show_titlebar: true,
+            show_minimize: true,
+            show_maximize: true,
+            show_close: true,
+        }
+    }
+}
+
+pub struct ChromeRects {
+    pub val titlebar: Rect
+    pub val btn_min: Rect
+    pub val btn_max: Rect
+    pub val btn_close: Rect
+    pub val content: Rect
+    pub val effective_radius: i27
+}
+
+pub func compute_chrome_rects(
+    win_w: i27,
+    win_h: i27,
+    cfg: ChromeConfig,
+    st: WindowState,
+) -> ChromeRects {
+    val tb_h = if cfg.show_titlebar { math.max(28, cfg.titlebar_height) } else { 0 }
+    val eff_r = if st.maximized or st.fullscreen { 0 } else { math.max(0, cfg.corner_radius) }
+    val btn_sz = math.min(28, math.max(22, tb_h - 10))
+    val btn_y = (tb_h - btn_sz) / 2
+    val gap = 4
+    var rx = win_w - 8
+
+    var close_r = Rect.zero()
+    if cfg.show_titlebar and cfg.show_close {
+        rx -= btn_sz
+        close_r = Rect.new(rx, btn_y, btn_sz, btn_sz)
+        rx -= gap
+    }
+    var max_r = Rect.zero()
+    if cfg.show_titlebar and cfg.show_maximize {
+        rx -= btn_sz
+        max_r = Rect.new(rx, btn_y, btn_sz, btn_sz)
+        rx -= gap
+    }
+    var min_r = Rect.zero()
+    if cfg.show_titlebar and cfg.show_minimize {
+        rx -= btn_sz
+        min_r = Rect.new(rx, btn_y, btn_sz, btn_sz)
+    }
+
+    return ChromeRects {
+        titlebar: Rect.new(0, 0, win_w, tb_h),
+        btn_min: min_r,
+        btn_max: max_r,
+        btn_close: close_r,
+        content: Rect.new(0, tb_h, win_w, math.max(0, win_h - tb_h)),
+        effective_radius: eff_r,
+    }
+}
+
+// Returns -1 if not in resize zone; otherwise sys.GUI_RESIZE_* (0..=7).
+pub func hit_resize_edge(
+    px: i27,
+    py: i27,
+    win_w: i27,
+    win_h: i27,
+    resizable: bool,
+    st: WindowState,
+) -> i27 {
+    if not resizable or st.maximized or st.fullscreen or win_w <= 24 or win_h <= 24 {
+        return -1
+    }
+    val edge: i27 = 6
+    val corner: i27 = 12
+    val near_l = px >= 0 and px < edge
+    val near_r = px >= win_w - edge and px < win_w
+    val near_t = py >= 0 and py < edge
+    val near_b = py >= win_h - edge and py < win_h
+
+    val c_l = px >= 0 and px < corner
+    val c_r = px >= win_w - corner and px < win_w
+    val c_t = py >= 0 and py < corner
+    val c_b = py >= win_h - corner and py < win_h
+
+    if c_t and c_l and (near_t or near_l) { return sys.GUI_RESIZE_NW }
+    if c_t and c_r and (near_t or near_r) { return sys.GUI_RESIZE_NE }
+    if c_b and c_l and (near_b or near_l) { return sys.GUI_RESIZE_SW }
+    if c_b and c_r and (near_b or near_r) { return sys.GUI_RESIZE_SE }
+    if near_t { return sys.GUI_RESIZE_N }
+    if near_b { return sys.GUI_RESIZE_S }
+    if near_l { return sys.GUI_RESIZE_W }
+    if near_r { return sys.GUI_RESIZE_E }
+    return -1
+}
+
+pub func cursor_for_resize_dir(dir: i27) -> i27 {
+    if dir == sys.GUI_RESIZE_N { return sys.GUI_CURSOR_RESIZE_N }
+    if dir == sys.GUI_RESIZE_S { return sys.GUI_CURSOR_RESIZE_S }
+    if dir == sys.GUI_RESIZE_E { return sys.GUI_CURSOR_RESIZE_E }
+    if dir == sys.GUI_RESIZE_W { return sys.GUI_CURSOR_RESIZE_W }
+    if dir == sys.GUI_RESIZE_NE { return sys.GUI_CURSOR_RESIZE_NE }
+    if dir == sys.GUI_RESIZE_NW { return sys.GUI_CURSOR_RESIZE_NW }
+    if dir == sys.GUI_RESIZE_SE { return sys.GUI_CURSOR_RESIZE_SE }
+    if dir == sys.GUI_RESIZE_SW { return sys.GUI_CURSOR_RESIZE_SW }
+    return sys.GUI_CURSOR_DEFAULT
+}
+
+pub func draw_chrome_layer(
+    var dl: DrawList,
+    win_id: i27,
+    win_w: i27,
+    win_h: i27,
+    title: string,
+    cfg: ChromeConfig,
+    rects: ChromeRects,
+    st: WindowState,
+    palette: ThemePalette,
+    hover_btn: i27, // 0=none, 1=min, 2=max, 3=close
+) -> unit {
+    val alpha_scale = if st.focused { 1000 } else { 720 }
+
+    if cfg.show_titlebar and rects.titlebar.h > 0 {
+        val tb_bg = palette.surface_container.to_u32()
+        val tb_border = palette.outline_variant.to_u32()
+        dl.fill_rect(0, 0, win_w, rects.titlebar.h, tb_bg, 0)
+        dl.line(0, rects.titlebar.h - 1, win_w, rects.titlebar.h - 1, tb_border, 1)
+
+        // Left app badge
+        val badge_sz: i27 = 20
+        val badge_y = (rects.titlebar.h - badge_sz) / 2
+        dl.fill_rect(12, badge_y, badge_sz, badge_sz, palette.primary_container.scale_alpha(alpha_scale).to_u32(), RADIUS_SM)
+        dl.fill_rect(18, (rects.titlebar.h - 8) / 2, 8, 8, palette.primary.scale_alpha(alpha_scale).to_u32(), 2)
+
+        // Centered AppBar title
+        val title_color = palette.on_surface.scale_alpha(alpha_scale).to_u32()
+        val title_style = sys_gui.pack_text_style(1, 2, 0, 0)
+        val tm = sys_gui.measure_text(win_id, title, 13, title_style)
+        val right_limit = if rects.btn_min.w > 0 {
+            rects.btn_min.x
+        } else if rects.btn_max.w > 0 {
+            rects.btn_max.x
+        } else if rects.btn_close.w > 0 {
+            rects.btn_close.x
+        } else {
+            win_w - 12
+        }
+        val tx = math.clamp((win_w - tm.0) / 2, 42, math.max(42, right_limit - tm.0 - 12))
+        val ty = (rects.titlebar.h - tm.1) / 2
+        dl.draw_text(tx, ty, title, 13, title_color, title_style)
+
+        // Desktop window control buttons (28x28 rounded-6px hover plates)
+        if cfg.show_minimize and rects.btn_min.w > 0 {
+            if hover_btn == 1 {
+                dl.fill_rect(rects.btn_min.x, rects.btn_min.y, rects.btn_min.w, rects.btn_min.h, palette.surface_container_highest.to_u32(), RADIUS_SM)
+            }
+            draw_icon(dl, IconName.Minimize, rects.btn_min.x + (rects.btn_min.w - 12) / 2, rects.btn_min.y + (rects.btn_min.h - 12) / 2, 12, palette.on_surface.scale_alpha(alpha_scale))
+        }
+        if cfg.show_maximize and rects.btn_max.w > 0 {
+            if hover_btn == 2 {
+                dl.fill_rect(rects.btn_max.x, rects.btn_max.y, rects.btn_max.w, rects.btn_max.h, palette.surface_container_highest.to_u32(), RADIUS_SM)
+            }
+            val m_icon = if st.maximized { IconName.Restore } else { IconName.Maximize }
+            draw_icon(dl, m_icon, rects.btn_max.x + (rects.btn_max.w - 12) / 2, rects.btn_max.y + (rects.btn_max.h - 12) / 2, 12, palette.on_surface.scale_alpha(alpha_scale))
+        }
+        if cfg.show_close and rects.btn_close.w > 0 {
+            if hover_btn == 3 {
+                dl.fill_rect(rects.btn_close.x, rects.btn_close.y, rects.btn_close.w, rects.btn_close.h, palette.error.to_u32(), RADIUS_SM)
+            }
+            val fg = if hover_btn == 3 {
+                palette.on_error
+            } else {
+                palette.on_surface.scale_alpha(alpha_scale)
+            }
+            draw_icon(dl, IconName.Close, rects.btn_close.x + (rects.btn_close.w - 12) / 2, rects.btn_close.y + (rects.btn_close.h - 12) / 2, 12, fg)
+        }
+    }
+}

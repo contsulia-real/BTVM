@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use crate::cache::BuildOptions;
 use crate::manifest::{discover_manifest, load_project_context};
 use crate::pipeline::inspect::{
-    cmd_ldd, cmd_store_add, cmd_store_gc, cmd_store_list, cmd_store_path, cmd_store_verify,
+    cmd_ldd, cmd_store_add, cmd_store_gc, cmd_store_list, cmd_store_path, cmd_store_sync_official,
+    cmd_store_verify,
 };
 use crate::pipeline::{
     RunOptions, TargetSelector, clean_context, debug_context, precompile_std_command,
@@ -63,6 +64,15 @@ pub(super) fn handle_store(args: Vec<OsString>, out: &mut dyn Write) -> Result<i
                 )));
             }
             cmd_store_verify(out).map_err(runtime_err)
+        }
+        Some("sync-official") => {
+            if let Some(extra) = it.next() {
+                return Err(usage_err(format!(
+                    "unexpected argument '{}'",
+                    extra.to_string_lossy()
+                )));
+            }
+            cmd_store_sync_official(out).map_err(runtime_err)
         }
         Some("gc") => {
             let mut manifests = Vec::new();

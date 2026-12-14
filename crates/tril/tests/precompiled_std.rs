@@ -105,9 +105,11 @@ fn precompiled_std_matches_source_execution_across_modules() {
 use std.algo
 use std.cmp
 use std.collections.{Map, Set, Queue, Heap, StringBuilder}
+use std.http.{Headers, Url}
 use std.io
 use std.json.{JsonValue, parse, stringify}
 use std.math
+use std.net.SocketAddr
 use std.option.Option
 use std.parallel
 use std.rand.Rng
@@ -162,11 +164,22 @@ func main() -> i27 {
         }
         Err(_e) -> ""
     }
+    val sock_txt = match SocketAddr.parse("127.0.0.1:8080") {
+        Ok(sa) -> sa.to_string()
+        Err(_e) -> ""
+    }
+    val url_txt = match Url.parse("http://localhost:8080/ping?x=1") {
+        Ok(u) -> "${u.socket_addr()}${u.request_target()}"
+        Err(_e) -> ""
+    }
+    var hdrs = Headers.new()
+    val _hs = hdrs.set("X-Test", "ok")
+    val hdr_txt = hdrs.get("x-test").unwrap_or("")
     val built = match sb.to_string() {
         Ok(txt) -> txt
         Err(_e) -> ""
     }
-    io.println_str("${built}|${out_json}")
+    io.println_str("${built}|${out_json}|${sock_txt}|${url_txt}|${hdr_txt}")
     return sum + clamped + g
 }
 "#;

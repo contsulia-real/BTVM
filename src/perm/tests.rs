@@ -316,3 +316,51 @@ fn four_level_grant_matrix_and_tamper_invalidation() {
     );
     assert_eq!(prompts3, 1);
 }
+
+#[test]
+fn nonblocking_with_request_and_apply_decision_persist_grants() {
+    let mut prog = dummy_program(
+        Some(PackageMeta::new(
+            "gui_demo",
+            SemVer::ZERO_ONE_ZERO,
+            ContentHash::ZERO,
+        )),
+        vec!["gui:window"],
+    );
+    prog.meta.as_mut().unwrap().content_hash = prog.compute_content_hash().unwrap();
+    let id = ProgramIdentity::from_program(&prog);
+
+    let mut store = MemoryPermissionStore::new();
+    let mut enforcer = PermissionEnforcer::new(false, true);
+    enforcer.set_identity(Some(id.clone()));
+    assert_eq!(
+        enforcer.needs_interactive_prompt(PermissionKind::GuiWindow, "", Some(&store)),
+        Ok(true)
+    );
+    let scope = enforcer
+        .with_request(PermissionKind::GuiWindow, "", |req| req.display_scope())
+        .unwrap();
+    assert_eq!(scope, "gui:window");
+
+    enforcer
+        .apply_decision(
+            PermissionKind::GuiWindow,
+            "",
+            PermissionGrant::WhileInUse,
+            true,
+            Some(&mut store),
+        )
+        .unwrap();
+    assert_eq!(
+        enforcer.needs_interactive_prompt(PermissionKind::GuiWindow, "", Some(&store)),
+        Ok(false)
+    );
+
+    let mut fresh = PermissionEnforcer::new(false, true);
+    fresh.set_identity(Some(id));
+    assert_eq!(
+        fresh.needs_interactive_prompt(PermissionKind::GuiWindow, "", Some(&store)),
+        Ok(false)
+    );
+    assert_eq!(store.list().unwrap().len(), 1);
+}
