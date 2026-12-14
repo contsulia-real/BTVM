@@ -10,8 +10,17 @@ struct GpuFloat {
     mag: vec4<u32>,
 }
 
+// Scalar 8-limb representation avoids WGSL local `array<u32, 8>` l-value indexing,
+// which FXC (DX12 SM 5.x) rejects inside dynamic-bound loops (error X3500/X3511).
 struct U256 {
-    w: array<u32, 8>,
+    w0: u32,
+    w1: u32,
+    w2: u32,
+    w3: u32,
+    w4: u32,
+    w5: u32,
+    w6: u32,
+    w7: u32,
 }
 
 const TAG_ZERO: u32 = 0u;
@@ -30,130 +39,172 @@ const OP_FSQRT: u32 = 4u;
 @group(0) @binding(2) var<uniform> params: vec4<u32>;
 
 fn u256_zero() -> U256 {
-    return U256(array<u32, 8>(0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u));
+    return U256(0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
 }
 
 fn u256_one() -> U256 {
-    return U256(array<u32, 8>(1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u));
+    return U256(1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
 }
 
 fn u256_from_vec4(m: vec4<u32>) -> U256 {
-    return U256(array<u32, 8>(m.x, m.y, m.z, m.w, 0u, 0u, 0u, 0u));
+    return U256(m.x, m.y, m.z, m.w, 0u, 0u, 0u, 0u);
 }
 
 fn u256_to_vec4(a: U256) -> vec4<u32> {
-    return vec4<u32>(a.w[0], a.w[1], a.w[2], a.w[3]);
+    return vec4<u32>(a.w0, a.w1, a.w2, a.w3);
 }
 
 fn u256_is_zero(a: U256) -> bool {
-    return (a.w[0] | a.w[1] | a.w[2] | a.w[3] | a.w[4] | a.w[5] | a.w[6] | a.w[7]) == 0u;
+    return (a.w0 | a.w1 | a.w2 | a.w3 | a.w4 | a.w5 | a.w6 | a.w7) == 0u;
+}
+
+fn u256_get(a: U256, idx: u32) -> u32 {
+    switch (idx) {
+        case 0u: { return a.w0; }
+        case 1u: { return a.w1; }
+        case 2u: { return a.w2; }
+        case 3u: { return a.w3; }
+        case 4u: { return a.w4; }
+        case 5u: { return a.w5; }
+        case 6u: { return a.w6; }
+        case 7u: { return a.w7; }
+        default: { return 0u; }
+    }
 }
 
 fn u256_cmp(a: U256, b: U256) -> i32 {
-    var va = a;
-    var vb = b;
-    for (var idx: i32 = 7; idx >= 0; idx--) {
-        let i = u32(idx);
-        if (va.w[i] > vb.w[i]) { return 1; }
-        if (va.w[i] < vb.w[i]) { return -1; }
-    }
+    if (a.w7 != b.w7) { return select(-1, 1, a.w7 > b.w7); }
+    if (a.w6 != b.w6) { return select(-1, 1, a.w6 > b.w6); }
+    if (a.w5 != b.w5) { return select(-1, 1, a.w5 > b.w5); }
+    if (a.w4 != b.w4) { return select(-1, 1, a.w4 > b.w4); }
+    if (a.w3 != b.w3) { return select(-1, 1, a.w3 > b.w3); }
+    if (a.w2 != b.w2) { return select(-1, 1, a.w2 > b.w2); }
+    if (a.w1 != b.w1) { return select(-1, 1, a.w1 > b.w1); }
+    if (a.w0 != b.w0) { return select(-1, 1, a.w0 > b.w0); }
     return 0;
 }
 
 fn u256_bits(a: U256) -> u32 {
-    var va = a;
-    for (var idx: i32 = 7; idx >= 0; idx--) {
-        let word = va.w[u32(idx)];
-        if (word != 0u) {
-            return u32(idx) * 32u + (32u - countLeadingZeros(word));
-        }
-    }
+    if (a.w7 != 0u) { return 224u + (32u - countLeadingZeros(a.w7)); }
+    if (a.w6 != 0u) { return 192u + (32u - countLeadingZeros(a.w6)); }
+    if (a.w5 != 0u) { return 160u + (32u - countLeadingZeros(a.w5)); }
+    if (a.w4 != 0u) { return 128u + (32u - countLeadingZeros(a.w4)); }
+    if (a.w3 != 0u) { return 96u + (32u - countLeadingZeros(a.w3)); }
+    if (a.w2 != 0u) { return 64u + (32u - countLeadingZeros(a.w2)); }
+    if (a.w1 != 0u) { return 32u + (32u - countLeadingZeros(a.w1)); }
+    if (a.w0 != 0u) { return 32u - countLeadingZeros(a.w0); }
     return 0u;
 }
 
 fn u256_shl1(a: U256) -> U256 {
-    var va = a;
-    var r = u256_zero();
-    var carry = 0u;
-    for (var i = 0u; i < 8u; i++) {
-        let w = va.w[i];
-        r.w[i] = (w << 1u) | carry;
-        carry = w >> 31u;
-    }
-    return r;
+    return U256(
+        a.w0 << 1u,
+        (a.w1 << 1u) | (a.w0 >> 31u),
+        (a.w2 << 1u) | (a.w1 >> 31u),
+        (a.w3 << 1u) | (a.w2 >> 31u),
+        (a.w4 << 1u) | (a.w3 >> 31u),
+        (a.w5 << 1u) | (a.w4 >> 31u),
+        (a.w6 << 1u) | (a.w5 >> 31u),
+        (a.w7 << 1u) | (a.w6 >> 31u),
+    );
 }
 
 fn u256_shl2(a: U256) -> U256 {
-    var va = a;
-    var r = u256_zero();
-    var carry = 0u;
-    for (var i = 0u; i < 8u; i++) {
-        let w = va.w[i];
-        r.w[i] = (w << 2u) | carry;
-        carry = w >> 30u;
+    return U256(
+        a.w0 << 2u,
+        (a.w1 << 2u) | (a.w0 >> 30u),
+        (a.w2 << 2u) | (a.w1 >> 30u),
+        (a.w3 << 2u) | (a.w2 >> 30u),
+        (a.w4 << 2u) | (a.w3 >> 30u),
+        (a.w5 << 2u) | (a.w4 >> 30u),
+        (a.w6 << 2u) | (a.w5 >> 30u),
+        (a.w7 << 2u) | (a.w6 >> 30u),
+    );
+}
+
+fn u256_shr_word(a: U256, idx: u32, bs: u32) -> u32 {
+    if (idx >= 8u) { return 0u; }
+    var w = u256_get(a, idx) >> bs;
+    if (bs > 0u && (idx + 1u) < 8u) {
+        w |= u256_get(a, idx + 1u) << (32u - bs);
     }
-    return r;
+    return w;
 }
 
 fn u256_shr(a: U256, shift: u32) -> U256 {
     if (shift == 0u) { return a; }
     if (shift >= 256u) { return u256_zero(); }
-    var va = a;
-    var r = u256_zero();
     let ws = shift >> 5u;
     let bs = shift & 31u;
-    for (var i = 0u; i + ws < 8u; i++) {
-        var w = va.w[i + ws] >> bs;
-        if (bs > 0u && (i + ws + 1u) < 8u) {
-            w |= va.w[i + ws + 1u] << (32u - bs);
-        }
-        r.w[i] = w;
-    }
-    return r;
+    return U256(
+        u256_shr_word(a, ws, bs),
+        u256_shr_word(a, ws + 1u, bs),
+        u256_shr_word(a, ws + 2u, bs),
+        u256_shr_word(a, ws + 3u, bs),
+        u256_shr_word(a, ws + 4u, bs),
+        u256_shr_word(a, ws + 5u, bs),
+        u256_shr_word(a, ws + 6u, bs),
+        u256_shr_word(a, ws + 7u, bs),
+    );
+}
+
+fn adc(a: u32, b: u32, carry: u32) -> vec2<u32> {
+    let s1 = a + b;
+    let c1 = select(0u, 1u, s1 < a);
+    let s2 = s1 + carry;
+    let c2 = select(0u, 1u, s2 < s1);
+    return vec2<u32>(s2, c1 + c2);
 }
 
 fn u256_add(a: U256, b: U256) -> U256 {
-    var va = a;
-    var vb = b;
-    var r = u256_zero();
-    var carry = 0u;
-    for (var i = 0u; i < 8u; i++) {
-        let s1 = va.w[i] + vb.w[i];
-        let c1 = select(0u, 1u, s1 < va.w[i]);
-        let s2 = s1 + carry;
-        let c2 = select(0u, 1u, s2 < s1);
-        r.w[i] = s2;
-        carry = c1 + c2;
-    }
-    return r;
+    let r0 = adc(a.w0, b.w0, 0u);
+    let r1 = adc(a.w1, b.w1, r0.y);
+    let r2 = adc(a.w2, b.w2, r1.y);
+    let r3 = adc(a.w3, b.w3, r2.y);
+    let r4 = adc(a.w4, b.w4, r3.y);
+    let r5 = adc(a.w5, b.w5, r4.y);
+    let r6 = adc(a.w6, b.w6, r5.y);
+    let r7 = a.w7 + b.w7 + r6.y;
+    return U256(r0.x, r1.x, r2.x, r3.x, r4.x, r5.x, r6.x, r7);
 }
 
 fn u256_add_u32(a: U256, v: u32) -> U256 {
-    var r = a;
-    var carry = v;
-    for (var i = 0u; i < 8u; i++) {
-        let s = r.w[i] + carry;
-        carry = select(0u, 1u, s < r.w[i]);
-        r.w[i] = s;
-        if (carry == 0u) { break; }
-    }
-    return r;
+    let w0 = a.w0 + v;
+    var c = select(0u, 1u, w0 < a.w0);
+    let w1 = a.w1 + c;
+    c = select(0u, 1u, w1 < a.w1);
+    let w2 = a.w2 + c;
+    c = select(0u, 1u, w2 < a.w2);
+    let w3 = a.w3 + c;
+    c = select(0u, 1u, w3 < a.w3);
+    let w4 = a.w4 + c;
+    c = select(0u, 1u, w4 < a.w4);
+    let w5 = a.w5 + c;
+    c = select(0u, 1u, w5 < a.w5);
+    let w6 = a.w6 + c;
+    c = select(0u, 1u, w6 < a.w6);
+    let w7 = a.w7 + c;
+    return U256(w0, w1, w2, w3, w4, w5, w6, w7);
+}
+
+fn sbb(a: u32, b: u32, borrow: u32) -> vec2<u32> {
+    let d1 = a - b;
+    let b1 = select(0u, 1u, a < b);
+    let d2 = d1 - borrow;
+    let b2 = select(0u, 1u, d1 < borrow);
+    return vec2<u32>(d2, b1 + b2);
 }
 
 fn u256_sub(a: U256, b: U256) -> U256 {
-    var va = a;
-    var vb = b;
-    var r = u256_zero();
-    var borrow = 0u;
-    for (var i = 0u; i < 8u; i++) {
-        let d1 = va.w[i] - vb.w[i];
-        let b1 = select(0u, 1u, va.w[i] < vb.w[i]);
-        let d2 = d1 - borrow;
-        let b2 = select(0u, 1u, d1 < borrow);
-        r.w[i] = d2;
-        borrow = b1 + b2;
-    }
-    return r;
+    let r0 = sbb(a.w0, b.w0, 0u);
+    let r1 = sbb(a.w1, b.w1, r0.y);
+    let r2 = sbb(a.w2, b.w2, r1.y);
+    let r3 = sbb(a.w3, b.w3, r2.y);
+    let r4 = sbb(a.w4, b.w4, r3.y);
+    let r5 = sbb(a.w5, b.w5, r4.y);
+    let r6 = sbb(a.w6, b.w6, r5.y);
+    let r7 = a.w7 - b.w7 - r6.y;
+    return U256(r0.x, r1.x, r2.x, r3.x, r4.x, r5.x, r6.x, r7);
 }
 
 fn mul32(x: u32, y: u32) -> vec2<u32> {
@@ -171,36 +222,57 @@ fn mul32(x: u32, y: u32) -> vec2<u32> {
     return vec2<u32>(lo, hi);
 }
 
+fn mul_step(a: u32, rhs: u32, carry: u32) -> vec2<u32> {
+    let p = mul32(a, rhs);
+    let lo = p.x + carry;
+    let c1 = select(0u, 1u, lo < p.x);
+    return vec2<u32>(lo, p.y + c1);
+}
+
 fn u256_mul_u32(a: U256, rhs: u32) -> U256 {
-    var va = a;
-    var r = u256_zero();
-    var carry = 0u;
-    for (var i = 0u; i < 8u; i++) {
-        let p = mul32(va.w[i], rhs);
-        let lo = p.x + carry;
-        let c1 = select(0u, 1u, lo < p.x);
-        r.w[i] = lo;
-        carry = p.y + c1;
-    }
-    return r;
+    let r0 = mul_step(a.w0, rhs, 0u);
+    let r1 = mul_step(a.w1, rhs, r0.y);
+    let r2 = mul_step(a.w2, rhs, r1.y);
+    let r3 = mul_step(a.w3, rhs, r2.y);
+    let r4 = mul_step(a.w4, rhs, r3.y);
+    let r5 = mul_step(a.w5, rhs, r4.y);
+    let r6 = mul_step(a.w6, rhs, r5.y);
+    let r7 = mul_step(a.w7, rhs, r6.y);
+    return U256(r0.x, r1.x, r2.x, r3.x, r4.x, r5.x, r6.x, r7.x);
 }
 
 fn u256_mul(a: U256, b: U256) -> U256 {
-    var va = a;
-    var vb = b;
     var prod = u256_zero();
-    for (var i = 0u; i < 8u; i++) {
-        if (va.w[i] == 0u) { continue; }
-        var carry = 0u;
-        for (var j = 0u; j < 8u - i; j++) {
-            let p = mul32(va.w[i], vb.w[j]);
-            let s1 = prod.w[i + j] + p.x;
-            let c1 = select(0u, 1u, s1 < prod.w[i + j]);
-            let s2 = s1 + carry;
-            let c2 = select(0u, 1u, s2 < s1);
-            prod.w[i + j] = s2;
-            carry = p.y + c1 + c2;
-        }
+    if (b.w0 != 0u) {
+        prod = u256_mul_u32(a, b.w0);
+    }
+    if (b.w1 != 0u) {
+        let m = u256_mul_u32(a, b.w1);
+        prod = u256_add(prod, U256(0u, m.w0, m.w1, m.w2, m.w3, m.w4, m.w5, m.w6));
+    }
+    if (b.w2 != 0u) {
+        let m = u256_mul_u32(a, b.w2);
+        prod = u256_add(prod, U256(0u, 0u, m.w0, m.w1, m.w2, m.w3, m.w4, m.w5));
+    }
+    if (b.w3 != 0u) {
+        let m = u256_mul_u32(a, b.w3);
+        prod = u256_add(prod, U256(0u, 0u, 0u, m.w0, m.w1, m.w2, m.w3, m.w4));
+    }
+    if (b.w4 != 0u) {
+        let m = u256_mul_u32(a, b.w4);
+        prod = u256_add(prod, U256(0u, 0u, 0u, 0u, m.w0, m.w1, m.w2, m.w3));
+    }
+    if (b.w5 != 0u) {
+        let m = u256_mul_u32(a, b.w5);
+        prod = u256_add(prod, U256(0u, 0u, 0u, 0u, 0u, m.w0, m.w1, m.w2));
+    }
+    if (b.w6 != 0u) {
+        let m = u256_mul_u32(a, b.w6);
+        prod = u256_add(prod, U256(0u, 0u, 0u, 0u, 0u, 0u, m.w0, m.w1));
+    }
+    if (b.w7 != 0u) {
+        let m = u256_mul_u32(a, b.w7);
+        prod = u256_add(prod, U256(0u, 0u, 0u, 0u, 0u, 0u, 0u, m.w0));
     }
     return prod;
 }
@@ -214,33 +286,32 @@ fn u256_div_rem(num: U256, den: U256) -> DivRem {
     if (u256_cmp(num, den) < 0) {
         return DivRem(u256_zero(), num);
     }
-    if (den.w[0] == 1u
-        && (den.w[1] | den.w[2] | den.w[3] | den.w[4] | den.w[5] | den.w[6] | den.w[7]) == 0u)
+    if (den.w0 == 1u
+        && (den.w1 | den.w2 | den.w3 | den.w4 | den.w5 | den.w6 | den.w7) == 0u)
     {
         return DivRem(num, u256_zero());
     }
-    var vnum = num;
-    let nb = u256_bits(vnum);
+    let nb = u256_bits(num);
     let db = u256_bits(den);
     let diff = nb - db;
     var q = u256_zero();
-    var r = u256_shr(vnum, diff + 1u);
+    var r = u256_shr(num, diff + 1u);
     for (var bit: i32 = i32(diff); bit >= 0; bit--) {
         r = u256_shl1(r);
         let wi = u32(bit) >> 5u;
         let bi = u32(bit) & 31u;
-        r.w[0] |= (vnum.w[wi] >> bi) & 1u;
+        r.w0 |= (u256_get(num, wi) >> bi) & 1u;
+        q = u256_shl1(q);
         if (u256_cmp(r, den) >= 0) {
             r = u256_sub(r, den);
-            q.w[wi] |= (1u << bi);
+            q.w0 |= 1u;
         }
     }
     return DivRem(q, r);
 }
 
 fn u256_isqrt(x: U256) -> U256 {
-    var vx = x;
-    let bits = u256_bits(vx);
+    let bits = u256_bits(x);
     if (bits == 0u) { return u256_zero(); }
     var q = u256_zero();
     var r = u256_zero();
@@ -248,15 +319,15 @@ fn u256_isqrt(x: U256) -> U256 {
     while (pair >= 0) {
         let b_hi = u32(pair) * 2u + 1u;
         let b_lo = u32(pair) * 2u;
-        let hi_bit = (vx.w[b_hi >> 5u] >> (b_hi & 31u)) & 1u;
-        let lo_bit = (vx.w[b_lo >> 5u] >> (b_lo & 31u)) & 1u;
+        let hi_bit = (u256_get(x, b_hi >> 5u) >> (b_hi & 31u)) & 1u;
+        let lo_bit = (u256_get(x, b_lo >> 5u) >> (b_lo & 31u)) & 1u;
         r = u256_shl2(r);
-        r.w[0] |= (hi_bit << 1u) | lo_bit;
+        r.w0 |= (hi_bit << 1u) | lo_bit;
         let trial = u256_add_u32(u256_shl2(q), 1u);
         q = u256_shl1(q);
         if (u256_cmp(r, trial) >= 0) {
             r = u256_sub(r, trial);
-            q.w[0] |= 1u;
+            q.w0 |= 1u;
         }
         pair--;
     }
@@ -286,16 +357,16 @@ fn pow3_lo(k: u32) -> u32 {
 
 fn pow3_hi(k: u32) -> U256 {
     switch (k) {
-        case 0u: { return U256(array<u32, 8>(0x00000001u, 0u, 0u, 0u, 0u, 0u, 0u, 0u)); }
-        case 1u: { return U256(array<u32, 8>(0x0290D741u, 0u, 0u, 0u, 0u, 0u, 0u, 0u)); }
-        case 2u: { return U256(array<u32, 8>(0xE21E3E81u, 0x0006954Fu, 0u, 0u, 0u, 0u, 0u, 0u)); }
-        case 3u: { return U256(array<u32, 8>(0xFABC35C1u, 0x25C56DAFu, 0x000010E4u, 0u, 0u, 0u, 0u, 0u)); }
-        case 4u: { return U256(array<u32, 8>(0x797EBD01u, 0x7932278Cu, 0x56D4AF8Fu, 0x0000002Bu, 0u, 0u, 0u, 0u)); }
-        case 5u: { return U256(array<u32, 8>(0x9C79D441u, 0x3CEA5978u, 0x8B18A2BCu, 0x6F32F1EFu, 0u, 0u, 0u, 0u)); }
-        case 6u: { return U256(array<u32, 8>(0xF2C17B81u, 0x8DB5FB39u, 0x04498179u, 0xFAF40AC5u, 0x011D500Bu, 0u, 0u, 0u)); }
-        case 7u: { return U256(array<u32, 8>(0x9C69B2C1u, 0x95B08463u, 0x99E21834u, 0x45DD2EFBu, 0x055E7429u, 0x0002DC0Du, 0u, 0u)); }
-        case 8u: { return U256(array<u32, 8>(0x8A867A01u, 0x80421481u, 0xFB7BE364u, 0xE4588F7Cu, 0x5A4D2EEFu, 0x48E690DAu, 0x00000756u, 0u)); }
-        default: { return U256(array<u32, 8>(0xBF2BD141u, 0x9BF2F8D3u, 0x97F6CD90u, 0x0B42D367u, 0x06BD869Fu, 0x55B98F10u, 0xD34622F5u, 0x00000012u)); }
+        case 0u: { return U256(0x00000001u, 0u, 0u, 0u, 0u, 0u, 0u, 0u); }
+        case 1u: { return U256(0x0290D741u, 0u, 0u, 0u, 0u, 0u, 0u, 0u); }
+        case 2u: { return U256(0xE21E3E81u, 0x0006954Fu, 0u, 0u, 0u, 0u, 0u, 0u); }
+        case 3u: { return U256(0xFABC35C1u, 0x25C56DAFu, 0x000010E4u, 0u, 0u, 0u, 0u, 0u); }
+        case 4u: { return U256(0x797EBD01u, 0x7932278Cu, 0x56D4AF8Fu, 0x0000002Bu, 0u, 0u, 0u, 0u); }
+        case 5u: { return U256(0x9C79D441u, 0x3CEA5978u, 0x8B18A2BCu, 0x6F32F1EFu, 0u, 0u, 0u, 0u); }
+        case 6u: { return U256(0xF2C17B81u, 0x8DB5FB39u, 0x04498179u, 0xFAF40AC5u, 0x011D500Bu, 0u, 0u, 0u); }
+        case 7u: { return U256(0x9C69B2C1u, 0x95B08463u, 0x99E21834u, 0x45DD2EFBu, 0x055E7429u, 0x0002DC0Du, 0u, 0u); }
+        case 8u: { return U256(0x8A867A01u, 0x80421481u, 0xFB7BE364u, 0xE4588F7Cu, 0x5A4D2EEFu, 0x48E690DAu, 0x00000756u, 0u); }
+        default: { return U256(0xBF2BD141u, 0x9BF2F8D3u, 0x97F6CD90u, 0x0B42D367u, 0x06BD869Fu, 0x55B98F10u, 0xD34622F5u, 0x00000012u); }
     }
 }
 
@@ -329,19 +400,19 @@ fn fmt_e_min(fmt: u32) -> i32 {
 fn fmt_max_mag(fmt: u32) -> U256 {
     if (fmt == 0u) {
         // (3^21 - 1)/2 = 5_230_176_601
-        return U256(array<u32, 8>(0x37BE2959u, 0x00000001u, 0u, 0u, 0u, 0u, 0u, 0u));
+        return U256(0x37BE2959u, 0x00000001u, 0u, 0u, 0u, 0u, 0u, 0u);
     }
     // (3^45 - 1)/2 = 1_477_156_353_275_416_849_321
-    return U256(array<u32, 8>(0x84A4ABA9u, 0x13A994FEu, 0x00000050u, 0u, 0u, 0u, 0u, 0u));
+    return U256(0x84A4ABA9u, 0x13A994FEu, 0x00000050u, 0u, 0u, 0u, 0u, 0u);
 }
 
 fn fmt_min_normal(fmt: u32) -> U256 {
     if (fmt == 0u) {
         // (3^20 - 1)/2 + 1 = 1_743_392_201
-        return U256(array<u32, 8>(0x67EA0DC9u, 0u, 0u, 0u, 0u, 0u, 0u, 0u));
+        return U256(0x67EA0DC9u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
     }
     // (3^44 - 1)/2 + 1 = 492_385_451_091_805_616_441
-    return U256(array<u32, 8>(0x818C3939u, 0xB13886FFu, 0x0000001Au, 0u, 0u, 0u, 0u, 0u));
+    return U256(0x818C3939u, 0xB13886FFu, 0x0000001Au, 0u, 0u, 0u, 0u, 0u);
 }
 
 fn make_zero() -> GpuFloat {
@@ -417,7 +488,7 @@ fn round_scaled(sign: i32, num_in: U256, den_in: U256, scale: i32, fmt: u32) -> 
     let max_plus_2 = u256_add_u32(max_m, 2u);
     var midpoint_factor = 1u;
     if (u256_cmp(q, max_plus_2) >= 0) {
-        q = u256_div_rem(q, U256(array<u32, 8>(3u, 0u, 0u, 0u, 0u, 0u, 0u, 0u))).q;
+        q = u256_div_rem(q, U256(3u, 0u, 0u, 0u, 0u, 0u, 0u, 0u)).q;
         exp += 1;
         midpoint_factor = 3u;
     }
@@ -527,7 +598,7 @@ fn btf_fsqrt(a: GpuFloat, fmt: u32) -> GpuFloat {
     let max_plus_2 = u256_add_u32(max_m, 2u);
     var midpoint_factor = 1u;
     if (u256_cmp(q, max_plus_2) >= 0) {
-        q = u256_div_rem(q, U256(array<u32, 8>(3u, 0u, 0u, 0u, 0u, 0u, 0u, 0u))).q;
+        q = u256_div_rem(q, U256(3u, 0u, 0u, 0u, 0u, 0u, 0u, 0u)).q;
         exp += 1;
         midpoint_factor = 3u;
     }

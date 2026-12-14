@@ -2,7 +2,9 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 use std::env;
-use std::ffi::{OsStr, OsString};
+#[cfg(target_os = "windows")]
+use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
