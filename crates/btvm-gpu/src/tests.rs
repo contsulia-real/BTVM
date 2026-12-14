@@ -453,98 +453,119 @@ fn external_device_zero_copy_export_cow_and_import_roundtrip() {
 #[cfg(target_os = "windows")]
 #[test]
 fn dx12_fxc_compiles_all_pipelines_and_matches_btf() {
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = wgpu::Backends::DX12;
-    let mut opts = wgpu::BackendOptions::default();
-    opts.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
-    desc.backend_options = opts;
-    let instance = wgpu::Instance::new(desc);
+    fn verify_adapter(force_fallback: bool) {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::DX12;
+        let mut opts = wgpu::BackendOptions::default();
+        opts.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
+        desc.backend_options = opts;
+        let instance = wgpu::Instance::new(desc);
 
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        ..Default::default()
-    }))
-    .or_else(|_| {
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            force_fallback_adapter: true,
-            ..Default::default()
-        }))
-    });
-    let Ok(adapter) = adapter else {
-        return;
-    };
-    let Ok((device, queue)) =
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-    else {
-        return;
-    };
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: force_fallback,
+                ..Default::default()
+            }))
+        else {
+            return;
+        };
+        let Ok((device, queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
 
-    let engine = GpuEngine::from_external(device, queue, GpuInfo::from_adapter(&adapter));
+        let engine = GpuEngine::from_external(device, queue, GpuInfo::from_adapter(&adapter));
 
-    let mut out_add = vec![0i64; 4];
-    engine
-        .add_w27(&mut out_add, &[10, H, -H, 42], &[5, 1, -1, -100])
-        .unwrap();
-    assert_eq!(out_add, vec![15, -H, H, -58]);
+        let mut out_add = vec![0i64; 4];
+        engine
+            .add_w27(&mut out_add, &[10, H, -H, 42], &[5, 1, -1, -100])
+            .unwrap();
+        assert_eq!(out_add, vec![15, -H, H, -58]);
 
-    let mut out_mul = vec![0i64; 3];
-    engine
-        .mul_w27(&mut out_mul, &[123_456, -H, 3], &[654_321, 2, -9])
-        .unwrap();
-    assert_eq!(
-        out_mul,
-        vec![
-            wrap_w27(123_456i128 * 654_321),
-            wrap_w27(-i128::from(H) * 2),
-            -27
-        ]
-    );
+        let mut out_mul = vec![0i64; 3];
+        engine
+            .mul_w27(&mut out_mul, &[123_456, -H, 3], &[654_321, 2, -9])
+            .unwrap();
+        assert_eq!(
+            out_mul,
+            vec![
+                wrap_w27(123_456i128 * 654_321),
+                wrap_w27(-i128::from(H) * 2),
+                -27
+            ]
+        );
 
-    // Canonical Float54 values (mantissa in [min_normal, max_mag], fractional_trits = 44):
-    // 1.0 = 3^44 * 3^(0-44), 2.0 = (2*3^43) * 3^(1-44), 3.0 = 3^44 * 3^(1-44), 4.0 = (4*3^43) * 3^(1-44)
-    let pow3_43: u128 = 3u128.pow(43);
-    let pow3_44: u128 = pow3_43 * 3;
-    let one = GpuFloat::finite(1, pow3_44, 0);
-    let two = GpuFloat::finite(1, pow3_43 * 2, 1);
-    let four = GpuFloat::finite(1, pow3_43 * 4, 1);
-    let three = GpuFloat::finite(1, pow3_44, 1);
+        // Canonical Float54 values (mantissa in [min_normal, max_mag], fractional_trits = 44):
+        // 1.0 = 3^44 * 3^(0-44), 2.0 = (2*3^43) * 3^(1-44), 3.0 = 3^44 * 3^(1-44), 4.0 = (4*3^43) * 3^(1-44)
+        let pow3_43: u128 = 3u128.pow(43);
+        let pow3_44: u128 = pow3_43 * 3;
+        let one = GpuFloat::finite(1, pow3_44, 0);
+        let two = GpuFloat::finite(1, pow3_43 * 2, 1);
+        let four = GpuFloat::finite(1, pow3_43 * 4, 1);
+        let three = GpuFloat::finite(1, pow3_44, 1);
 
-    let mut out_fadd = vec![one, two];
-    engine
-        .btf_binop(
-            GpuFloatOp::Fadd,
-            GpuFloatFormat::Float54,
-            &mut out_fadd,
-            &[two, one],
-        )
-        .unwrap();
-    assert_eq!(out_fadd, vec![three, three]);
+        let mut out_fadd = vec![one, two];
+        engine
+            .btf_binop(
+                GpuFloatOp::Fadd,
+                GpuFloatFormat::Float54,
+                &mut out_fadd,
+                &[two, one],
+            )
+            .unwrap();
+        assert_eq!(out_fadd, vec![three, three]);
 
-    let mut out_fmul = vec![two, three];
-    engine
-        .btf_binop(
-            GpuFloatOp::Fmul,
-            GpuFloatFormat::Float54,
-            &mut out_fmul,
-            &[two, one],
-        )
-        .unwrap();
-    assert_eq!(out_fmul, vec![four, three]);
+        let mut out_fsub = vec![four, three];
+        engine
+            .btf_binop(
+                GpuFloatOp::Fsub,
+                GpuFloatFormat::Float54,
+                &mut out_fsub,
+                &[one, one],
+            )
+            .unwrap();
+        assert_eq!(out_fsub, vec![three, two]);
 
-    let mut out_fdiv = vec![four, three];
-    engine
-        .btf_binop(
-            GpuFloatOp::Fdiv,
-            GpuFloatFormat::Float54,
-            &mut out_fdiv,
-            &[two, three],
-        )
-        .unwrap();
-    assert_eq!(out_fdiv, vec![two, one]);
+        let mut out_fmul = vec![two, three];
+        engine
+            .btf_binop(
+                GpuFloatOp::Fmul,
+                GpuFloatFormat::Float54,
+                &mut out_fmul,
+                &[two, one],
+            )
+            .unwrap();
+        assert_eq!(out_fmul, vec![four, three]);
 
-    let mut out_fsqrt = vec![four, one, GpuFloat::zero()];
-    engine
-        .btf_unary(GpuFloatOp::Fsqrt, GpuFloatFormat::Float54, &mut out_fsqrt)
-        .unwrap();
-    assert_eq!(out_fsqrt, vec![two, one, GpuFloat::zero()]);
+        let mut out_fdiv = vec![four, three];
+        engine
+            .btf_binop(
+                GpuFloatOp::Fdiv,
+                GpuFloatFormat::Float54,
+                &mut out_fdiv,
+                &[two, three],
+            )
+            .unwrap();
+        assert_eq!(out_fdiv, vec![two, one]);
+
+        let mut out_fsqrt = vec![four, one, GpuFloat::zero()];
+        engine
+            .btf_unary(GpuFloatOp::Fsqrt, GpuFloatFormat::Float54, &mut out_fsqrt)
+            .unwrap();
+        assert_eq!(out_fsqrt, vec![two, one, GpuFloat::zero()]);
+    }
+
+    // Exercise both primary DX12 hardware adapter and WARP software fallback (CI runner).
+    verify_adapter(false);
+    verify_adapter(true);
+
+    // Concurrent DX12 FXC WARP pipeline compilation across threads must stay heap-safe.
+    let handles: Vec<_> = (0..2)
+        .map(|_| std::thread::spawn(|| verify_adapter(true)))
+        .collect();
+    for handle in handles {
+        handle.join().unwrap();
+    }
 }

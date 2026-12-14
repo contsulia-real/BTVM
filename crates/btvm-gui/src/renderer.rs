@@ -109,7 +109,7 @@ struct WindowTarget {
     textures: HashMap<i64, GpuTexture>,
     next_tex_id: i64,
     frame_seq: i64,
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "windows"))]
     configure_count: usize,
 }
 
@@ -271,7 +271,7 @@ impl Wgpu2dRenderer {
                 textures: HashMap::new(),
                 next_tex_id: 1,
                 frame_seq: 0,
-                #[cfg(test)]
+                #[cfg(all(test, target_os = "windows"))]
                 configure_count: 1,
             },
         );
@@ -318,7 +318,7 @@ impl Wgpu2dRenderer {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "windows"))]
     pub(crate) fn target_configure_count(&self, win_id: i64) -> Option<usize> {
         self.targets.get(&win_id).map(|t| t.configure_count)
     }
@@ -574,7 +574,7 @@ impl Wgpu2dRenderer {
 
         if target.needs_configure {
             target.surface.configure(device, &target.config);
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "windows"))]
             {
                 target.configure_count += 1;
             }
@@ -586,7 +586,7 @@ impl Wgpu2dRenderer {
             | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
                 target.surface.configure(device, &target.config);
-                #[cfg(test)]
+                #[cfg(all(test, target_os = "windows"))]
                 {
                     target.configure_count += 1;
                 }

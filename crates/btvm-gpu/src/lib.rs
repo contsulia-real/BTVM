@@ -65,14 +65,19 @@ pub struct GpuEngine {
     lut3: wgpu::ComputePipeline,
     packed_not: wgpu::ComputePipeline,
     packed_logic: wgpu::ComputePipeline,
-    pub(crate) btf_compute: wgpu::ComputePipeline,
+    btf_binop: OnceLock<wgpu::ComputePipeline>,
+    btf_fsqrt: OnceLock<wgpu::ComputePipeline>,
     scratch: Mutex<ScratchBuffers>,
 }
 
 static GLOBAL_ENGINE: OnceLock<Option<Arc<GpuEngine>>> = OnceLock::new();
 static GLOBAL_PROBE: OnceLock<Option<GpuInfo>> = OnceLock::new();
+static PIPELINE_COMPILE_LOCK: Mutex<()> = Mutex::new(());
 
 fn build_pipeline(device: &wgpu::Device, label: &str, source: &str) -> wgpu::ComputePipeline {
+    let _guard = PIPELINE_COMPILE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -99,11 +104,6 @@ impl GpuEngine {
         let packed_not = build_pipeline(&device, "btvm_packed_not", shaders::packed_not_wgsl());
         let packed_logic =
             build_pipeline(&device, "btvm_packed_logic", shaders::packed_logic_wgsl());
-        let btf_compute = build_pipeline(
-            &device,
-            "btvm_btf_compute",
-            &shaders_btf::btf_compute_wgsl(),
-        );
 
         Self {
             info,
@@ -118,9 +118,30 @@ impl GpuEngine {
             lut3,
             packed_not,
             packed_logic,
-            btf_compute,
+            btf_binop: OnceLock::new(),
+            btf_fsqrt: OnceLock::new(),
             scratch: Mutex::new(ScratchBuffers::default()),
         }
+    }
+
+    pub(crate) fn btf_binop_pipeline(&self) -> &wgpu::ComputePipeline {
+        self.btf_binop.get_or_init(|| {
+            build_pipeline(
+                &self.device,
+                "btvm_btf_binop",
+                &shaders_btf::btf_binop_wgsl(),
+            )
+        })
+    }
+
+    pub(crate) fn btf_fsqrt_pipeline(&self) -> &wgpu::ComputePipeline {
+        self.btf_fsqrt.get_or_init(|| {
+            build_pipeline(
+                &self.device,
+                "btvm_btf_fsqrt",
+                &shaders_btf::btf_fsqrt_wgsl(),
+            )
+        })
     }
 
     /// Attaches BTVM compute pipelines directly to a host/game-engine-owned `wgpu::Device`

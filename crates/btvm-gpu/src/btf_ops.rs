@@ -118,7 +118,7 @@ impl GpuEngine {
             GpuFloatOp::Fdiv => 3u32,
             GpuFloatOp::Fsqrt => return Err("FSQRT is unary".into()),
         };
-        self.dispatch_btf(op_code, fmt, out, Some(rhs))
+        self.dispatch_btf_binop(op_code, fmt, out, rhs)
     }
 
     pub fn btf_unary(
@@ -130,24 +130,15 @@ impl GpuEngine {
         if out.is_empty() {
             return Ok(());
         }
-        let op_code = match op {
-            GpuFloatOp::Fsqrt => 4u32,
+        match op {
+            GpuFloatOp::Fsqrt => {}
             _ => return Err("unsupported unary BTF op on GPU".into()),
-        };
-        self.dispatch_btf(op_code, fmt, out, None)
-    }
-
-    fn dispatch_btf(
-        &self,
-        op_code: u32,
-        fmt: GpuFloatFormat,
-        out: &mut [GpuFloat],
-        rhs: Option<&[GpuFloat]>,
-    ) -> Result<(), String> {
+        }
         let fmt_code = match fmt {
             GpuFloatFormat::Float27 => 0u32,
             GpuFloatFormat::Float54 => 1u32,
         };
+        let pipeline = self.btf_fsqrt_pipeline();
         let mut scratch = self.scratch.lock().map_err(|_| "gpu lock poisoned")?;
         let sb = &mut *scratch;
         for start in (0..out.len()).step_by(GPU_MAX_FLOAT_ELEMS) {
@@ -160,11 +151,68 @@ impl GpuEngine {
                 BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
                 "btvm_btf_out",
             );
-            let rhs_bytes = if rhs.is_some() { bytes } else { 32 };
+            let staging = ensure_slot(
+                &self.device,
+                &mut sb.staging,
+                bytes,
+                BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+                "btvm_staging",
+            );
+            let params = ensure_uniform(&self.device, &mut sb.params, 16, "btvm_params");
+
+            self.queue
+                .write_buffer(buf_out, 0, bytemuck::cast_slice(&out[start..start + n]));
+            let p: [u32; 4] = [n as u32, fmt_code, 0, 0];
+            self.queue.write_buffer(params, 0, bytemuck::cast_slice(&p));
+
+            let entries = [
+                buf_entry(0, buf_out, bytes),
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: params.as_entire_binding(),
+                },
+            ];
+            let groups = (n as u32).div_ceil(WORKGROUP_SIZE);
+            let sub = self.submit_and_copy(pipeline, &entries, groups, buf_out, staging, bytes);
+            readback_bytes(
+                &self.device,
+                staging,
+                bytes,
+                bytemuck::cast_slice_mut(&mut out[start..start + n]),
+                sub,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn dispatch_btf_binop(
+        &self,
+        op_code: u32,
+        fmt: GpuFloatFormat,
+        out: &mut [GpuFloat],
+        rhs: &[GpuFloat],
+    ) -> Result<(), String> {
+        let fmt_code = match fmt {
+            GpuFloatFormat::Float27 => 0u32,
+            GpuFloatFormat::Float54 => 1u32,
+        };
+        let pipeline = self.btf_binop_pipeline();
+        let mut scratch = self.scratch.lock().map_err(|_| "gpu lock poisoned")?;
+        let sb = &mut *scratch;
+        for start in (0..out.len()).step_by(GPU_MAX_FLOAT_ELEMS) {
+            let n = (out.len() - start).min(GPU_MAX_FLOAT_ELEMS);
+            let bytes = (n * size_of::<GpuFloat>()) as u64;
+            let buf_out = ensure_slot(
+                &self.device,
+                &mut sb.out,
+                bytes,
+                BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+                "btvm_btf_out",
+            );
             let buf_rhs = ensure_slot(
                 &self.device,
                 &mut sb.in_b,
-                rhs_bytes,
+                bytes,
                 BufferUsages::STORAGE | BufferUsages::COPY_DST,
                 "btvm_btf_rhs",
             );
@@ -179,24 +227,21 @@ impl GpuEngine {
 
             self.queue
                 .write_buffer(buf_out, 0, bytemuck::cast_slice(&out[start..start + n]));
-            if let Some(r) = rhs {
-                self.queue
-                    .write_buffer(buf_rhs, 0, bytemuck::cast_slice(&r[start..start + n]));
-            }
+            self.queue
+                .write_buffer(buf_rhs, 0, bytemuck::cast_slice(&rhs[start..start + n]));
             let p: [u32; 4] = [n as u32, op_code, fmt_code, 0];
             self.queue.write_buffer(params, 0, bytemuck::cast_slice(&p));
 
             let entries = [
                 buf_entry(0, buf_out, bytes),
-                buf_entry(1, buf_rhs, rhs_bytes),
+                buf_entry(1, buf_rhs, bytes),
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: params.as_entire_binding(),
                 },
             ];
             let groups = (n as u32).div_ceil(WORKGROUP_SIZE);
-            let sub =
-                self.submit_and_copy(&self.btf_compute, &entries, groups, buf_out, staging, bytes);
+            let sub = self.submit_and_copy(pipeline, &entries, groups, buf_out, staging, bytes);
             readback_bytes(
                 &self.device,
                 staging,

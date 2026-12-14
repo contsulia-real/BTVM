@@ -1,7 +1,6 @@
 //! Portable core-WGSL compute shaders for BTF `Float27` and `Float54` (`FADD`/`FSUB`/`FMUL`/`FDIV`/`FSQRT`).
 
-pub(crate) fn btf_compute_wgsl() -> String {
-    r#"
+const BTF_U256_COMMON: &str = r#"
 struct GpuFloat {
     tag: u32,
     sign: i32,
@@ -27,16 +26,6 @@ const TAG_ZERO: u32 = 0u;
 const TAG_FINITE: u32 = 1u;
 const TAG_INF: u32 = 2u;
 const TAG_NAN: u32 = 3u;
-
-const OP_FADD: u32 = 0u;
-const OP_FSUB: u32 = 1u;
-const OP_FMUL: u32 = 2u;
-const OP_FDIV: u32 = 3u;
-const OP_FSQRT: u32 = 4u;
-
-@group(0) @binding(0) var<storage, read_write> out_buf: array<GpuFloat>;
-@group(0) @binding(1) var<storage, read> rhs_buf: array<GpuFloat>;
-@group(0) @binding(2) var<uniform> params: vec4<u32>;
 
 fn u256_zero() -> U256 {
     return U256(0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
@@ -119,32 +108,6 @@ fn u256_shl2(a: U256) -> U256 {
         (a.w5 << 2u) | (a.w4 >> 30u),
         (a.w6 << 2u) | (a.w5 >> 30u),
         (a.w7 << 2u) | (a.w6 >> 30u),
-    );
-}
-
-fn u256_shr_word(a: U256, idx: u32, bs: u32) -> u32 {
-    if (idx >= 8u) { return 0u; }
-    var w = u256_get(a, idx) >> bs;
-    if (bs > 0u && (idx + 1u) < 8u) {
-        w |= u256_get(a, idx + 1u) << (32u - bs);
-    }
-    return w;
-}
-
-fn u256_shr(a: U256, shift: u32) -> U256 {
-    if (shift == 0u) { return a; }
-    if (shift >= 256u) { return u256_zero(); }
-    let ws = shift >> 5u;
-    let bs = shift & 31u;
-    return U256(
-        u256_shr_word(a, ws, bs),
-        u256_shr_word(a, ws + 1u, bs),
-        u256_shr_word(a, ws + 2u, bs),
-        u256_shr_word(a, ws + 3u, bs),
-        u256_shr_word(a, ws + 4u, bs),
-        u256_shr_word(a, ws + 5u, bs),
-        u256_shr_word(a, ws + 6u, bs),
-        u256_shr_word(a, ws + 7u, bs),
     );
 }
 
@@ -241,97 +204,49 @@ fn u256_mul_u32(a: U256, rhs: u32) -> U256 {
     return U256(r0.x, r1.x, r2.x, r3.x, r4.x, r5.x, r6.x, r7.x);
 }
 
+fn u256_shl_words(m: U256, k: u32) -> U256 {
+    switch (k) {
+        case 0u: { return m; }
+        case 1u: { return U256(0u, m.w0, m.w1, m.w2, m.w3, m.w4, m.w5, m.w6); }
+        case 2u: { return U256(0u, 0u, m.w0, m.w1, m.w2, m.w3, m.w4, m.w5); }
+        case 3u: { return U256(0u, 0u, 0u, m.w0, m.w1, m.w2, m.w3, m.w4); }
+        case 4u: { return U256(0u, 0u, 0u, 0u, m.w0, m.w1, m.w2, m.w3); }
+        case 5u: { return U256(0u, 0u, 0u, 0u, 0u, m.w0, m.w1, m.w2); }
+        case 6u: { return U256(0u, 0u, 0u, 0u, 0u, 0u, m.w0, m.w1); }
+        case 7u: { return U256(0u, 0u, 0u, 0u, 0u, 0u, 0u, m.w0); }
+        default: { return u256_zero(); }
+    }
+}
+
 fn u256_mul(a: U256, b: U256) -> U256 {
     var prod = u256_zero();
-    if (b.w0 != 0u) {
-        prod = u256_mul_u32(a, b.w0);
-    }
-    if (b.w1 != 0u) {
-        let m = u256_mul_u32(a, b.w1);
-        prod = u256_add(prod, U256(0u, m.w0, m.w1, m.w2, m.w3, m.w4, m.w5, m.w6));
-    }
-    if (b.w2 != 0u) {
-        let m = u256_mul_u32(a, b.w2);
-        prod = u256_add(prod, U256(0u, 0u, m.w0, m.w1, m.w2, m.w3, m.w4, m.w5));
-    }
-    if (b.w3 != 0u) {
-        let m = u256_mul_u32(a, b.w3);
-        prod = u256_add(prod, U256(0u, 0u, 0u, m.w0, m.w1, m.w2, m.w3, m.w4));
-    }
-    if (b.w4 != 0u) {
-        let m = u256_mul_u32(a, b.w4);
-        prod = u256_add(prod, U256(0u, 0u, 0u, 0u, m.w0, m.w1, m.w2, m.w3));
-    }
-    if (b.w5 != 0u) {
-        let m = u256_mul_u32(a, b.w5);
-        prod = u256_add(prod, U256(0u, 0u, 0u, 0u, 0u, m.w0, m.w1, m.w2));
-    }
-    if (b.w6 != 0u) {
-        let m = u256_mul_u32(a, b.w6);
-        prod = u256_add(prod, U256(0u, 0u, 0u, 0u, 0u, 0u, m.w0, m.w1));
-    }
-    if (b.w7 != 0u) {
-        let m = u256_mul_u32(a, b.w7);
-        prod = u256_add(prod, U256(0u, 0u, 0u, 0u, 0u, 0u, 0u, m.w0));
+    for (var k = 0u; k < 8u; k++) {
+        let wk = u256_get(b, k);
+        if (wk != 0u) {
+            prod = u256_add(prod, u256_shl_words(u256_mul_u32(a, wk), k));
+        }
     }
     return prod;
 }
 
-struct DivRem {
-    q: U256,
-    r: U256,
+fn div3_step(x: u32, rem: u32) -> vec2<u32> {
+    let qx = x / 3u;
+    let rx = x - qx * 3u;
+    let s = rem + rx;
+    let extra = select(0u, 1u, s >= 3u);
+    return vec2<u32>(rem * 0x55555555u + qx + extra, s - extra * 3u);
 }
 
-fn u256_div_rem(num: U256, den: U256) -> DivRem {
-    if (u256_cmp(num, den) < 0) {
-        return DivRem(u256_zero(), num);
-    }
-    if (den.w0 == 1u
-        && (den.w1 | den.w2 | den.w3 | den.w4 | den.w5 | den.w6 | den.w7) == 0u)
-    {
-        return DivRem(num, u256_zero());
-    }
-    let nb = u256_bits(num);
-    let db = u256_bits(den);
-    let diff = nb - db;
-    var q = u256_zero();
-    var r = u256_shr(num, diff + 1u);
-    for (var bit: i32 = i32(diff); bit >= 0; bit--) {
-        r = u256_shl1(r);
-        let wi = u32(bit) >> 5u;
-        let bi = u32(bit) & 31u;
-        r.w0 |= (u256_get(num, wi) >> bi) & 1u;
-        q = u256_shl1(q);
-        if (u256_cmp(r, den) >= 0) {
-            r = u256_sub(r, den);
-            q.w0 |= 1u;
-        }
-    }
-    return DivRem(q, r);
-}
-
-fn u256_isqrt(x: U256) -> U256 {
-    let bits = u256_bits(x);
-    if (bits == 0u) { return u256_zero(); }
-    var q = u256_zero();
-    var r = u256_zero();
-    var pair: i32 = i32((bits - 1u) >> 1u);
-    while (pair >= 0) {
-        let b_hi = u32(pair) * 2u + 1u;
-        let b_lo = u32(pair) * 2u;
-        let hi_bit = (u256_get(x, b_hi >> 5u) >> (b_hi & 31u)) & 1u;
-        let lo_bit = (u256_get(x, b_lo >> 5u) >> (b_lo & 31u)) & 1u;
-        r = u256_shl2(r);
-        r.w0 |= (hi_bit << 1u) | lo_bit;
-        let trial = u256_add_u32(u256_shl2(q), 1u);
-        q = u256_shl1(q);
-        if (u256_cmp(r, trial) >= 0) {
-            r = u256_sub(r, trial);
-            q.w0 |= 1u;
-        }
-        pair--;
-    }
-    return q;
+fn u256_div3(a: U256) -> U256 {
+    let d7 = div3_step(a.w7, 0u);
+    let d6 = div3_step(a.w6, d7.y);
+    let d5 = div3_step(a.w5, d6.y);
+    let d4 = div3_step(a.w4, d5.y);
+    let d3 = div3_step(a.w3, d4.y);
+    let d2 = div3_step(a.w2, d3.y);
+    let d1 = div3_step(a.w1, d2.y);
+    let d0 = div3_step(a.w0, d1.y);
+    return U256(d0.x, d1.x, d2.x, d3.x, d4.x, d5.x, d6.x, d7.x);
 }
 
 fn pow3_lo(k: u32) -> u32 {
@@ -449,37 +364,109 @@ fn finish_round(sign: i32, q: U256, exp: i32, fmt: u32, round_up: bool) -> GpuFl
     }
     return GpuFloat(TAG_FINITE, sign, out_exp, 0u, u256_to_vec4(mag));
 }
+"#;
 
-fn round_scaled(sign: i32, num_in: U256, den_in: U256, scale: i32, fmt: u32) -> GpuFloat {
-    if (u256_is_zero(num_in)) {
+pub(crate) fn btf_binop_wgsl() -> String {
+    format!(
+        r#"{BTF_U256_COMMON}
+const OP_FADD: u32 = 0u;
+const OP_FSUB: u32 = 1u;
+const OP_FMUL: u32 = 2u;
+const OP_FDIV: u32 = 3u;
+
+@group(0) @binding(0) var<storage, read_write> out_buf: array<GpuFloat>;
+@group(0) @binding(1) var<storage, read> rhs_buf: array<GpuFloat>;
+@group(0) @binding(2) var<uniform> params: vec4<u32>;
+
+fn u256_shr_word(a: U256, idx: u32, bs: u32) -> u32 {{
+    if (idx >= 8u) {{ return 0u; }}
+    var w = u256_get(a, idx) >> bs;
+    if (bs > 0u && (idx + 1u) < 8u) {{
+        w |= u256_get(a, idx + 1u) << (32u - bs);
+    }}
+    return w;
+}}
+
+fn u256_shr(a: U256, shift: u32) -> U256 {{
+    if (shift == 0u) {{ return a; }}
+    if (shift >= 256u) {{ return u256_zero(); }}
+    let ws = shift >> 5u;
+    let bs = shift & 31u;
+    return U256(
+        u256_shr_word(a, ws, bs),
+        u256_shr_word(a, ws + 1u, bs),
+        u256_shr_word(a, ws + 2u, bs),
+        u256_shr_word(a, ws + 3u, bs),
+        u256_shr_word(a, ws + 4u, bs),
+        u256_shr_word(a, ws + 5u, bs),
+        u256_shr_word(a, ws + 6u, bs),
+        u256_shr_word(a, ws + 7u, bs),
+    );
+}}
+
+struct DivRem {{
+    q: U256,
+    r: U256,
+}}
+
+fn u256_div_rem(num: U256, den: U256) -> DivRem {{
+    if (u256_cmp(num, den) < 0) {{
+        return DivRem(u256_zero(), num);
+    }}
+    if (den.w0 == 1u
+        && (den.w1 | den.w2 | den.w3 | den.w4 | den.w5 | den.w6 | den.w7) == 0u)
+    {{
+        return DivRem(num, u256_zero());
+    }}
+    let nb = u256_bits(num);
+    let db = u256_bits(den);
+    let diff = nb - db;
+    var q = u256_zero();
+    var r = u256_shr(num, diff + 1u);
+    for (var bit: i32 = i32(diff); bit >= 0; bit--) {{
+        r = u256_shl1(r);
+        let wi = u32(bit) >> 5u;
+        let bi = u32(bit) & 31u;
+        r.w0 |= (u256_get(num, wi) >> bi) & 1u;
+        q = u256_shl1(q);
+        if (u256_cmp(r, den) >= 0) {{
+            r = u256_sub(r, den);
+            q.w0 |= 1u;
+        }}
+    }}
+    return DivRem(q, r);
+}}
+
+fn round_scaled(sign: i32, num_in: U256, den_in: U256, scale: i32, fmt: u32) -> GpuFloat {{
+    if (u256_is_zero(num_in)) {{
         return make_zero();
-    }
+    }}
     var num = num_in;
     var den = den_in;
     let log_diff = u256_log3(num) - u256_log3(den);
     let power = u256_pow3(u32(abs(log_diff)));
     var below_power = false;
-    if (log_diff >= 0) {
+    if (log_diff >= 0) {{
         below_power = u256_cmp(num, u256_mul(den, power)) < 0;
-    } else {
+    }} else {{
         below_power = u256_cmp(u256_mul(num, power), den) < 0;
-    }
+    }}
     let order = scale + log_diff - select(0, 1, below_power);
-    if (order > fmt_e_max(fmt)) {
+    if (order > fmt_e_max(fmt)) {{
         return make_inf(sign);
-    }
+    }}
     let prec = i32(fmt_precision(fmt));
-    if (order < fmt_e_min(fmt) - prec) {
+    if (order < fmt_e_min(fmt) - prec) {{
         return make_zero();
-    }
+    }}
     var exp = max(order, fmt_e_min(fmt));
     let frac = prec - 1;
     let shift = scale - exp + frac;
-    if (shift >= 0) {
+    if (shift >= 0) {{
         num = u256_mul(num, u256_pow3(u32(shift)));
-    } else {
+    }} else {{
         den = u256_mul(den, u256_pow3(u32(-shift)));
-    }
+    }}
     let qr = u256_div_rem(num, den);
     var q = qr.q;
     let rem = qr.r;
@@ -487,104 +474,174 @@ fn round_scaled(sign: i32, num_in: U256, den_in: U256, scale: i32, fmt: u32) -> 
     let max_m = fmt_max_mag(fmt);
     let max_plus_2 = u256_add_u32(max_m, 2u);
     var midpoint_factor = 1u;
-    if (u256_cmp(q, max_plus_2) >= 0) {
-        q = u256_div_rem(q, U256(3u, 0u, 0u, 0u, 0u, 0u, 0u, 0u)).q;
+    if (u256_cmp(q, max_plus_2) >= 0) {{
+        q = u256_div3(q);
         exp += 1;
         midpoint_factor = 3u;
-    }
-    if (exp > fmt_e_max(fmt)) {
+    }}
+    if (exp > fmt_e_max(fmt)) {{
         return make_inf(sign);
-    }
+    }}
 
     var midpoint = u256_shl1(u256_add_u32(max_m, 1u));
-    if (u256_cmp(q, max_m) < 0) {
+    if (u256_cmp(q, max_m) < 0) {{
         midpoint = u256_add_u32(u256_shl1(q), 1u);
-    }
+    }}
     let mp_scaled = u256_mul_u32(midpoint, midpoint_factor);
     let two_q_orig = u256_shl1(qr.q);
     var round_up = false;
-    if (u256_cmp(mp_scaled, two_q_orig) < 0) {
+    if (u256_cmp(mp_scaled, two_q_orig) < 0) {{
         round_up = true;
-    } else {
+    }} else {{
         let diff = u256_sub(mp_scaled, two_q_orig);
         let lhs = u256_shl1(rem);
         let rhs = u256_mul(den, diff);
         round_up = u256_cmp(lhs, rhs) > 0;
-    }
+    }}
     return finish_round(sign, q, exp, fmt, round_up);
+}}
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
+    let idx = gid.x;
+    if (idx >= params.x) {{ return; }}
+    let a = out_buf[idx];
+    var b = rhs_buf[idx];
+    let op = params.y;
+    let fmt = params.z;
+
+    if (op == OP_FSUB && (b.tag == TAG_INF || b.tag == TAG_FINITE)) {{
+        b.sign = -b.sign;
+    }}
+
+    var need_round = false;
+    var res = make_nan();
+    var r_sign = 0;
+    var r_num = u256_zero();
+    var r_den = u256_one();
+    var r_scale = 0;
+
+    if (op == OP_FADD || op == OP_FSUB) {{
+        if (a.tag == TAG_NAN || b.tag == TAG_NAN) {{
+            res = make_nan();
+        }} else if (a.tag == TAG_INF && b.tag == TAG_INF && a.sign != b.sign) {{
+            res = make_nan();
+        }} else if (a.tag == TAG_INF) {{
+            res = a;
+        }} else if (b.tag == TAG_INF) {{
+            res = b;
+        }} else if (a.tag == TAG_ZERO) {{
+            res = b;
+        }} else if (b.tag == TAG_ZERO) {{
+            res = a;
+        }} else {{
+            let gap = abs(a.exp - b.exp);
+            let prec = i32(fmt_precision(fmt));
+            if (gap > prec) {{
+                if (a.exp > b.exp) {{ res = a; }} else {{ res = b; }}
+            }} else {{
+                var ma = u256_from_vec4(a.mag);
+                var mb = u256_from_vec4(b.mag);
+                if (a.exp > b.exp) {{
+                    ma = u256_mul(ma, u256_pow3(u32(gap)));
+                }} else if (b.exp > a.exp) {{
+                    mb = u256_mul(mb, u256_pow3(u32(gap)));
+                }}
+                r_sign = a.sign;
+                if (a.sign == b.sign) {{
+                    r_num = u256_add(ma, mb);
+                }} else if (u256_cmp(ma, mb) >= 0) {{
+                    r_num = u256_sub(ma, mb);
+                }} else {{
+                    r_sign = b.sign;
+                    r_num = u256_sub(mb, ma);
+                }}
+                r_scale = min(a.exp, b.exp) - (prec - 1);
+                need_round = true;
+            }}
+        }}
+    }} else if (op == OP_FMUL) {{
+        if (a.tag == TAG_NAN || b.tag == TAG_NAN) {{
+            res = make_nan();
+        }} else if ((a.tag == TAG_ZERO && b.tag == TAG_INF) || (a.tag == TAG_INF && b.tag == TAG_ZERO)) {{
+            res = make_nan();
+        }} else if (a.tag == TAG_ZERO || b.tag == TAG_ZERO) {{
+            res = make_zero();
+        }} else if (a.tag == TAG_INF || b.tag == TAG_INF) {{
+            res = make_inf(a.sign * b.sign);
+        }} else {{
+            let frac = i32(fmt_precision(fmt)) - 1;
+            r_sign = a.sign * b.sign;
+            r_num = u256_mul(u256_from_vec4(a.mag), u256_from_vec4(b.mag));
+            r_scale = a.exp + b.exp - 2 * frac;
+            need_round = true;
+        }}
+    }} else if (op == OP_FDIV) {{
+        if (a.tag == TAG_NAN || b.tag == TAG_NAN) {{
+            res = make_nan();
+        }} else if ((a.tag == TAG_ZERO && b.tag == TAG_ZERO) || (a.tag == TAG_INF && b.tag == TAG_INF)) {{
+            res = make_nan();
+        }} else if (a.tag == TAG_ZERO || b.tag == TAG_INF) {{
+            res = make_zero();
+        }} else if (b.tag == TAG_ZERO) {{
+            res = make_inf(a.sign);
+        }} else if (a.tag == TAG_INF) {{
+            res = make_inf(a.sign * b.sign);
+        }} else {{
+            r_sign = a.sign * b.sign;
+            r_num = u256_from_vec4(a.mag);
+            r_den = u256_from_vec4(b.mag);
+            r_scale = a.exp - b.exp;
+            need_round = true;
+        }}
+    }}
+
+    if (need_round) {{
+        res = round_scaled(r_sign, r_num, r_den, r_scale, fmt);
+    }}
+    out_buf[idx] = res;
+}}
+"#
+    )
 }
 
-fn btf_fneg(a: GpuFloat) -> GpuFloat {
-    if (a.tag == TAG_INF || a.tag == TAG_FINITE) {
-        return GpuFloat(a.tag, -a.sign, a.exp, 0u, a.mag);
-    }
-    return a;
-}
+pub(crate) fn btf_fsqrt_wgsl() -> String {
+    format!(
+        r#"{BTF_U256_COMMON}
+@group(0) @binding(0) var<storage, read_write> out_buf: array<GpuFloat>;
+@group(0) @binding(1) var<uniform> params: vec4<u32>;
 
-fn btf_fadd(a: GpuFloat, b: GpuFloat, fmt: u32) -> GpuFloat {
-    if (a.tag == TAG_NAN || b.tag == TAG_NAN) { return make_nan(); }
-    if (a.tag == TAG_INF && b.tag == TAG_INF && a.sign != b.sign) { return make_nan(); }
-    if (a.tag == TAG_INF) { return a; }
-    if (b.tag == TAG_INF) { return b; }
-    if (a.tag == TAG_ZERO) { return b; }
-    if (b.tag == TAG_ZERO) { return a; }
+fn u256_isqrt(x: U256) -> U256 {{
+    let bits = u256_bits(x);
+    if (bits == 0u) {{ return u256_zero(); }}
+    var q = u256_zero();
+    var r = u256_zero();
+    var pair: i32 = i32((bits - 1u) >> 1u);
+    while (pair >= 0) {{
+        let b_hi = u32(pair) * 2u + 1u;
+        let b_lo = u32(pair) * 2u;
+        let hi_bit = (u256_get(x, b_hi >> 5u) >> (b_hi & 31u)) & 1u;
+        let lo_bit = (u256_get(x, b_lo >> 5u) >> (b_lo & 31u)) & 1u;
+        r = u256_shl2(r);
+        r.w0 |= (hi_bit << 1u) | lo_bit;
+        let trial = u256_add_u32(u256_shl2(q), 1u);
+        q = u256_shl1(q);
+        if (u256_cmp(r, trial) >= 0) {{
+            r = u256_sub(r, trial);
+            q.w0 |= 1u;
+        }}
+        pair--;
+    }}
+    return q;
+}}
 
-    let gap = abs(a.exp - b.exp);
-    let prec = i32(fmt_precision(fmt));
-    if (gap > prec) {
-        if (a.exp > b.exp) { return a; }
-        return b;
-    }
-    var ma = u256_from_vec4(a.mag);
-    var mb = u256_from_vec4(b.mag);
-    if (a.exp > b.exp) {
-        ma = u256_mul(ma, u256_pow3(u32(gap)));
-    } else if (b.exp > a.exp) {
-        mb = u256_mul(mb, u256_pow3(u32(gap)));
-    }
-    var sign = a.sign;
-    var mag = u256_zero();
-    if (a.sign == b.sign) {
-        mag = u256_add(ma, mb);
-    } else if (u256_cmp(ma, mb) >= 0) {
-        mag = u256_sub(ma, mb);
-    } else {
-        sign = b.sign;
-        mag = u256_sub(mb, ma);
-    }
-    return round_scaled(sign, mag, u256_one(), min(a.exp, b.exp) - (prec - 1), fmt);
-}
-
-fn btf_fmul(a: GpuFloat, b: GpuFloat, fmt: u32) -> GpuFloat {
-    if (a.tag == TAG_NAN || b.tag == TAG_NAN) { return make_nan(); }
-    if ((a.tag == TAG_ZERO && b.tag == TAG_INF) || (a.tag == TAG_INF && b.tag == TAG_ZERO)) {
-        return make_nan();
-    }
-    if (a.tag == TAG_ZERO || b.tag == TAG_ZERO) { return make_zero(); }
-    if (a.tag == TAG_INF || b.tag == TAG_INF) { return make_inf(a.sign * b.sign); }
-    let frac = i32(fmt_precision(fmt)) - 1;
-    let prod = u256_mul(u256_from_vec4(a.mag), u256_from_vec4(b.mag));
-    return round_scaled(a.sign * b.sign, prod, u256_one(), a.exp + b.exp - 2 * frac, fmt);
-}
-
-fn btf_fdiv(a: GpuFloat, b: GpuFloat, fmt: u32) -> GpuFloat {
-    if (a.tag == TAG_NAN || b.tag == TAG_NAN) { return make_nan(); }
-    if ((a.tag == TAG_ZERO && b.tag == TAG_ZERO) || (a.tag == TAG_INF && b.tag == TAG_INF)) {
-        return make_nan();
-    }
-    if (a.tag == TAG_ZERO || b.tag == TAG_INF) { return make_zero(); }
-    if (b.tag == TAG_ZERO) { return make_inf(a.sign); }
-    if (a.tag == TAG_INF) { return make_inf(a.sign * b.sign); }
-    return round_scaled(a.sign * b.sign, u256_from_vec4(a.mag), u256_from_vec4(b.mag), a.exp - b.exp, fmt);
-}
-
-fn div_euclid_2(x: i32) -> i32 {
+fn div_euclid_2(x: i32) -> i32 {{
     return select(x / 2, (x - 1) / 2, x < 0 && (x & 1) != 0);
-}
+}}
 
-fn btf_fsqrt(a: GpuFloat, fmt: u32) -> GpuFloat {
-    if (a.tag == TAG_ZERO || (a.tag == TAG_INF && a.sign == 1)) { return a; }
-    if (a.tag != TAG_FINITE || a.sign != 1) { return make_nan(); }
+fn btf_fsqrt(a: GpuFloat, fmt: u32) -> GpuFloat {{
+    if (a.tag == TAG_ZERO || (a.tag == TAG_INF && a.sign == 1)) {{ return a; }}
+    if (a.tag != TAG_FINITE || a.sign != 1) {{ return make_nan(); }}
 
     let mag = u256_from_vec4(a.mag);
     let frac = i32(fmt_precision(fmt)) - 1;
@@ -597,45 +654,31 @@ fn btf_fsqrt(a: GpuFloat, fmt: u32) -> GpuFloat {
     let max_m = fmt_max_mag(fmt);
     let max_plus_2 = u256_add_u32(max_m, 2u);
     var midpoint_factor = 1u;
-    if (u256_cmp(q, max_plus_2) >= 0) {
-        q = u256_div_rem(q, U256(3u, 0u, 0u, 0u, 0u, 0u, 0u, 0u)).q;
+    if (u256_cmp(q, max_plus_2) >= 0) {{
+        q = u256_div3(q);
         exp += 1;
         midpoint_factor = 3u;
-    }
-    if (exp > fmt_e_max(fmt)) {
+    }}
+    if (exp > fmt_e_max(fmt)) {{
         return make_inf(1);
-    }
+    }}
     var midpoint = u256_shl1(u256_add_u32(max_m, 1u));
-    if (u256_cmp(q, max_m) < 0) {
+    if (u256_cmp(q, max_m) < 0) {{
         midpoint = u256_add_u32(u256_shl1(q), 1u);
-    }
+    }}
     let mp = u256_mul_u32(midpoint, midpoint_factor);
     let lhs = u256_shl2(radicand);
     let rhs = u256_mul(mp, mp);
     let round_up = u256_cmp(lhs, rhs) > 0;
     return finish_round(1, q, exp, fmt, round_up);
-}
+}}
 
 @compute @workgroup_size(256)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let idx = gid.x;
-    if (idx >= params.x) { return; }
-    let a = out_buf[idx];
-    let op = params.y;
-    let fmt = params.z;
-    var res = a;
-    if (op == OP_FADD) {
-        res = btf_fadd(a, rhs_buf[idx], fmt);
-    } else if (op == OP_FSUB) {
-        res = btf_fadd(a, btf_fneg(rhs_buf[idx]), fmt);
-    } else if (op == OP_FMUL) {
-        res = btf_fmul(a, rhs_buf[idx], fmt);
-    } else if (op == OP_FDIV) {
-        res = btf_fdiv(a, rhs_buf[idx], fmt);
-    } else if (op == OP_FSQRT) {
-        res = btf_fsqrt(a, fmt);
-    }
-    out_buf[idx] = res;
-}
-"#.to_string()
+    if (idx >= params.x) {{ return; }}
+    out_buf[idx] = btf_fsqrt(out_buf[idx], params.y);
+}}
+"#
+    )
 }
