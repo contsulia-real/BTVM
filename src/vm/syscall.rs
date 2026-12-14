@@ -117,6 +117,9 @@ impl Vm {
         if (45..=52).contains(&nr) {
             return self.dispatch_gui_syscall(resp_addr, nr, args);
         }
+        if (54..=61).contains(&nr) {
+            return self.dispatch_quic_syscall(index, resp_addr, nr, args);
+        }
         SyscallOutcome::Done(self.dispatch_sync_syscall(index, resp_addr, nr, args))
     }
 

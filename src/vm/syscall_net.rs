@@ -3,16 +3,19 @@ use crate::host::{IoOpOutcome, SysError};
 use crate::memory::AccessKind;
 use crate::net::{
     MAX_NET_ADDR_BYTES, MAX_NET_HOST_BYTES, MAX_POLL_FDS, MAX_UDP_PACKET_BYTES, NET_CTL_LOCAL_ADDR,
-    NET_CTL_PEER_ADDR, NET_CTL_SET_NODELAY, NET_CTL_SET_NONBLOCK, NET_CTL_SET_READ_TIMEOUT,
-    NET_CTL_SET_WRITE_TIMEOUT, NET_CTL_SHUTDOWN, NetCtlResult, NetShutdown, PollEntry,
-    decode_poll_mask,
+    NET_CTL_PEER_ADDR, NET_CTL_SET_BROADCAST, NET_CTL_SET_NODELAY, NET_CTL_SET_NONBLOCK,
+    NET_CTL_SET_READ_TIMEOUT, NET_CTL_SET_WRITE_TIMEOUT, NET_CTL_SHUTDOWN, NET_CTL_TLS_UPGRADE,
+    NET_CTL_UDP_CONNECT, NetCtlResult, NetShutdown, PollEntry, decode_poll_mask,
 };
 
 use super::Vm;
 use super::syscall::SyscallOutcome;
 
 impl Vm {
-    fn read_net_w27_block<const N: usize>(&mut self, addr: i64) -> Result<[i64; N], SysError> {
+    pub(super) fn read_net_w27_block<const N: usize>(
+        &mut self,
+        addr: i64,
+    ) -> Result<[i64; N], SysError> {
         let trit_len = i128::from(N as i64) * 27;
         self.memory
             .check_range(i128::from(addr), trit_len, AccessKind::Read)
@@ -25,7 +28,12 @@ impl Vm {
         Ok(out)
     }
 
-    fn read_net_utf8(&mut self, ptr: i64, len: i64, max_bytes: i64) -> Result<String, SysError> {
+    pub(super) fn read_net_utf8(
+        &mut self,
+        ptr: i64,
+        len: i64,
+        max_bytes: i64,
+    ) -> Result<String, SysError> {
         if len < 1 || len > max_bytes {
             return Err(SysError::Einval);
         }
@@ -46,7 +54,12 @@ impl Vm {
         String::from_utf8(bytes).map_err(|_| SysError::Einval)
     }
 
-    fn validate_write_trytes(&self, buf: i64, cap: i64, resp_addr: i64) -> Result<(), SysError> {
+    pub(super) fn validate_write_trytes(
+        &self,
+        buf: i64,
+        cap: i64,
+        resp_addr: i64,
+    ) -> Result<(), SysError> {
         if cap < 0 {
             return Err(SysError::Einval);
         }
@@ -62,7 +75,7 @@ impl Vm {
         Ok(())
     }
 
-    fn write_trytes_slice(&mut self, buf: i64, cap: i64, bytes: &[u8]) -> i64 {
+    pub(super) fn write_trytes_slice(&mut self, buf: i64, cap: i64, bytes: &[u8]) -> i64 {
         let written = bytes.len().min(cap.max(0) as usize);
         if written > 0 {
             let memory = Self::exclusive(&mut self.memory);
@@ -96,7 +109,7 @@ impl Vm {
             // 41 SYS_NET_UDP_RECVFROM(udp_fd, desc_addr, mode, timeout_ms)
             41 => self.sys_net_udp_recvfrom(resp_addr, args),
             // 42 SYS_NET_CTL(fd, cmd, arg0, arg1)
-            42 => SyscallOutcome::Done(self.sys_net_ctl(resp_addr, args)),
+            42 => self.sys_net_ctl(resp_addr, args),
             // 43 SYS_NET_POLL(entries_buf, count, timeout_ms, -)
             43 => self.sys_net_poll(resp_addr, args),
             // 44 SYS_NET_RESOLVE(host_buf, host_len, out_buf, out_cap)
@@ -304,31 +317,55 @@ impl Vm {
         }
     }
 
-    fn sys_net_ctl(&mut self, resp_addr: i64, args: [i64; 4]) -> Result<(i64, i64), SysError> {
+    fn sys_net_ctl(&mut self, resp_addr: i64, args: [i64; 4]) -> SyscallOutcome {
         let [fd, cmd, arg0, arg1] = args;
-        match cmd {
-            NET_CTL_SHUTDOWN => {
-                let _ = NetShutdown::from_word(arg0)?;
+        if cmd == NET_CTL_TLS_UPGRADE {
+            let server_name = match self.read_net_utf8(arg0, arg1, MAX_NET_HOST_BYTES) {
+                Ok(name) => name,
+                Err(err) => return SyscallOutcome::Done(Err(err)),
+            };
+            return match self.host.net_tls_upgrade(fd, &server_name) {
+                IoOpOutcome::WouldBlock { timeout_ms } => SyscallOutcome::Wait { timeout_ms },
+                IoOpOutcome::Ready(Ok(())) => SyscallOutcome::Done(Ok((0, 0))),
+                IoOpOutcome::Ready(Err(err)) => SyscallOutcome::Done(Err(err)),
+            };
+        }
+        if cmd == NET_CTL_UDP_CONNECT {
+            let addr = match self.read_net_utf8(arg0, arg1, MAX_NET_ADDR_BYTES) {
+                Ok(addr) => addr,
+                Err(err) => return SyscallOutcome::Done(Err(err)),
+            };
+            return SyscallOutcome::Done(self.host.net_udp_connect(fd, &addr).map(|()| (0, 0)));
+        }
+        let res = (|| -> Result<(i64, i64), SysError> {
+            match cmd {
+                NET_CTL_SHUTDOWN => {
+                    let _ = NetShutdown::from_word(arg0)?;
+                }
+                NET_CTL_SET_NONBLOCK => {
+                    if !matches!(arg0, -1..=1) {
+                        return Err(SysError::Einval);
+                    }
+                }
+                NET_CTL_SET_READ_TIMEOUT
+                | NET_CTL_SET_WRITE_TIMEOUT
+                | NET_CTL_SET_NODELAY
+                | NET_CTL_SET_BROADCAST => {}
+                NET_CTL_LOCAL_ADDR | NET_CTL_PEER_ADDR => {
+                    self.validate_write_trytes(arg0, arg1, resp_addr)?;
+                }
+                _ => return Err(SysError::Einval),
             }
-            NET_CTL_SET_NONBLOCK => {
-                if !matches!(arg0, -1..=1) {
-                    return Err(SysError::Einval);
+            match self.host.net_ctl(fd, cmd, arg0, arg1)? {
+                NetCtlResult::Unit => Ok((0, 0)),
+                NetCtlResult::Addr(addr) => {
+                    let bytes = addr.as_bytes();
+                    let written = self.write_trytes_slice(arg0, arg1, bytes);
+                    Ok((written, bytes.len() as i64))
                 }
             }
-            NET_CTL_SET_READ_TIMEOUT | NET_CTL_SET_WRITE_TIMEOUT | NET_CTL_SET_NODELAY => {}
-            NET_CTL_LOCAL_ADDR | NET_CTL_PEER_ADDR => {
-                self.validate_write_trytes(arg0, arg1, resp_addr)?;
-            }
-            _ => return Err(SysError::Einval),
-        }
-        match self.host.net_ctl(fd, cmd, arg0, arg1)? {
-            NetCtlResult::Unit => Ok((0, 0)),
-            NetCtlResult::Addr(addr) => {
-                let bytes = addr.as_bytes();
-                let written = self.write_trytes_slice(arg0, arg1, bytes);
-                Ok((written, bytes.len() as i64))
-            }
-        }
+        })();
+        SyscallOutcome::Done(res)
     }
 
     fn sys_net_poll(&mut self, resp_addr: i64, args: [i64; 4]) -> SyscallOutcome {

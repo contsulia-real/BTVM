@@ -101,6 +101,77 @@ func bool_flag(enabled: bool) -> i27 {
     return 0
 }
 
+func write_fd_bytes(fd: i27, data: list<i9>) -> Result<i27, Error> {
+    if fd < 0 {
+        return Err(Error { code: sys.EBADF })
+    }
+    val n = data.len()
+    if n == 0 {
+        return Ok(0)
+    }
+    val resp = sys.syscall(sys.SYS_WRITE, fd, data.data_addr(), n, sys.IO_MODE_BYTE)
+    if resp.status != 0 {
+        return Err(Error { code: resp.status })
+    }
+    return Ok(resp.r0)
+}
+
+func udp_sendto_raw(fd: i27, addr: string, data_addr: i27, count: i27, mode: i27) -> Result<i27, Error> {
+    if fd < 0 {
+        return Err(Error { code: sys.EBADF })
+    }
+    var desc: vec<i27, 4> = [addr.data_addr(), addr.len(), data_addr, count]
+    val desc_addr = unsafe { ptr_of(desc).addr() }
+    val resp = sys.syscall(sys.SYS_NET_UDP_SENDTO, fd, desc_addr, mode, 0)
+    if resp.status != 0 {
+        return Err(Error { code: resp.status })
+    }
+    return Ok(resp.r0)
+}
+
+func udp_recvfrom_raw(fd: i27, data_addr: i27, data_cap: i27, mode: i27, timeout_ms: i27) -> Result<(i27, string), Error> {
+    val peer_cap: i27 = 128
+    val peer_addr = sys.mem_map(peer_cap * 9, sys.PERM_RW)?
+    var peer_buf = RawNetByteBuf { addr: peer_addr, cap: peer_cap }
+    var desc: vec<i27, 6> = [peer_buf.addr, peer_cap, data_addr, data_cap, 0, 0]
+    val desc_addr = unsafe { ptr_of(desc).addr() }
+    val resp = sys.syscall(sys.SYS_NET_UDP_RECVFROM, fd, desc_addr, mode, timeout_ms)
+    if resp.status != 0 {
+        return Err(Error { code: resp.status })
+    }
+    val recv_n = resp.r0
+    val peer_len = resp.r1
+    var peer_str = ""
+    if peer_len > 0 {
+        val copy_len = if peer_len < peer_cap { peer_len } else { peer_cap }
+        val out_paddr = peer_buf.addr
+        val out_pcap = peer_buf.cap
+        peer_buf.addr = 0
+        peer_buf.cap = 0
+        peer_str = unsafe { string.from_raw_parts(out_paddr, copy_len, out_pcap) }
+    }
+    return Ok((recv_n, peer_str))
+}
+
+func close_raw_fd(fd: i27) -> Result<unit, Error> {
+    val resp = sys.syscall(sys.SYS_CLOSE, fd, 0, 0, 0)
+    if resp.status != 0 {
+        return Err(Error { code: resp.status })
+    }
+    return Ok
+}
+
+func ctl_set_i27(fd: i27, cmd: i27, arg: i27) -> Result<unit, Error> {
+    if fd < 0 {
+        return Err(Error { code: sys.EBADF })
+    }
+    val resp = sys.syscall(sys.SYS_NET_CTL, fd, cmd, arg, 0)
+    if resp.status != 0 {
+        return Err(Error { code: resp.status })
+    }
+    return Ok
+}
+
 pub struct SocketAddr : Display + Eq + Clone {
     pub val host: string
     pub val port: i27
@@ -202,6 +273,14 @@ pub struct TcpStream : io.Read + io.Write {
         }
     }
 
+    pub func detached() -> TcpStream {
+        return TcpStream { fd: -1 }
+    }
+
+    pub func is_open(self) -> bool {
+        return self.fd >= 0
+    }
+
     pub func connect(addr: string) -> Result<TcpStream, Error> {
         return TcpStream.connect_timeout(addr, -1)
     }
@@ -212,6 +291,31 @@ pub struct TcpStream : io.Read + io.Write {
             return Err(Error { code: resp.status })
         }
         return Ok(TcpStream { fd: resp.r0 })
+    }
+
+    pub func connect_tls(addr: string, server_name: string) -> Result<TcpStream, Error> {
+        return TcpStream.connect_tls_timeout(addr, server_name, -1)
+    }
+
+    pub func connect_tls_timeout(addr: string, server_name: string, timeout_ms: i27) -> Result<TcpStream, Error> {
+        val stream = TcpStream.connect_timeout(addr, timeout_ms)?
+        if timeout_ms > 0 {
+            stream.set_read_timeout(timeout_ms)?
+            stream.set_write_timeout(timeout_ms)?
+        }
+        stream.upgrade_tls(server_name)?
+        return Ok(move stream)
+    }
+
+    pub func upgrade_tls(self, server_name: string) -> Result<unit, Error> {
+        if self.fd < 0 {
+            return Err(Error { code: sys.EBADF })
+        }
+        val resp = sys.syscall(sys.SYS_NET_CTL, self.fd, sys.NET_CTL_TLS_UPGRADE, server_name.data_addr(), server_name.len())
+        if resp.status != 0 {
+            return Err(Error { code: resp.status })
+        }
+        return Ok
     }
 
     pub func raw_fd(self) -> i27 {
@@ -226,18 +330,7 @@ pub struct TcpStream : io.Read + io.Write {
     }
 
     pub func write_bytes(var self, data: list<i9>) -> Result<i27, Error> {
-        if self.fd < 0 {
-            return Err(Error { code: sys.EBADF })
-        }
-        val n = data.len()
-        if n == 0 {
-            return Ok(0)
-        }
-        val resp = sys.syscall(sys.SYS_WRITE, self.fd, data.data_addr(), n, sys.IO_MODE_BYTE)
-        if resp.status != 0 {
-            return Err(Error { code: resp.status })
-        }
-        return Ok(resp.r0)
+        return write_fd_bytes(self.fd, data)
     }
 
     pub func write_all_bytes(var self, data: list<i9>) -> Result<unit, Error> {
@@ -311,58 +404,23 @@ pub struct TcpStream : io.Read + io.Write {
     }
 
     pub func shutdown(self, how: Shutdown) -> Result<unit, Error> {
-        if self.fd < 0 {
-            return Err(Error { code: sys.EBADF })
-        }
-        val resp = sys.syscall(sys.SYS_NET_CTL, self.fd, sys.NET_CTL_SHUTDOWN, how.to_code(), 0)
-        if resp.status != 0 {
-            return Err(Error { code: resp.status })
-        }
-        return Ok
+        return ctl_set_i27(self.fd, sys.NET_CTL_SHUTDOWN, how.to_code())
     }
 
     pub func set_nonblocking(self, enabled: bool) -> Result<unit, Error> {
-        if self.fd < 0 {
-            return Err(Error { code: sys.EBADF })
-        }
-        val resp = sys.syscall(sys.SYS_NET_CTL, self.fd, sys.NET_CTL_SET_NONBLOCK, bool_flag(enabled), 0)
-        if resp.status != 0 {
-            return Err(Error { code: resp.status })
-        }
-        return Ok
+        return ctl_set_i27(self.fd, sys.NET_CTL_SET_NONBLOCK, bool_flag(enabled))
     }
 
     pub func set_read_timeout(self, ms: i27) -> Result<unit, Error> {
-        if self.fd < 0 {
-            return Err(Error { code: sys.EBADF })
-        }
-        val resp = sys.syscall(sys.SYS_NET_CTL, self.fd, sys.NET_CTL_SET_READ_TIMEOUT, ms, 0)
-        if resp.status != 0 {
-            return Err(Error { code: resp.status })
-        }
-        return Ok
+        return ctl_set_i27(self.fd, sys.NET_CTL_SET_READ_TIMEOUT, ms)
     }
 
     pub func set_write_timeout(self, ms: i27) -> Result<unit, Error> {
-        if self.fd < 0 {
-            return Err(Error { code: sys.EBADF })
-        }
-        val resp = sys.syscall(sys.SYS_NET_CTL, self.fd, sys.NET_CTL_SET_WRITE_TIMEOUT, ms, 0)
-        if resp.status != 0 {
-            return Err(Error { code: resp.status })
-        }
-        return Ok
+        return ctl_set_i27(self.fd, sys.NET_CTL_SET_WRITE_TIMEOUT, ms)
     }
 
     pub func set_nodelay(self, enabled: bool) -> Result<unit, Error> {
-        if self.fd < 0 {
-            return Err(Error { code: sys.EBADF })
-        }
-        val resp = sys.syscall(sys.SYS_NET_CTL, self.fd, sys.NET_CTL_SET_NODELAY, bool_flag(enabled), 0)
-        if resp.status != 0 {
-            return Err(Error { code: resp.status })
-        }
-        return Ok
+        return ctl_set_i27(self.fd, sys.NET_CTL_SET_NODELAY, bool_flag(enabled))
     }
 
     pub func local_addr(self) -> Result<string, Error> {
@@ -386,11 +444,7 @@ pub struct TcpStream : io.Read + io.Write {
         }
         val fd = self.fd
         self.fd = -1
-        val resp = sys.syscall(sys.SYS_CLOSE, fd, 0, 0, 0)
-        if resp.status != 0 {
-            return Err(Error { code: resp.status })
-        }
-        return Ok
+        return close_raw_fd(fd)
     }
 }
 
@@ -456,14 +510,7 @@ pub struct TcpListener {
     }
 
     pub func set_nonblocking(self, enabled: bool) -> Result<unit, Error> {
-        if self.fd < 0 {
-            return Err(Error { code: sys.EBADF })
-        }
-        val resp = sys.syscall(sys.SYS_NET_CTL, self.fd, sys.NET_CTL_SET_NONBLOCK, bool_flag(enabled), 0)
-        if resp.status != 0 {
-            return Err(Error { code: resp.status })
-        }
-        return Ok
+        return ctl_set_i27(self.fd, sys.NET_CTL_SET_NONBLOCK, bool_flag(enabled))
     }
 
     pub func close(var self) -> Result<unit, Error> {
@@ -472,11 +519,7 @@ pub struct TcpListener {
         }
         val fd = self.fd
         self.fd = -1
-        val resp = sys.syscall(sys.SYS_CLOSE, fd, 0, 0, 0)
-        if resp.status != 0 {
-            return Err(Error { code: resp.status })
-        }
-        return Ok
+        return close_raw_fd(fd)
     }
 }
 
@@ -513,37 +556,13 @@ pub struct UdpSocket {
     }
 
     pub func send_to(self, addr: string, data: list<i9>) -> Result<i27, Error> {
-        if self.fd < 0 {
-            return Err(Error { code: sys.EBADF })
-        }
-        var data_addr: i27 = 0
-        if data.len() > 0 {
-            data_addr = data.data_addr()
-        }
-        var desc: vec<i27, 4> = [addr.data_addr(), addr.len(), data_addr, data.len()]
-        val desc_addr = unsafe { ptr_of(desc).addr() }
-        val resp = sys.syscall(sys.SYS_NET_UDP_SENDTO, self.fd, desc_addr, sys.IO_MODE_BYTE, 0)
-        if resp.status != 0 {
-            return Err(Error { code: resp.status })
-        }
-        return Ok(resp.r0)
+        val data_addr = if data.len() > 0 { data.data_addr() } else { 0 }
+        return udp_sendto_raw(self.fd, addr, data_addr, data.len(), sys.IO_MODE_BYTE)
     }
 
     pub func send_str_to(self, addr: string, s: string) -> Result<i27, Error> {
-        if self.fd < 0 {
-            return Err(Error { code: sys.EBADF })
-        }
-        var data_addr: i27 = 0
-        if s.len() > 0 {
-            data_addr = s.data_addr()
-        }
-        var desc: vec<i27, 4> = [addr.data_addr(), addr.len(), data_addr, s.len()]
-        val desc_addr = unsafe { ptr_of(desc).addr() }
-        val resp = sys.syscall(sys.SYS_NET_UDP_SENDTO, self.fd, desc_addr, sys.IO_MODE_BYTE, 0)
-        if resp.status != 0 {
-            return Err(Error { code: resp.status })
-        }
-        return Ok(resp.r0)
+        val data_addr = if s.len() > 0 { s.data_addr() } else { 0 }
+        return udp_sendto_raw(self.fd, addr, data_addr, s.len(), sys.IO_MODE_BYTE)
     }
 
     pub func recv_from(self, max_bytes: i27, timeout_ms: i27) -> Result<(list<i9>, string), Error> {
@@ -553,23 +572,13 @@ pub struct UdpSocket {
         if max_bytes < 0 {
             return Err(Error { code: sys.EINVAL })
         }
-        val peer_cap: i27 = 128
-        val peer_addr = sys.mem_map(peer_cap * 9, sys.PERM_RW)?
-        var peer_buf = RawNetByteBuf { addr: peer_addr, cap: peer_cap }
         val data_cap = if max_bytes > 65536 { 65536 } else { max_bytes }
         var data_buf = RawNetByteBuf { addr: 0, cap: 0 }
         if data_cap > 0 {
             data_buf.addr = sys.mem_map(data_cap * 9, sys.PERM_RW)?
             data_buf.cap = data_cap
         }
-        var desc: vec<i27, 6> = [peer_buf.addr, peer_cap, data_buf.addr, data_cap, 0, 0]
-        val desc_addr = unsafe { ptr_of(desc).addr() }
-        val resp = sys.syscall(sys.SYS_NET_UDP_RECVFROM, self.fd, desc_addr, sys.IO_MODE_BYTE, timeout_ms)
-        if resp.status != 0 {
-            return Err(Error { code: resp.status })
-        }
-        val recv_n = resp.r0
-        val peer_len = resp.r1
+        val (recv_n, peer_str) = udp_recvfrom_raw(self.fd, data_buf.addr, data_cap, sys.IO_MODE_BYTE, timeout_ms)?
         var out = list<i9>.with_capacity(recv_n)?
         if recv_n > 0 {
             val ptr_base = unsafe { data_buf.addr as ptr<i9> }
@@ -579,37 +588,16 @@ pub struct UdpSocket {
                 i += 1
             }
         }
-        var peer_str = ""
-        if peer_len > 0 {
-            val copy_len = if peer_len < peer_cap { peer_len } else { peer_cap }
-            val out_paddr = peer_buf.addr
-            val out_pcap = peer_buf.cap
-            peer_buf.addr = 0
-            peer_buf.cap = 0
-            peer_str = unsafe { string.from_raw_parts(out_paddr, copy_len, out_pcap) }
-        }
         return Ok((move out, peer_str))
     }
 
     pub func send_trits_to(self, addr: string, data: list<trit>) -> Result<i27, Error> {
-        if self.fd < 0 {
-            return Err(Error { code: sys.EBADF })
-        }
         val n = data.len()
         if (n % 5) != 0 {
             return Err(Error { code: sys.EINVAL })
         }
-        var data_addr: i27 = 0
-        if n > 0 {
-            data_addr = data.data_addr()
-        }
-        var desc: vec<i27, 4> = [addr.data_addr(), addr.len(), data_addr, n]
-        val desc_addr = unsafe { ptr_of(desc).addr() }
-        val resp = sys.syscall(sys.SYS_NET_UDP_SENDTO, self.fd, desc_addr, sys.IO_MODE_TRIT, 0)
-        if resp.status != 0 {
-            return Err(Error { code: resp.status })
-        }
-        return Ok(resp.r0)
+        val data_addr = if n > 0 { data.data_addr() } else { 0 }
+        return udp_sendto_raw(self.fd, addr, data_addr, n, sys.IO_MODE_TRIT)
     }
 
     pub func recv_trits_from(self, max_trits: i27, timeout_ms: i27) -> Result<(list<trit>, string), Error> {
@@ -619,23 +607,13 @@ pub struct UdpSocket {
         if max_trits < 0 or (max_trits % 5) != 0 {
             return Err(Error { code: sys.EINVAL })
         }
-        val peer_cap: i27 = 128
-        val peer_addr = sys.mem_map(peer_cap * 9, sys.PERM_RW)?
-        var peer_buf = RawNetByteBuf { addr: peer_addr, cap: peer_cap }
         val data_cap = if max_trits > 327680 { 327680 } else { max_trits }
         var data_buf = RawNetTritBuf { addr: 0, cap_trits: 0 }
         if data_cap > 0 {
             data_buf.addr = sys.mem_map(data_cap, sys.PERM_RW)?
             data_buf.cap_trits = data_cap
         }
-        var desc: vec<i27, 6> = [peer_buf.addr, peer_cap, data_buf.addr, data_cap, 0, 0]
-        val desc_addr = unsafe { ptr_of(desc).addr() }
-        val resp = sys.syscall(sys.SYS_NET_UDP_RECVFROM, self.fd, desc_addr, sys.IO_MODE_TRIT, timeout_ms)
-        if resp.status != 0 {
-            return Err(Error { code: resp.status })
-        }
-        val recv_n = resp.r0
-        val peer_len = resp.r1
+        val (recv_n, peer_str) = udp_recvfrom_raw(self.fd, data_buf.addr, data_cap, sys.IO_MODE_TRIT, timeout_ms)?
         var out = list<trit>.with_capacity(recv_n)?
         if recv_n > 0 {
             val ptr_base = unsafe { data_buf.addr as ptr<trit> }
@@ -645,27 +623,70 @@ pub struct UdpSocket {
                 i += 1
             }
         }
-        var peer_str = ""
-        if peer_len > 0 {
-            val copy_len = if peer_len < peer_cap { peer_len } else { peer_cap }
-            val out_paddr = peer_buf.addr
-            val out_pcap = peer_buf.cap
-            peer_buf.addr = 0
-            peer_buf.cap = 0
-            peer_str = unsafe { string.from_raw_parts(out_paddr, copy_len, out_pcap) }
-        }
         return Ok((move out, peer_str))
     }
 
     pub func set_nonblocking(self, enabled: bool) -> Result<unit, Error> {
+        return ctl_set_i27(self.fd, sys.NET_CTL_SET_NONBLOCK, bool_flag(enabled))
+    }
+
+    pub func set_read_timeout(self, ms: i27) -> Result<unit, Error> {
+        return ctl_set_i27(self.fd, sys.NET_CTL_SET_READ_TIMEOUT, ms)
+    }
+
+    pub func set_write_timeout(self, ms: i27) -> Result<unit, Error> {
+        return ctl_set_i27(self.fd, sys.NET_CTL_SET_WRITE_TIMEOUT, ms)
+    }
+
+    pub func set_broadcast(self, enabled: bool) -> Result<unit, Error> {
+        return ctl_set_i27(self.fd, sys.NET_CTL_SET_BROADCAST, bool_flag(enabled))
+    }
+
+    pub func connect(self, addr: string) -> Result<unit, Error> {
         if self.fd < 0 {
             return Err(Error { code: sys.EBADF })
         }
-        val resp = sys.syscall(sys.SYS_NET_CTL, self.fd, sys.NET_CTL_SET_NONBLOCK, bool_flag(enabled), 0)
+        val resp = sys.syscall(sys.SYS_NET_CTL, self.fd, sys.NET_CTL_UDP_CONNECT, addr.data_addr(), addr.len())
         if resp.status != 0 {
             return Err(Error { code: resp.status })
         }
         return Ok
+    }
+
+    pub func peer_addr(self) -> Result<string, Error> {
+        return read_ctl_addr(self.fd, sys.NET_CTL_PEER_ADDR)
+    }
+
+    pub func send(self, data: list<i9>) -> Result<i27, Error> {
+        return write_fd_bytes(self.fd, data)
+    }
+
+    pub func send_str(self, s: string) -> Result<i27, Error> {
+        if self.fd < 0 {
+            return Err(Error { code: sys.EBADF })
+        }
+        io.write_fd(self.fd, s)?
+        return Ok(s.len())
+    }
+
+    pub func recv(self, max_bytes: i27) -> Result<list<i9>, Error> {
+        if self.fd < 0 {
+            return Err(Error { code: sys.EBADF })
+        }
+        return io.read_bytes_fd(self.fd, max_bytes)
+    }
+
+    pub func recv_str(self, max_bytes: i27) -> Result<string, Error> {
+        if self.fd < 0 {
+            return Err(Error { code: sys.EBADF })
+        }
+        return io.read_fd(self.fd, max_bytes)
+    }
+
+    pub func recv_str_from(self, max_bytes: i27, timeout_ms: i27) -> Result<(string, string), Error> {
+        val (bytes, peer) = self.recv_from(max_bytes, timeout_ms)?
+        val text = bytes_list_to_string(bytes)?
+        return Ok((text, peer))
     }
 
     pub func close(var self) -> Result<unit, Error> {
@@ -674,11 +695,7 @@ pub struct UdpSocket {
         }
         val fd = self.fd
         self.fd = -1
-        val resp = sys.syscall(sys.SYS_CLOSE, fd, 0, 0, 0)
-        if resp.status != 0 {
-            return Err(Error { code: resp.status })
-        }
-        return Ok
+        return close_raw_fd(fd)
     }
 }
 

@@ -1,7 +1,7 @@
 # BTVM / Tril 网络编程与按需提权安全规范（P2-C）
 
-**状态**：规范草案（P2-C 设计冻结待实现）  
-**所属阶段**：BTVM P2-C（网络系统调用扩展与按需提权能力模型）+ P3-C（Tril `std.net` / `std.http` 标准库）  
+**状态**：正式规范（P2-C / P2-C2 / P3-C / P3-C2 已实现并验收）  
+**所属阶段**：BTVM P2-C / P2-C2（网络与 TLS 系统调用及按需提权能力模型）+ P3-C / P3-C2（Tril `std.net` / `std.url` / `std.http` / `std.ws` 标准库）  
 **前置规范**：[docs/BTVM-Specification.md](BTVM-Specification.md) · [docs/BTVM-Library-Specification.md](BTVM-Library-Specification.md) · [docs/Tril-Specification.md](Tril-Specification.md)
 
 ---
@@ -18,7 +18,7 @@
    - 权限声明与提权请求**严格禁止包含开发者自定义的“用来干嘛 / 用途说明”文本字段**。无论是终端确认提示还是 `Host` 提权回调接口，只能客观陈述两项事实：**程序身份**（包名、版本、SHA-256 短哈希）与**精确权限标识**（如 `net:connect 127.0.0.1:8080`），不得附加任何自然语言说服文案，杜绝社会工程学诱导授权。
 3. **依赖与安全红线不变**：
    - 核心执行库（`btvm --no-default-features` 下的 `core`、`btf`、`memory`、`tcim`、`isa`、`vm`、`tef`、`Host`、`MemoryHost`）、`crates/tasm` 与 `crates/tril` 严格保持 **0 外部依赖、0 `unsafe`**。
-   - `StdHost` 网络栈直接基于 Rust 标准库 `std::net` 实现，**不引入第三方网络或异步运行时 crate**；全工程业务源码继续保持 **0 `unsafe`**。
+   - `StdHost` 原生 TCP/UDP/DNS 基于 Rust 标准库 `std::net` 实现，并通过独立零 `unsafe` crate `crates/btvm-tls`（默认特性 `tls` 启用，封装 `rustls` + `webpki-roots` + `rustls-native-certs`）提供主机侧 TLS 1.2/1.3 加密与证书链验证；全非加速 crate 源码继续保持 **0 `unsafe`**，`--no-default-features` 核心引擎保持 **0 外部依赖**。
 4. **多控制器无死锁与 Byte/Trit 原生双模**：
    - 基于控制器级 `WaitingIo` 状态与非阻塞底层 Socket 实现多控制器协作调度，确保单 VM 内多线程并发（如服务端控制器 + 客户端控制器、或游戏逻辑循环 + 网络收发控制器）绝不因 `SYSCALL` 串行屏障互相锁死。
    - `TcpStream` 与既有 `fd` 表统一，同时支持 `IO_MODE_BYTE`（9T 宿主字节流）与 `IO_MODE_TRIT`（5T/Byte 原生三进制数据流）。
@@ -168,19 +168,23 @@ pub struct PermissionRequest<'a> {
 | `-15` | `ECONNRESET` | 连接被对端重置或中止 |
 | `-16` | `EADDRINUSE` | 本地地址或端口已被占用 |
 | `-17` | `ENOTCONN` | 对未连接的流执行读写、关闭或查询对端地址 |
+| `-18` | `ETLS` | TLS 握手失败、证书链/SNI 验证拒绝或记录层协议错误 |
 
 ### 3.2 `fd` 统一资源模型与既有 syscall 交互
 
 网络句柄统一分配到 VM 现有 `fd ≥ 3` 文件描述符空间中，避免引入平行销毁指令：
 
-- **`TcpStream`（流式描述符，`FileKind::Stream = 1`）**：
+- **`TcpStream`（流式描述符，`FileKind::Stream = 1`）与 `QuicStream`**：
   - 直接支持 `SYS_READ (9)`、`SYS_WRITE (10)`、`SYS_CLOSE (12)`、`SYS_STAT (14)`；
-  - 对 `TcpStream` 执行 `SYS_SEEK (13)` 返回 `ESPIPE`；
-  - `SYS_READ` / `SYS_WRITE` 在 `TcpStream` 上完整支持 `IO_MODE_BYTE (0)` 与 `IO_MODE_TRIT (+1)`：
+  - 执行 `SYS_SEEK (13)` 返回 `ESPIPE`；
+  - `SYS_READ` / `SYS_WRITE` 完整支持 `IO_MODE_BYTE (0)` 与 `IO_MODE_TRIT (+1)`：
     - `IO_MODE_BYTE`：`count` 为 Tryte 数（`0..=255`），对应字节传输；
-    - `IO_MODE_TRIT`：`count` 为 `5` 的倍数 Trit 数，遵循 `5T/Byte` 压缩编码直传；若对端发来非法压缩字节 `243..=255` 且完整解包校验失败，返回 `EIO` 且不污染目标缓冲区（半包/断帧边界上，TCP 流式读取仅接收 `5` 的倍数个底层字节或先缓存在内核读缓冲，保证解包语义完整）。
-- **`TcpListener` 与 `UdpSocket` 描述符**：
+    - `IO_MODE_TRIT`：`count` 为 `5` 的倍数 Trit 数，遵循 `5T/Byte` 压缩编码直传；若对端发来非法压缩字节 `243..=255` 且完整解包校验失败，返回 `EIO` 且不污染目标缓冲区（半包/断帧边界上，流式读取仅接收 `5` 的倍数个底层字节或先缓存在内核读缓冲，保证解包语义完整）。
+- **`TcpListener`、`QuicListener` 与 `QuicConn` 描述符**：
   - 支持 `SYS_CLOSE (12)`；不支持直接作为普通字节流调用 `SYS_READ` / `SYS_WRITE` / `SYS_SEEK`（返回 `EBADF` 或 `ESPIPE`）。
+- **`UdpSocket` 描述符**：
+  - 支持 `SYS_NET_UDP_SENDTO (40)` / `SYS_NET_UDP_RECVFROM (41)` 无连接数据报收发；
+  - 通过 `SYS_NET_CTL(NET_CTL_UDP_CONNECT = 9)` 绑定默认对端后，亦可直接调用 `SYS_READ (9)` / `SYS_WRITE (10)` / `NET_CTL_PEER_ADDR (6)`（未调用 `connect` 时返回 `ENOTCONN`）。
 
 ### 3.3 网络系统调用总表（`nr = 36..=44`）
 
@@ -209,6 +213,24 @@ pub struct PermissionRequest<'a> {
 | `4` | `NET_CTL_SET_NODELAY` | `[enable, -]` | 对 `TcpStream` 开关 Nagle 算法（`enable != 0` 开启 `TCP_NODELAY`）。返回 `0, 0`。 |
 | `5` | `NET_CTL_LOCAL_ADDR` | `[buf, cap]` | 查询本地绑定地址 `"ip:port"` 按 9T Tryte 写入 `buf`。返回 `r0 = written, r1 = total_len`。 |
 | `6` | `NET_CTL_PEER_ADDR` | `[buf, cap]` | 查询远端对等地址 `"ip:port"` 按 9T Tryte 写入 `buf`（未连接返回 `ENOTCONN`）。返回 `r0 = written, r1 = total_len`。 |
+| `7` | `NET_CTL_TLS_UPGRADE` | `[sni_buf, sni_len]` | 对已连接 `TcpStream` 执行 TLS 客户端握手升级（校验主机名/SNI 与 CA 证书链，支持 `WaitingIo` 非阻塞协作；禁止重复升级）。成功返回 `0, 0`，证书或握手失败返回 `ETLS (-18)`，未开启 TLS 宿主支持返回 `ENOSYS`。 |
+| `8` | `NET_CTL_SET_BROADCAST` | `[enable, -]` | 对 `UdpSocket` 开关广播权限（`SO_BROADCAST`，`enable != 0` 开启）。返回 `0, 0`。 |
+| `9` | `NET_CTL_UDP_CONNECT` | `[addr_buf, addr_len]` | 为 `UdpSocket` 设置默认远端对等地址 `"host:port"`（触发 `NetDns` + `NetConnect` 权限裁决），后续可直接使用 `SYS_READ`/`SYS_WRITE`/`NET_CTL_PEER_ADDR`。返回 `0, 0`。 |
+
+### 3.5 原生 QUIC 系统调用组（9 进制分组 `54..=61`）
+
+`crates/btvm-quic`（默认特性 `quic` 启用，`#![forbid(unsafe_code)]`，基于 `quinn-proto + rustls + ring` 无 `tokio` 异步驱动）在 `StdHost` 非阻塞 UDP Socket 上协作执行 QUIC v1（TLS 1.3 over UDP）握手、多路流与 RFC 9221 数据报；`MemoryHost` 内置确定性 `MemoryQuic` 模拟实现，保持 `--no-default-features` 零外部依赖。
+
+| `nr` | 名称 | 参数 `[a0, a1, a2, a3]` | 返回 `[r0, r1]` 与语义 |
+|---:|---|---|---|
+| `54` | `SYS_NET_QUIC_CONNECT` | `[desc_addr, timeout_ms, flags, -]` | 读取 6×27T 描述符 `[addr_buf, addr_len, sni_buf, sni_len, alpn_buf, alpn_len]`（`alpn` 支持逗号分隔列表）。触发 `NetDns` + `NetConnect` 权限裁决并协作推进 QUIC TLS 1.3 握手。返回 `r0 = conn_fd, r1 = 0`（证书/SNI/ALPN 失败返回 `ETLS`）。 |
+| `55` | `SYS_NET_QUIC_LISTEN` | `[desc_addr, flags, -, -]` | 读取 8×27T 描述符 `[addr_buf, addr_len, cert_buf, cert_len, key_buf, key_len, alpn_buf, alpn_len]`（X.509/PKCS#8 DER）。触发 `NetListen` 权限裁决并绑定服务端端点。返回 `r0 = listener_fd, r1 = bound_port`。 |
+| `56` | `SYS_NET_QUIC_ACCEPT` | `[listener_fd, peer_buf, peer_cap, timeout_ms]` | 等待并接收入站 QUIC 连接（语义与 `SYS_NET_TCP_ACCEPT` 一致）。返回 `r0 = conn_fd, r1 = actual_peer_addr_len`。 |
+| `57` | `SYS_NET_QUIC_OPEN_STREAM` | `[conn_fd, dir_flags, -, -]` | 在连接上打开新流：`dir_flags = 0`（双向 `QUIC_STREAM_BIDI`）或 `1`（单向 `QUIC_STREAM_UNI`）。返回 `r0 = stream_fd, r1 = 0`。 |
+| `58` | `SYS_NET_QUIC_ACCEPT_STREAM` | `[conn_fd, timeout_ms, -, -]` | 协作等待对端打开的新流。返回 `r0 = stream_fd, r1 = is_bidi (1/0)`。 |
+| `59` | `SYS_NET_QUIC_SEND_DATAGRAM` | `[conn_fd, buf, count, mode]` | 发送 RFC 9221 不可靠 QUIC 数据报，支持 `IO_MODE_BYTE (0)` 与 `IO_MODE_TRIT (+1)`。返回 `r0 = sent_units, r1 = 0`。 |
+| `60` | `SYS_NET_QUIC_RECV_DATAGRAM` | `[conn_fd, desc_addr, mode, timeout_ms]` | 读取 2×27T 描述符 `[data_buf, data_cap]`，支持 Byte/Trit 双模与 `WaitingIo` 超时。返回 `r0 = recv_units, r1 = 0`。 |
+| `61` | `SYS_NET_QUIC_CTL` | `[fd, cmd, arg0, arg1]` | QUIC 连接/监听控制：`0=CLOSE(code)`、`1=LOCAL_ADDR`、`2=PEER_ADDR`、`3=ALPN`、`4=SET_NONBLOCK`、`5=SET_READ_TIMEOUT`、`6=SET_WRITE_TIMEOUT`、`7=MAX_DATAGRAM_SIZE`。 |
 
 ---
 
@@ -245,7 +267,7 @@ pub struct PermissionRequest<'a> {
 
 新增标准库模块自动集成于 `STD_MODULES` 与预编译 `std.tlib`：
 
-### 5.1 `std.net`（系统原语封装，RAII 资源管理）
+### 5.1 `std.net` & `std.url`（系统原语封装、TLS 升级与 URL 解析）
 
 - **`SocketAddr`**：`host: string`, `port: i27`；提供 `SocketAddr.new(host, port)`、`SocketAddr.parse(s) -> Result<SocketAddr, Error>`、`to_string(self) -> string`（实现 `Display`）。
 - **`Shutdown`（`enum`）**：`Read`（`-1`）、`Write`（`+1`）、`Both`（`0`）。
@@ -257,8 +279,9 @@ pub struct PermissionRequest<'a> {
   - `set_nonblocking(self, enabled: bool) -> Result<unit, Error>`
   - `close(var self)` + `drop(var self)`（RAII 自动关闭未显式关闭的 `fd`）
 - **`TcpStream`（实现 `std.io.Read + std.io.Write`）**：
-  - `connect(addr: string) -> Result<TcpStream, Error>`
-  - `connect_timeout(addr: string, timeout_ms: i27) -> Result<TcpStream, Error>`
+  - `detached() -> TcpStream`、`is_open(self) -> bool`
+  - `connect(addr: string) -> Result<TcpStream, Error>`、`connect_timeout(addr: string, timeout_ms: i27) -> Result<TcpStream, Error>`
+  - `upgrade_tls(self, server_name: string) -> Result<unit, Error>`、`connect_tls(addr: string, server_name: string)`、`connect_tls_timeout(addr: string, server_name: string, timeout_ms: i27)`
   - `read_bytes(var self, max_bytes: i27) -> Result<list<i9>, Error>`
   - `write_bytes(var self, data: list<i9>) -> Result<i27, Error>`
   - `read_trits(var self, max_trits: i27) -> Result<list<trit>, Error>`（5T 压缩原生流模式）
@@ -273,27 +296,35 @@ pub struct PermissionRequest<'a> {
   - `local_port(self) -> i27`、`local_addr(self) -> Result<string, Error>`
   - `send_to(self, addr: string, data: list<i9>) -> Result<i27, Error>`、`send_str_to(self, addr: string, s: string) -> Result<i27, Error>`
   - `recv_from(self, max_bytes: i27, timeout_ms: i27) -> Result<(list<i9>, string), Error>`
-  - `send_trits_to` / `recv_trits_from`（5T 原生三进制数据报）
-  - `set_nonblocking(self, enabled: bool)`、`close(var self)` + `drop(var self)`
+  - `send_trits_to` / `recv_trits_from`（5T 原生三进制数据报）、`recv_str_from`
+  - `connect(addr)`、`peer_addr()`、`send`、`send_str`、`recv`、`recv_str`、`set_broadcast`、`set_read_timeout`、`set_write_timeout`、`set_nonblocking`、`close(var self)` + `drop(var self)`
 - **`PollFd` 与多路复用**：
   - 事件常量 `POLL_READ = 1`、`POLL_WRITE = 3`、`POLL_ERR = 9`
   - `poll(var fds: list<PollFd>, timeout_ms: i27) -> Result<i27, Error>`
 - **`resolve(host: string) -> Result<list<string>, Error>`**
+- **`std.url`**：`Url`（支持 `http`/`https`/`ws`/`wss`、IPv6、`#fragment`、`resolve` 相对路径与点段规范化、`origin_key`、`host_header`）、`encode_component` / `decode_component` / `decode_form_component` 及 `QueryParams`。
 
-### 5.2 `std.http`（纯 Tril HTTP/1.1 实现，0 新增 syscall）
+### 5.2 `std.http` 与 `std.ws`（纯 Tril HTTP/1.1 + HTTPS 与 WebSocket）
 
-完全基于 `std.net` + `std.io` + `std.str` + `std.collections` + `std.json` 编写：
-- **`Url`**：`parse(raw: string) -> Result<Url, Error>`（解析 `scheme`, `host`, `port`, `path`, `query`）。
-- **`Headers`**：大小写不敏感的请求头/响应头集合（基于 `Map` / 列表，支持 `get`, `set`, `append`, `serialize`）。
-- **`Request` & `Response`**：支持 `Content-Length` 与 `Transfer-Encoding: chunked` 解码，及便捷 JSON 体 helper（`json_body`）。
-- **`Client` 与快捷函数**：`get(url: string) -> Result<Response, Error>`、`post(url: string, body: string) -> Result<Response, Error>`、`request(method, url, headers, body)`。
-- **`Server`**：`Server.bind(addr: string)`、`accept() -> Result<(Request, ResponseWriter), Error>`、简洁 `respond(status, content_type, body)`，满足本地微服务、RPC 工具与游戏内局域网/控制端 API 需求。
+- **`std.http`**（通过 `pub use std.url.Url` 保持向后兼容）：
+  - **`Headers`**：大小写不敏感请求/响应头（`get`, `set`, `append`, `remove`, `serialize`）。
+  - **`Request` & `Response`**：支持 `Content-Length`、`Transfer-Encoding: chunked`、`HEAD`/`204`/`304` 无体响应及 JSON 辅助（`json_body`）。
+  - **`Client` & `Session`**：同时支持 `http://` 与 `https://`（经 `upgrade_tls` 发起真实 TLS 1.2/1.3 加密会话），默认开启重定向追踪（`301`/`302`/`303`/`307`/`308`，`303` 及 `301`/`302` `POST` 自动降级为 `GET`，跨源跳转自动剥离 `Authorization`/`Cookie`；支持 `with_max_redirects`/`no_redirects`）。`Session` 额外提供同源 HTTP/1.1 Keep-Alive 连接复用及空闲断链单次透明重连。
+  - **`Server` / `ServerConn` / `ResponseWriter`**：支持单次响应 `Server.accept()` 与长连接多请求复用 `Server.accept_conn()`。
+- **`std.ws`**：
+  - 纯 Tril 实现 RFC 6455（内置 32-bit 安全 SHA-1 与 Base64 编码 `accept_key`）、帧掩码与分片重组、控制帧自动 `Pong` 应答与 `Close` 握手；
+  - `WebSocket.connect` / `connect_timeout`（支持 `ws://` 与 `wss://`）及 `WebSocket.accept` 服务端握手升级。
+- **`std.quic`**：
+  - **`QuicServer`**：`bind(addr, cert_der, key_der, alpn)`、`bind_mem(addr, alpn)`（`MemoryHost` 确定性测试）、`accept` / `accept_timeout`、`local_port` / `local_addr`、`set_nonblocking` / `set_read_timeout`、`close`。
+  - **`QuicConn`**：`connect` / `connect_alpn` / `connect_timeout`、`open_bi` / `open_uni`、`accept_stream` / `accept_stream_timeout`、`send_datagram` / `send_datagram_str` / `recv_datagram` / `recv_datagram_str`、`send_trit_datagram` / `recv_trit_datagram`、`max_datagram_size`、`alpn`、`local_addr` / `peer_addr`、`close_with_code` / `close`。
+  - **`QuicStream`（实现 `std.io.Read + std.io.Write`）**：`is_bidi`、`read_bytes` / `write_bytes` / `write_all_bytes` / `read_str` / `write_str` / `read_to_end` / `read_to_string`、`read_trits` / `write_trits`、`finish()` / `stop()`、`set_nonblocking` / `set_read_timeout` / `set_write_timeout`、`flush` / `close`。
 
 ### 5.3 TLS / HTTPS 分层边界
 
-为严守核心零依赖与零 `unsafe` 边界，**P2-C 一期不将外部 TLS crate 编入 `btvm` 核心或默认 `std-host`**。后续若需要公网 HTTPS/WSS 支持：
-- 作为 `std-host` 的独立可选 Cargo feature（例如 `tls`，封装成熟纯 Rust TLS 实现并保持零 `unsafe`）或宿主机扩展层提供；
-- 上层仅通过新增 `SYS_NET_CTL` 升级子命令或独立 TLS 句柄无缝衔接 `std.http`（自动识别 `https://`），不破坏任何现有 ABI 或沙箱契约。
+为严守核心零依赖与零 `unsafe` 边界，TLS 能力与核心引擎解耦分层：
+- 核心执行库（`btvm --no-default-features`、`tasm`、`tril`）保持 0 外部依赖；
+- `crates/btvm-tls`（默认通过 `btvm` 的 `tls` feature 开启，启用 `#![forbid(unsafe_code)]`）封装 `rustls` + `ring` + `webpki-roots` + `rustls-native-certs` 实现标准 TLS 1.2/1.3 客户端握手、`WantRead`/`WantWrite` 精确一次非阻塞流控、`has_buffered_plaintext` 与 `close_notify`；`StdHost::with_extra_tls_root_ders` 支持测试/私有根证书注入；
+- `MemoryHost` / `MemoryNet` 提供确定性 `reject_tls_sni` 与 `tls_upgrade` 模拟，保障 `--no-default-features` 无真实网络环境下全套上层 `std.http` (`https://`) 与 `std.ws` (`wss://`) 确定性验收。
 
 ---
 

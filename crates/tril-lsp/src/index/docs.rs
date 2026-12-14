@@ -29,7 +29,7 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("fs", "Sandboxed capability-based file & directory I/O"),
     (
         "http",
-        "Pure Tril HTTP/1.1 client, server, URL, and header utilities",
+        "Pure Tril HTTP/1.1 & HTTPS client, Keep-Alive session, redirects, and server",
     ),
     (
         "io",
@@ -42,7 +42,7 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ),
     (
         "net",
-        "TCP, UDP, polling, and DNS primitives with RAII socket handles",
+        "TCP, TLS, UDP, polling, and DNS primitives with RAII socket handles",
     ),
     (
         "ops",
@@ -57,6 +57,10 @@ pub const STD_MODULES: &[(&str, &str)] = &[
         "Hardware-thread task spawning (`spawn`, `scope`, `Atom<T>`, `Mutex<T>`, `parallel_for`)",
     ),
     (
+        "quic",
+        "QUIC v1 (TLS 1.3 over UDP) client, server, multiplexed streams, and RFC 9221 datagrams",
+    ),
+    (
         "rand",
         "Deterministic and host-seeded pseudo-random number generators",
     ),
@@ -67,6 +71,14 @@ pub const STD_MODULES: &[(&str, &str)] = &[
     ("sys", "Low-level BTVM system calls and clock helpers"),
     ("test", "Unit testing assertions and reporting helpers"),
     ("time", "Host clock timestamps and elapsed duration helpers"),
+    (
+        "url",
+        "URL parser/resolver, percent-encoding, and query parameter utilities",
+    ),
+    (
+        "ws",
+        "Pure Tril RFC 6455 WebSocket (`ws://` & `wss://`) client and server",
+    ),
 ];
 
 pub struct BuiltinCompletion {

@@ -1,0 +1,453 @@
+use std.collections.StringBuilder
+use std.net.SocketAddr
+use std.option.Option
+use std.str
+use std.sys
+
+func parse_port(raw: string) -> Result<i27, Error> {
+    val port = raw.parse_i27()?
+    if port < 1 or port > 65535 {
+        return Err(Error { code: sys.EINVAL })
+    }
+    return Ok(port)
+}
+
+func split_path_query(raw: string) -> Result<(string, string), Error> {
+    match raw.find("?") {
+        Option.Some(qi) -> {
+            var path = raw.slice(0, qi)?
+            if path.len() == 0 {
+                path = "/"
+            }
+            return Ok((path, raw.slice(qi + 1, raw.len())?))
+        }
+        Option.None -> {
+            val path = if raw.len() == 0 { "/" } else { raw.clone() }
+            return Ok((path, ""))
+        }
+    }
+}
+
+func strip_fragment(raw: string) -> Result<string, Error> {
+    match raw.find("#") {
+        Option.Some(fi) -> return raw.slice(0, fi)
+        Option.None -> return Ok(raw.clone())
+    }
+}
+
+func normalize_path_segments(raw_path: string) -> Result<string, Error> {
+    val parts = raw_path.split("/")?
+    var stack = list<string>.new()
+    var i: i27 = 0
+    val n = parts.len()
+    while i < n {
+        val seg = parts[i].clone()
+        if seg == "" or seg == "." {
+        } else if seg == ".." {
+            if stack.len() > 0 {
+                val _pop = stack.pop()
+            }
+        } else {
+            stack.try_push(seg)?
+        }
+        i += 1
+    }
+    if stack.len() == 0 {
+        return Ok("/")
+    }
+    var sb = StringBuilder.new()
+    var j: i27 = 0
+    val m = stack.len()
+    while j < m {
+        sb.push_str("/")?
+        sb.push_str(stack[j].clone())?
+        j += 1
+    }
+    return sb.build()
+}
+
+pub func split_target(raw: string) -> Result<(string, string), Error> {
+    return split_path_query(raw)
+}
+
+pub struct Url : Clone {
+    pub val scheme: string
+    pub val host: string
+    pub val port: i27
+    pub val path: string
+    pub val query: string
+
+    pub func parse(raw: string) -> Result<Url, Error> {
+        val clean = strip_fragment(raw)?
+        var rest = ""
+        var scheme = "http"
+        var default_port: i27 = 80
+        if clean.starts_with("http://") {
+            rest = clean.slice(7, clean.len())?
+        } else if clean.starts_with("https://") {
+            scheme = "https"
+            default_port = 443
+            rest = clean.slice(8, clean.len())?
+        } else if clean.starts_with("ws://") {
+            scheme = "ws"
+            rest = clean.slice(5, clean.len())?
+        } else if clean.starts_with("wss://") {
+            scheme = "wss"
+            default_port = 443
+            rest = clean.slice(6, clean.len())?
+        } else {
+            return Err(Error { code: sys.EINVAL })
+        }
+        if rest.len() == 0 {
+            return Err(Error { code: sys.EINVAL })
+        }
+        var split_at = rest.len()
+        match rest.find("/") {
+            Option.Some(si) -> split_at = si
+            Option.None -> {}
+        }
+        match rest.find("?") {
+            Option.Some(qi) -> {
+                if qi < split_at {
+                    split_at = qi
+                }
+            }
+            Option.None -> {}
+        }
+        val authority = rest.slice(0, split_at)?
+        val path_and_query = rest.slice(split_at, rest.len())?
+        if authority.len() == 0 {
+            return Err(Error { code: sys.EINVAL })
+        }
+        var host = ""
+        var port = default_port
+        if authority.byte_at(0) == 91 {
+            match authority.find("]") {
+                Option.Some(close_idx) -> {
+                    if close_idx <= 1 {
+                        return Err(Error { code: sys.EINVAL })
+                    }
+                    host = authority.slice(1, close_idx)?
+                    if close_idx + 1 < authority.len() {
+                        if authority.byte_at(close_idx + 1) != 58 {
+                            return Err(Error { code: sys.EINVAL })
+                        }
+                        port = parse_port(authority.slice(close_idx + 2, authority.len())?)?
+                    }
+                }
+                Option.None -> return Err(Error { code: sys.EINVAL })
+            }
+        } else {
+            match authority.rfind(":") {
+                Option.Some(ci) -> {
+                    if ci <= 0 or ci + 1 >= authority.len() {
+                        return Err(Error { code: sys.EINVAL })
+                    }
+                    host = authority.slice(0, ci)?
+                    if host.contains(":") {
+                        return Err(Error { code: sys.EINVAL })
+                    }
+                    port = parse_port(authority.slice(ci + 1, authority.len())?)?
+                }
+                Option.None -> host = authority.clone()
+            }
+        }
+        if host.len() == 0 {
+            return Err(Error { code: sys.EINVAL })
+        }
+        val (path, query) = split_path_query(path_and_query)?
+        return Ok(Url {
+            scheme: scheme,
+            host: host,
+            port: port,
+            path: path,
+            query: query
+        })
+    }
+
+    pub func is_tls(self) -> bool {
+        return self.scheme == "https" or self.scheme == "wss"
+    }
+
+    pub func default_port(self) -> i27 {
+        if self.scheme == "https" or self.scheme == "wss" {
+            return 443
+        }
+        return 80
+    }
+
+    pub func socket_addr(self) -> string {
+        return SocketAddr.new(self.host.clone(), self.port).to_string()
+    }
+
+    pub func host_header(self) -> string {
+        if self.port == self.default_port() {
+            if self.host.contains(":") {
+                return "[${self.host}]"
+            }
+            return self.host.clone()
+        }
+        return self.socket_addr()
+    }
+
+    pub func origin_key(self) -> string {
+        return "${self.scheme}://${self.socket_addr()}"
+    }
+
+    pub func request_target(self) -> string {
+        if self.query.len() == 0 {
+            return self.path.clone()
+        }
+        return "${self.path}?${self.query}"
+    }
+
+    pub func to_string(self) -> string {
+        return "${self.scheme}://${self.host_header()}${self.request_target()}"
+    }
+
+    pub func resolve(self, location: string) -> Result<Url, Error> {
+        val loc = strip_fragment(location)?
+        if loc.len() == 0 {
+            return Ok(self.clone())
+        }
+        if loc.starts_with("http://") or loc.starts_with("https://") or loc.starts_with("ws://") or loc.starts_with("wss://") {
+            return Url.parse(loc)
+        }
+        if loc.starts_with("//") {
+            return Url.parse("${self.scheme}:${loc}")
+        }
+        if loc.starts_with("?") {
+            return Ok(Url {
+                scheme: self.scheme.clone(),
+                host: self.host.clone(),
+                port: self.port,
+                path: self.path.clone(),
+                query: loc.slice(1, loc.len())?
+            })
+        }
+        var combined = loc.clone()
+        if !loc.starts_with("/") {
+            var base_dir = "/"
+            match self.path.rfind("/") {
+                Option.Some(si) -> base_dir = self.path.slice(0, si + 1)?
+                Option.None -> {}
+            }
+            combined = "${base_dir}${loc}"
+        }
+        val (raw_path, query) = split_path_query(combined)?
+        val norm_path = normalize_path_segments(raw_path)?
+        return Ok(Url {
+            scheme: self.scheme.clone(),
+            host: self.host.clone(),
+            port: self.port,
+            path: norm_path,
+            query: query
+        })
+    }
+
+    pub func clone(self) -> Self {
+        return Url {
+            scheme: self.scheme.clone(),
+            host: self.host.clone(),
+            port: self.port,
+            path: self.path.clone(),
+            query: self.query.clone()
+        }
+    }
+}
+
+func is_unreserved(b: i27) -> bool {
+    if b >= 65 and b <= 90 {
+        return true
+    }
+    if b >= 97 and b <= 122 {
+        return true
+    }
+    if b >= 48 and b <= 57 {
+        return true
+    }
+    return b == 45 or b == 46 or b == 95 or b == 126
+}
+
+func hex_upper_byte(n: i27) -> i9 {
+    if n < 10 {
+        return (48 + n) to i9
+    }
+    return (55 + n) to i9
+}
+
+func parse_hex_nibble(b: i27) -> Result<i27, Error> {
+    if b >= 48 and b <= 57 {
+        return Ok(b - 48)
+    }
+    if b >= 65 and b <= 70 {
+        return Ok(b - 55)
+    }
+    if b >= 97 and b <= 102 {
+        return Ok(b - 87)
+    }
+    return Err(Error { code: sys.EINVAL })
+}
+
+pub func encode_component(raw: string) -> Result<string, Error> {
+    var sb = StringBuilder.new()
+    var i: i27 = 0
+    val n = raw.len()
+    while i < n {
+        val b = (raw.byte_at(i)) as i27
+        if is_unreserved(b) {
+            sb.push_byte(b to i9)?
+        } else {
+            sb.push_byte(37 to i9)?
+            sb.push_byte(hex_upper_byte((b / 16) % 16))?
+            sb.push_byte(hex_upper_byte(b % 16))?
+        }
+        i += 1
+    }
+    return sb.build()
+}
+
+func decode_component_impl(raw: string, plus_as_space: bool) -> Result<string, Error> {
+    var sb = StringBuilder.new()
+    var i: i27 = 0
+    val n = raw.len()
+    while i < n {
+        val b = (raw.byte_at(i)) as i27
+        if b == 37 {
+            if i + 2 >= n {
+                return Err(Error { code: sys.EINVAL })
+            }
+            val hi = parse_hex_nibble((raw.byte_at(i + 1)) as i27)?
+            val lo = parse_hex_nibble((raw.byte_at(i + 2)) as i27)?
+            sb.push_byte((hi * 16 + lo) to i9)?
+            i += 3
+        } else if plus_as_space and b == 43 {
+            sb.push_byte(32 to i9)?
+            i += 1
+        } else {
+            sb.push_byte(b to i9)?
+            i += 1
+        }
+    }
+    return sb.build()
+}
+
+pub func decode_component(raw: string) -> Result<string, Error> {
+    return decode_component_impl(raw, false)
+}
+
+pub func decode_form_component(raw: string) -> Result<string, Error> {
+    return decode_component_impl(raw, true)
+}
+
+pub struct QueryParams : Clone {
+    var keys: list<string>
+    var values: list<string>
+
+    pub func new() -> QueryParams {
+        return QueryParams {
+            keys: list<string>.new(),
+            values: list<string>.new()
+        }
+    }
+
+    pub func parse(query: string) -> Result<QueryParams, Error> {
+        var out = QueryParams.new()
+        var trimmed = query.clone()
+        if trimmed.starts_with("?") {
+            trimmed = trimmed.slice(1, trimmed.len())?
+        }
+        if trimmed.len() == 0 {
+            return Ok(move out)
+        }
+        val pairs = trimmed.split("&")?
+        var i: i27 = 0
+        val n = pairs.len()
+        while i < n {
+            val pair = pairs[i].clone()
+            if pair.len() > 0 {
+                match pair.find("=") {
+                    Option.Some(eq_i) -> {
+                        val k = decode_form_component(pair.slice(0, eq_i)?)?
+                        val v = decode_form_component(pair.slice(eq_i + 1, pair.len())?)?
+                        out.append(k, v)?
+                    }
+                    Option.None -> {
+                        val k = decode_form_component(pair)?
+                        out.append(k, "")?
+                    }
+                }
+            }
+            i += 1
+        }
+        return Ok(move out)
+    }
+
+    pub func len(self) -> i27 {
+        return self.keys.len()
+    }
+
+    pub func is_empty(self) -> bool {
+        return self.keys.len() == 0
+    }
+
+    pub func get(self, key: string) -> Option<string> {
+        var i: i27 = 0
+        val n = self.keys.len()
+        while i < n {
+            if self.keys[i] == key {
+                return Option<string>.Some(self.values[i].clone())
+            }
+            i += 1
+        }
+        return Option<string>.None
+    }
+
+    pub func append(var self, key: string, value: string) -> Result<unit, Error> {
+        self.keys.try_push(key.clone())?
+        self.values.try_push(value.clone())?
+        return Ok
+    }
+
+    pub func set(var self, key: string, value: string) -> Result<unit, Error> {
+        var next_keys = list<string>.new()
+        var next_vals = list<string>.new()
+        var i: i27 = 0
+        val n = self.keys.len()
+        while i < n {
+            if self.keys[i] != key {
+                next_keys.try_push(self.keys[i].clone())?
+                next_vals.try_push(self.values[i].clone())?
+            }
+            i += 1
+        }
+        next_keys.try_push(key.clone())?
+        next_vals.try_push(value.clone())?
+        self.keys = move next_keys
+        self.values = move next_vals
+        return Ok
+    }
+
+    pub func encode(self) -> Result<string, Error> {
+        var sb = StringBuilder.new()
+        var i: i27 = 0
+        val n = self.keys.len()
+        while i < n {
+            if i > 0 {
+                sb.push_byte(38 to i9)?
+            }
+            sb.push_str(encode_component(self.keys[i].clone())?)?
+            sb.push_byte(61 to i9)?
+            sb.push_str(encode_component(self.values[i].clone())?)?
+            i += 1
+        }
+        return sb.build()
+    }
+
+    pub func clone(self) -> Self {
+        return QueryParams {
+            keys: self.keys.clone(),
+            values: self.values.clone()
+        }
+    }
+}

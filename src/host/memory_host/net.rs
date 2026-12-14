@@ -1,12 +1,7 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::host::{IoOpOutcome, SysError};
-use crate::net::{
-    NET_CTL_LOCAL_ADDR, NET_CTL_PEER_ADDR, NET_CTL_SET_NODELAY, NET_CTL_SET_NONBLOCK,
-    NET_CTL_SET_READ_TIMEOUT, NET_CTL_SET_WRITE_TIMEOUT, NET_CTL_SHUTDOWN, NetCtlResult,
-    NetShutdown, PollEntry, canonical_net_target, decode_poll_mask, encode_poll_mask,
-    format_host_port, is_ip_literal, normalize_dns_host,
-};
+use crate::net::{canonical_net_target, format_host_port, is_ip_literal, normalize_dns_host};
 
 const DEFAULT_TCP_BUF_BYTES: usize = 256 * 1024;
 pub(super) const EPHEMERAL_PORT_START: u16 = 49_152;
@@ -43,6 +38,7 @@ pub(super) struct MemTcpEnd {
     pub read_timeout_ms: Option<i64>,
     pub write_timeout_ms: Option<i64>,
     pub nodelay: bool,
+    pub tls_sni: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -52,6 +48,8 @@ pub(super) struct MemUdpSocket {
     pub nonblocking: bool,
     pub read_timeout_ms: Option<i64>,
     pub write_timeout_ms: Option<i64>,
+    pub broadcast: bool,
+    pub connected_peer: Option<String>,
     pub inbox: VecDeque<(Vec<u8>, String)>,
 }
 
@@ -60,19 +58,21 @@ pub(super) enum MemNetPollTarget {
     TcpListener(usize),
     TcpStream(usize),
     UdpSocket(usize),
+    QuicStream(usize),
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct MemoryNet {
-    listeners: BTreeMap<usize, MemTcpListener>,
-    conns: BTreeMap<usize, MemTcpConn>,
-    ends: BTreeMap<usize, MemTcpEnd>,
-    udp_sockets: BTreeMap<usize, MemUdpSocket>,
+    pub(super) listeners: BTreeMap<usize, MemTcpListener>,
+    pub(super) conns: BTreeMap<usize, MemTcpConn>,
+    pub(super) ends: BTreeMap<usize, MemTcpEnd>,
+    pub(super) udp_sockets: BTreeMap<usize, MemUdpSocket>,
     dns_records: BTreeMap<String, Vec<String>>,
+    rejected_tls_snis: BTreeSet<String>,
     next_id: usize,
     next_ephemeral_port: u16,
     max_read_chunk: Option<usize>,
-    progress: bool,
+    pub(super) progress: bool,
 }
 
 impl Default for MemoryNet {
@@ -91,6 +91,7 @@ impl MemoryNet {
             ends: BTreeMap::new(),
             udp_sockets: BTreeMap::new(),
             dns_records,
+            rejected_tls_snis: BTreeSet::new(),
             next_id: 1,
             next_ephemeral_port: EPHEMERAL_PORT_START,
             max_read_chunk: None,
@@ -108,6 +109,30 @@ impl MemoryNet {
         if let Ok(norm) = normalize_dns_host(host) {
             self.dns_records.insert(norm, ips);
         }
+    }
+
+    pub fn reject_tls_sni(&mut self, sni: &str) {
+        if let Ok(norm) = normalize_dns_host(sni) {
+            self.rejected_tls_snis.insert(norm);
+        }
+    }
+
+    pub fn is_tls_sni_rejected(&self, sni: &str) -> bool {
+        normalize_dns_host(sni)
+            .map(|norm| self.rejected_tls_snis.contains(&norm))
+            .unwrap_or(false)
+    }
+
+    pub fn resolve_bind_ip_pub(&self, host: &str) -> Result<String, SysError> {
+        self.resolve_bind_ip(host)
+    }
+
+    pub fn hosts_conflict_pub(a: &str, b: &str) -> bool {
+        Self::hosts_conflict(a, b)
+    }
+
+    pub fn host_accepts_target_pub(bind_host: &str, target_ip: &str) -> bool {
+        Self::host_accepts_target(bind_host, target_ip)
     }
 
     pub fn set_tcp_max_read_chunk(&mut self, max_chunk: Option<usize>) {
@@ -314,6 +339,7 @@ impl MemoryNet {
                 read_timeout_ms: None,
                 write_timeout_ms: None,
                 nodelay: false,
+                tls_sni: None,
             },
         );
         self.ends.insert(
@@ -327,6 +353,7 @@ impl MemoryNet {
                 read_timeout_ms: None,
                 write_timeout_ms: None,
                 nodelay: false,
+                tls_sni: None,
             },
         );
         if let Some(listener) = self.listeners.get_mut(&listener_id) {
@@ -478,6 +505,8 @@ impl MemoryNet {
                 nonblocking: false,
                 read_timeout_ms: None,
                 write_timeout_ms: None,
+                broadcast: false,
+                connected_peer: None,
                 inbox: VecDeque::new(),
             },
         );
@@ -539,199 +568,85 @@ impl MemoryNet {
         }
     }
 
+    pub fn udp_connect(&mut self, udp_id: usize, addr: &str) -> Result<(), SysError> {
+        if !self.udp_sockets.contains_key(&udp_id) {
+            return Err(SysError::Ebadf);
+        }
+        let (host, port, _) = canonical_net_target(addr)?;
+        let candidates = self.resolve_host(&host)?;
+        let canonical_peer = format_host_port(&candidates[0], port);
+        if let Some(sock) = self.udp_sockets.get_mut(&udp_id) {
+            sock.connected_peer = Some(canonical_peer);
+            self.progress = true;
+        }
+        Ok(())
+    }
+
+    pub fn udp_read(&mut self, udp_id: usize, buf: &mut [u8]) -> IoOpOutcome<usize> {
+        let Some(sock) = self.udp_sockets.get_mut(&udp_id) else {
+            return IoOpOutcome::Ready(Err(SysError::Ebadf));
+        };
+        let Some(peer) = sock.connected_peer.clone() else {
+            return IoOpOutcome::Ready(Err(SysError::Enotconn));
+        };
+        while let Some((packet, src)) = sock.inbox.pop_front() {
+            if src == peer {
+                let n = packet.len().min(buf.len());
+                buf[..n].copy_from_slice(&packet[..n]);
+                self.progress = true;
+                return IoOpOutcome::Ready(Ok(n));
+            }
+        }
+        if sock.nonblocking {
+            IoOpOutcome::Ready(Err(SysError::Eagain))
+        } else {
+            IoOpOutcome::WouldBlock {
+                timeout_ms: sock.read_timeout_ms,
+            }
+        }
+    }
+
+    pub fn udp_write(&mut self, udp_id: usize, data: &[u8]) -> IoOpOutcome<usize> {
+        let peer = match self.udp_sockets.get(&udp_id) {
+            Some(sock) => match &sock.connected_peer {
+                Some(peer) => peer.clone(),
+                None => return IoOpOutcome::Ready(Err(SysError::Enotconn)),
+            },
+            None => return IoOpOutcome::Ready(Err(SysError::Ebadf)),
+        };
+        IoOpOutcome::Ready(self.udp_sendto(udp_id, &peer, data))
+    }
+
     pub fn close_udp(&mut self, udp_id: usize) {
         if self.udp_sockets.remove(&udp_id).is_some() {
             self.progress = true;
         }
     }
 
-    pub fn ctl_listener(
-        &mut self,
-        listener_id: usize,
-        cmd: i64,
-        arg0: i64,
-    ) -> Result<NetCtlResult, SysError> {
-        let listener = self
-            .listeners
-            .get_mut(&listener_id)
-            .ok_or(SysError::Ebadf)?;
-        match cmd {
-            NET_CTL_SET_NONBLOCK => {
-                listener.nonblocking = arg0 != 0;
-                Ok(NetCtlResult::Unit)
-            }
-            NET_CTL_SET_READ_TIMEOUT => {
-                listener.read_timeout_ms = (arg0 > 0).then_some(arg0);
-                Ok(NetCtlResult::Unit)
-            }
-            NET_CTL_LOCAL_ADDR => Ok(NetCtlResult::Addr(format_host_port(
-                &listener.host,
-                listener.port,
-            ))),
-            NET_CTL_PEER_ADDR => Err(SysError::Enotconn),
-            _ => Err(SysError::Einval),
+    pub fn tls_upgrade(&mut self, end_id: usize, sni: &str) -> Result<(), SysError> {
+        let norm = normalize_dns_host(sni)?;
+        let (conn_id, is_client, already_tls) = {
+            let end = self.ends.get(&end_id).ok_or(SysError::Ebadf)?;
+            (end.conn_id, end.is_client, end.tls_sni.is_some())
+        };
+        if already_tls {
+            return Err(SysError::Einval);
         }
-    }
-
-    pub fn ctl_stream(
-        &mut self,
-        end_id: usize,
-        cmd: i64,
-        arg0: i64,
-    ) -> Result<NetCtlResult, SysError> {
-        let end = self.ends.get_mut(&end_id).ok_or(SysError::Ebadf)?;
-        match cmd {
-            NET_CTL_SHUTDOWN => {
-                let how = NetShutdown::from_word(arg0)?;
-                let conn = self.conns.get_mut(&end.conn_id).ok_or(SysError::Enotconn)?;
-                match how {
-                    NetShutdown::Read => {
-                        if end.is_client {
-                            conn.client_shut_read = true;
-                        } else {
-                            conn.server_shut_read = true;
-                        }
-                    }
-                    NetShutdown::Write => {
-                        if end.is_client {
-                            conn.client_shut_write = true;
-                        } else {
-                            conn.server_shut_write = true;
-                        }
-                    }
-                    NetShutdown::Both => {
-                        if end.is_client {
-                            conn.client_shut_read = true;
-                            conn.client_shut_write = true;
-                        } else {
-                            conn.server_shut_read = true;
-                            conn.server_shut_write = true;
-                        }
-                    }
-                }
-                self.progress = true;
-                Ok(NetCtlResult::Unit)
-            }
-            NET_CTL_SET_NONBLOCK => {
-                end.nonblocking = arg0 != 0;
-                Ok(NetCtlResult::Unit)
-            }
-            NET_CTL_SET_READ_TIMEOUT => {
-                end.read_timeout_ms = (arg0 > 0).then_some(arg0);
-                Ok(NetCtlResult::Unit)
-            }
-            NET_CTL_SET_WRITE_TIMEOUT => {
-                end.write_timeout_ms = (arg0 > 0).then_some(arg0);
-                Ok(NetCtlResult::Unit)
-            }
-            NET_CTL_SET_NODELAY => {
-                end.nodelay = arg0 != 0;
-                Ok(NetCtlResult::Unit)
-            }
-            NET_CTL_LOCAL_ADDR => Ok(NetCtlResult::Addr(end.local_addr.clone())),
-            NET_CTL_PEER_ADDR => Ok(NetCtlResult::Addr(end.peer_addr.clone())),
-            _ => Err(SysError::Einval),
-        }
-    }
-
-    pub fn ctl_udp(
-        &mut self,
-        udp_id: usize,
-        cmd: i64,
-        arg0: i64,
-    ) -> Result<NetCtlResult, SysError> {
-        let sock = self.udp_sockets.get_mut(&udp_id).ok_or(SysError::Ebadf)?;
-        match cmd {
-            NET_CTL_SET_NONBLOCK => {
-                sock.nonblocking = arg0 != 0;
-                Ok(NetCtlResult::Unit)
-            }
-            NET_CTL_SET_READ_TIMEOUT => {
-                sock.read_timeout_ms = (arg0 > 0).then_some(arg0);
-                Ok(NetCtlResult::Unit)
-            }
-            NET_CTL_SET_WRITE_TIMEOUT => {
-                sock.write_timeout_ms = (arg0 > 0).then_some(arg0);
-                Ok(NetCtlResult::Unit)
-            }
-            NET_CTL_LOCAL_ADDR => Ok(NetCtlResult::Addr(format_host_port(&sock.host, sock.port))),
-            NET_CTL_PEER_ADDR => Err(SysError::Enotconn),
-            _ => Err(SysError::Einval),
-        }
-    }
-
-    pub fn poll(
-        &self,
-        targets: &[MemNetPollTarget],
-        entries: &mut [PollEntry],
-        timeout_ms: i64,
-    ) -> IoOpOutcome<usize> {
-        let mut ready_count = 0_usize;
-        for (target, entry) in targets.iter().zip(entries.iter_mut()) {
-            let Ok((want_r, want_w, want_e)) = decode_poll_mask(entry.events) else {
-                return IoOpOutcome::Ready(Err(SysError::Einval));
-            };
-            let (r, w, e) = match *target {
-                MemNetPollTarget::TcpListener(lid) => {
-                    let Some(l) = self.listeners.get(&lid) else {
-                        return IoOpOutcome::Ready(Err(SysError::Ebadf));
-                    };
-                    (!l.pending_accepts.is_empty(), false, false)
-                }
-                MemNetPollTarget::TcpStream(end_id) => {
-                    let Some(end) = self.ends.get(&end_id) else {
-                        return IoOpOutcome::Ready(Err(SysError::Ebadf));
-                    };
-                    let Some(conn) = self.conns.get(&end.conn_id) else {
-                        return IoOpOutcome::Ready(Err(SysError::Ebadf));
-                    };
-                    let (rx, tx, self_sr, self_sw, peer_sw, peer_sr, peer_closed) = if end.is_client
-                    {
-                        (
-                            &conn.server_to_client,
-                            &conn.client_to_server,
-                            conn.client_shut_read,
-                            conn.client_shut_write,
-                            conn.server_shut_write,
-                            conn.server_shut_read,
-                            conn.server_closed,
-                        )
-                    } else {
-                        (
-                            &conn.client_to_server,
-                            &conn.server_to_client,
-                            conn.server_shut_read,
-                            conn.server_shut_write,
-                            conn.client_shut_write,
-                            conn.client_shut_read,
-                            conn.client_closed,
-                        )
-                    };
-                    let readable = !rx.is_empty() || peer_sw || peer_closed || self_sr;
-                    let writable =
-                        !self_sw && !peer_sr && !peer_closed && tx.len() < conn.max_buf_bytes;
-                    let err = peer_closed;
-                    (readable, writable, err)
-                }
-                MemNetPollTarget::UdpSocket(uid) => {
-                    let Some(s) = self.udp_sockets.get(&uid) else {
-                        return IoOpOutcome::Ready(Err(SysError::Ebadf));
-                    };
-                    (!s.inbox.is_empty(), true, false)
-                }
-            };
-            let revents = encode_poll_mask(want_r && r, want_w && w, (want_e || e) && e);
-            entry.revents = revents;
-            if revents != 0 {
-                ready_count += 1;
-            }
-        }
-        if ready_count > 0 || timeout_ms == 0 {
-            IoOpOutcome::Ready(Ok(ready_count))
+        let conn = self.conns.get(&conn_id).ok_or(SysError::Enotconn)?;
+        let peer_closed = if is_client {
+            conn.server_closed
         } else {
-            IoOpOutcome::WouldBlock {
-                timeout_ms: (timeout_ms >= 0).then_some(timeout_ms),
-            }
+            conn.client_closed
+        };
+        if peer_closed {
+            return Err(SysError::Econnreset);
         }
+        if self.rejected_tls_snis.contains(&norm) {
+            return Err(SysError::Etls);
+        }
+        let end = self.ends.get_mut(&end_id).ok_or(SysError::Ebadf)?;
+        end.tls_sni = Some(norm);
+        self.progress = true;
+        Ok(())
     }
 }

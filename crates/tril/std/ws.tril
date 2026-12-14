@@ -1,0 +1,718 @@
+use std.collections.StringBuilder
+use std.net.TcpStream
+use std.option.Option
+use std.rand.Rng
+use std.str
+use std.sys
+use std.time.Instant
+use std.url.Url
+
+val U32_MOD: i27 = 4294967296
+
+func u32_bitop(a: i27, b: i27, mode: i27) -> i27 {
+    var x = a
+    var y = b
+    var out: i27 = 0
+    var bit: i27 = 1
+    var i: i27 = 0
+    while i < 32 {
+        val bx = x % 2
+        val by = y % 2
+        var r: i27 = 0
+        if mode == 0 {
+            if bx == 1 and by == 1 {
+                r = 1
+            }
+        } else if mode == 1 {
+            if bx == 1 or by == 1 {
+                r = 1
+            }
+        } else {
+            if bx != by {
+                r = 1
+            }
+        }
+        if r == 1 {
+            out += bit
+        }
+        x /= 2
+        y /= 2
+        bit *= 2
+        i += 1
+    }
+    return out
+}
+
+func u32_and(a: i27, b: i27) -> i27 {
+    return u32_bitop(a, b, 0)
+}
+
+func u32_or(a: i27, b: i27) -> i27 {
+    return u32_bitop(a, b, 1)
+}
+
+func u32_xor(a: i27, b: i27) -> i27 {
+    return u32_bitop(a, b, 2)
+}
+
+func u32_not(a: i27) -> i27 {
+    return 4294967295 - a
+}
+
+func u32_rotl1(x: i27) -> i27 {
+    return (x % 2147483648) * 2 + (x / 2147483648)
+}
+
+func u32_rotl5(x: i27) -> i27 {
+    return (x % 134217728) * 32 + (x / 134217728)
+}
+
+func u32_rotl30(x: i27) -> i27 {
+    return (x % 4) * 1073741824 + (x / 4)
+}
+
+func push_be32(var dst: list<i9>, word: i27) -> Result<unit, Error> {
+    dst.try_push(((word / 16777216) % 256) to i9)?
+    dst.try_push(((word / 65536) % 256) to i9)?
+    dst.try_push(((word / 256) % 256) to i9)?
+    dst.try_push((word % 256) to i9)?
+    return Ok
+}
+
+func sha1_digest(data: list<i9>) -> Result<list<i9>, Error> {
+    var msg = data.clone()
+    val orig_len = msg.len()
+    msg.try_push(128 to i9)?
+    while (msg.len() % 64) != 56 {
+        msg.try_push(0 to i9)?
+    }
+    val bit_len = orig_len * 8
+    push_be32(msg, bit_len / U32_MOD)?
+    push_be32(msg, bit_len % U32_MOD)?
+
+    var h0: i27 = 1732584193
+    var h1: i27 = 4023233417
+    var h2: i27 = 2562383102
+    var h3: i27 = 271733878
+    var h4: i27 = 3285377520
+
+    val total_len = msg.len()
+    var chunk: i27 = 0
+    while chunk < total_len {
+        var w = list<i27>.with_capacity(80)?
+        var i: i27 = 0
+        while i < 16 {
+            val base = chunk + i * 4
+            val b0 = (msg[base] as i27 + 256) % 256
+            val b1 = (msg[base + 1] as i27 + 256) % 256
+            val b2 = (msg[base + 2] as i27 + 256) % 256
+            val b3 = (msg[base + 3] as i27 + 256) % 256
+            w.try_push(b0 * 16777216 + b1 * 65536 + b2 * 256 + b3)?
+            i += 1
+        }
+        while i < 80 {
+            val x = u32_xor(u32_xor(w[i - 3], w[i - 8]), u32_xor(w[i - 14], w[i - 16]))
+            w.try_push(u32_rotl1(x))?
+            i += 1
+        }
+        var a = h0
+        var b = h1
+        var c = h2
+        var d = h3
+        var e = h4
+        var t: i27 = 0
+        while t < 80 {
+            var f: i27 = 0
+            var k: i27 = 0
+            if t < 20 {
+                f = u32_or(u32_and(b, c), u32_and(u32_not(b), d))
+                k = 1518500249
+            } else if t < 40 {
+                f = u32_xor(u32_xor(b, c), d)
+                k = 1859775393
+            } else if t < 60 {
+                f = u32_or(u32_or(u32_and(b, c), u32_and(b, d)), u32_and(c, d))
+                k = 2400959708
+            } else {
+                f = u32_xor(u32_xor(b, c), d)
+                k = 3395469782
+            }
+            val temp = (u32_rotl5(a) + f + e + k + w[t]) % U32_MOD
+            e = d
+            d = c
+            c = u32_rotl30(b)
+            b = a
+            a = temp
+            t += 1
+        }
+        h0 = (h0 + a) % U32_MOD
+        h1 = (h1 + b) % U32_MOD
+        h2 = (h2 + c) % U32_MOD
+        h3 = (h3 + d) % U32_MOD
+        h4 = (h4 + e) % U32_MOD
+        chunk += 64
+    }
+    var digest = list<i9>.with_capacity(20)?
+    push_be32(digest, h0)?
+    push_be32(digest, h1)?
+    push_be32(digest, h2)?
+    push_be32(digest, h3)?
+    push_be32(digest, h4)?
+    return Ok(move digest)
+}
+
+func base64_encode(bytes: list<i9>) -> Result<string, Error> {
+    val alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    var sb = StringBuilder.new()
+    val n = bytes.len()
+    var i: i27 = 0
+    while i < n {
+        val b0 = (bytes[i] as i27 + 256) % 256
+        val has1 = i + 1 < n
+        val has2 = i + 2 < n
+        val b1 = if has1 { (bytes[i + 1] as i27 + 256) % 256 } else { 0 }
+        val b2 = if has2 { (bytes[i + 2] as i27 + 256) % 256 } else { 0 }
+        val triple = b0 * 65536 + b1 * 256 + b2
+        val i0 = (triple / 262144) % 64
+        val i1 = (triple / 4096) % 64
+        val i2 = (triple / 64) % 64
+        val i3 = triple % 64
+        sb.push_byte(alpha.byte_at(i0))?
+        sb.push_byte(alpha.byte_at(i1))?
+        sb.push_byte(if has1 { alpha.byte_at(i2) } else { 61 to i9 })?
+        sb.push_byte(if has2 { alpha.byte_at(i3) } else { 61 to i9 })?
+        i += 3
+    }
+    return sb.build()
+}
+
+func string_to_bytes(s: string) -> Result<list<i9>, Error> {
+    val n = s.len()
+    var out = list<i9>.with_capacity(n)?
+    var i: i27 = 0
+    while i < n {
+        out.try_push(s.byte_at(i))?
+        i += 1
+    }
+    return Ok(move out)
+}
+
+func bytes_to_string(bytes: list<i9>) -> Result<string, Error> {
+    val n = bytes.len()
+    if n <= 0 {
+        return Ok("")
+    }
+    if n > sys.MAX_MAP_BYTES {
+        return Err(Error { code: sys.ENOMEM })
+    }
+    val out_addr = sys.mem_map(n * 9, sys.PERM_RW)?
+    val src_addr = bytes.data_addr()
+    val trits = n * 9
+    unsafe { asm { COPY [[out_addr]], [[src_addr]], [trits] } }
+    return Ok(unsafe { string.from_raw_parts(out_addr, n, n) })
+}
+
+pub func accept_key(client_key: string) -> Result<string, Error> {
+    val combined = "${client_key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    val digest = sha1_digest(string_to_bytes(combined)?)?
+    return base64_encode(digest)
+}
+
+func xor_byte(a: i27, b: i27) -> i27 {
+    var x = (a + 256) % 256
+    var y = (b + 256) % 256
+    var out: i27 = 0
+    var bit: i27 = 1
+    var i: i27 = 0
+    while i < 8 {
+        if (x % 2) != (y % 2) {
+            out += bit
+        }
+        x /= 2
+        y /= 2
+        bit *= 2
+        i += 1
+    }
+    return out
+}
+
+struct WsReader {
+    var buf: list<i9>
+    var pos: i27
+
+    func new() -> WsReader {
+        return WsReader { buf: list<i9>.new(), pos: 0 }
+    }
+
+    func fill(var self, var stream: TcpStream) -> Result<bool, Error> {
+        if self.pos < self.buf.len() {
+            return Ok(true)
+        }
+        self.buf.clear()
+        self.pos = 0
+        val chunk = stream.read_bytes(4096)?
+        if chunk.len() == 0 {
+            return Ok(false)
+        }
+        self.buf = move chunk
+        return Ok(true)
+    }
+
+    func read_byte(var self, var stream: TcpStream) -> Result<Option<i27>, Error> {
+        if !self.fill(stream)? {
+            return Ok(Option<i27>.None)
+        }
+        val b = (self.buf[self.pos] as i27 + 256) % 256
+        self.pos += 1
+        return Ok(Option<i27>.Some(b))
+    }
+
+    func read_line_crlf(var self, var stream: TcpStream) -> Result<Option<string>, Error> {
+        var line = list<i9>.new()
+        var saw = false
+        while true {
+            match self.read_byte(stream)? {
+                Option.None -> break
+                Option.Some(b) -> {
+                    saw = true
+                    if b == 10 {
+                        break
+                    }
+                    line.try_push(b to i9)?
+                }
+            }
+        }
+        if !saw {
+            return Ok(Option<string>.None)
+        }
+        val n = line.len()
+        if n > 0 and line[n - 1] == (13 to i9) {
+            val _p = line.pop()
+        }
+        return Ok(Option<string>.Some(bytes_to_string(line)?))
+    }
+
+    func read_exact_bytes(var self, var stream: TcpStream, count: i27) -> Result<list<i9>, Error> {
+        if count < 0 {
+            return Err(Error { code: sys.EINVAL })
+        }
+        var out = list<i9>.with_capacity(count)?
+        while out.len() < count {
+            if !self.fill(stream)? {
+                return Err(Error { code: sys.ECONNRESET })
+            }
+            val avail = self.buf.len() - self.pos
+            val need = count - out.len()
+            val take = if need < avail { need } else { avail }
+            var i: i27 = 0
+            while i < take {
+                out.try_push(self.buf[self.pos + i])?
+                i += 1
+            }
+            self.pos += take
+        }
+        return Ok(move out)
+    }
+}
+
+pub enum WsOpcode {
+    Text
+    Binary
+    Close
+    Ping
+    Pong
+}
+
+pub struct WsMessage {
+    pub val opcode: WsOpcode
+    pub val text: string
+    pub val data: list<i9>
+    pub val close_code: i27
+
+    pub func is_text(self) -> bool {
+        return match self.opcode {
+            WsOpcode.Text -> true,
+            _ -> false
+        }
+    }
+
+    pub func is_binary(self) -> bool {
+        return match self.opcode {
+            WsOpcode.Binary -> true,
+            _ -> false
+        }
+    }
+
+    pub func is_close(self) -> bool {
+        return match self.opcode {
+            WsOpcode.Close -> true,
+            _ -> false
+        }
+    }
+}
+
+func make_ws_rng() -> Rng {
+    var seed: i27 = 1234567
+    match Instant.now() {
+        Ok(ts) -> seed = ts.nsec + ts.sec * 1000003
+        Err(_e) -> {}
+    }
+    return Rng.from_seed(seed)
+}
+
+func next_rand_byte(var rng: Rng) -> i27 {
+    return (rng.next_i27() % 256 + 256) % 256
+}
+
+func read_http_upgrade_headers(var reader: WsReader, var stream: TcpStream) -> Result<(string, list<string>, list<string>), Error> {
+    var first = ""
+    match reader.read_line_crlf(stream)? {
+        Option.Some(l) -> first = l
+        Option.None -> return Err(Error { code: sys.ECONNRESET })
+    }
+    var keys = list<string>.new()
+    var vals = list<string>.new()
+    while true {
+        match reader.read_line_crlf(stream)? {
+            Option.None -> return Err(Error { code: sys.ECONNRESET })
+            Option.Some(line) -> {
+                if line.len() == 0 {
+                    break
+                }
+                match line.find(":") {
+                    Option.Some(colon) -> {
+                        if colon <= 0 {
+                            return Err(Error { code: sys.EINVAL })
+                        }
+                        val k = line.slice(0, colon)?.trim()?.to_ascii_lower()?
+                        val v = line.slice(colon + 1, line.len())?.trim()?
+                        keys.try_push(k)?
+                        vals.try_push(v)?
+                    }
+                    Option.None -> return Err(Error { code: sys.EINVAL })
+                }
+            }
+        }
+    }
+    return Ok((first, move keys, move vals))
+}
+
+func find_header(keys: list<string>, vals: list<string>, name: string) -> Option<string> {
+    var i: i27 = 0
+    val n = keys.len()
+    while i < n {
+        if keys[i] == name {
+            return Option<string>.Some(vals[i].clone())
+        }
+        i += 1
+    }
+    return Option<string>.None
+}
+
+pub struct WebSocket {
+    var stream: TcpStream
+    var reader: WsReader
+    val is_server: bool
+    var closed: bool
+    var rng: Rng
+
+    func drop(var self) -> unit {
+        if self.stream.is_open() {
+            val _c = self.stream.close()
+        }
+    }
+
+    pub func connect(url_str: string) -> Result<WebSocket, Error> {
+        return WebSocket.connect_timeout(url_str, -1)
+    }
+
+    pub func connect_timeout(url_str: string, timeout_ms: i27) -> Result<WebSocket, Error> {
+        val url = Url.parse(url_str)?
+        if url.scheme != "ws" and url.scheme != "wss" {
+            return Err(Error { code: sys.EINVAL })
+        }
+        var stream = TcpStream.connect_timeout(url.socket_addr(), timeout_ms)?
+        if timeout_ms > 0 {
+            stream.set_read_timeout(timeout_ms)?
+            stream.set_write_timeout(timeout_ms)?
+        }
+        if url.scheme == "wss" {
+            stream.upgrade_tls(url.host.clone())?
+        }
+        var rng = make_ws_rng()
+        var nonce = list<i9>.with_capacity(16)?
+        var i: i27 = 0
+        while i < 16 {
+            nonce.try_push(next_rand_byte(rng) to i9)?
+            i += 1
+        }
+        val key = base64_encode(nonce)?
+        var sb = StringBuilder.new()
+        sb.push_str("GET ")?
+        sb.push_str(url.request_target())?
+        sb.push_str(" HTTP/1.1\r\nHost: ")?
+        sb.push_str(url.host_header())?
+        sb.push_str("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ")?
+        sb.push_str(key.clone())?
+        sb.push_str("\r\nSec-WebSocket-Version: 13\r\n\r\n")?
+        stream.write_str(sb.build()?)?
+
+        var reader = WsReader.new()
+        val (status_line, keys, vals) = read_http_upgrade_headers(reader, stream)?
+        val parts = status_line.split(" ")?
+        if parts.len() < 2 or parts[1] != "101" {
+            return Err(Error { code: sys.EINVAL })
+        }
+        val expected = accept_key(key)?
+        match find_header(keys, vals, "sec-websocket-accept") {
+            Option.Some(got) -> {
+                if got != expected {
+                    return Err(Error { code: sys.EINVAL })
+                }
+            }
+            Option.None -> return Err(Error { code: sys.EINVAL })
+        }
+        return Ok(WebSocket {
+            stream: move stream,
+            reader: move reader,
+            is_server: false,
+            closed: false,
+            rng: rng
+        })
+    }
+
+    pub func accept(move stream: TcpStream) -> Result<(WebSocket, string), Error> {
+        var s = move stream
+        var reader = WsReader.new()
+        val (req_line, keys, vals) = read_http_upgrade_headers(reader, s)?
+        val parts = req_line.split(" ")?
+        if parts.len() < 3 or parts[0] != "GET" {
+            return Err(Error { code: sys.EINVAL })
+        }
+        val target = parts[1].clone()
+        match find_header(keys, vals, "sec-websocket-key") {
+            Option.None -> return Err(Error { code: sys.EINVAL })
+            Option.Some(client_key) -> {
+                val acc = accept_key(client_key)?
+                var sb = StringBuilder.new()
+                sb.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")?
+                sb.push_str(acc)?
+                sb.push_str("\r\n\r\n")?
+                s.write_str(sb.build()?)?
+                return Ok((WebSocket {
+                    stream: move s,
+                    reader: move reader,
+                    is_server: true,
+                    closed: false,
+                    rng: make_ws_rng()
+                }, target))
+            }
+        }
+    }
+
+    func send_frame(var self, opcode_num: i27, payload: list<i9>) -> Result<unit, Error> {
+        if self.closed {
+            return Err(Error { code: sys.ECONNRESET })
+        }
+        val plen = payload.len()
+        var frame = list<i9>.with_capacity(plen + 14)?
+        frame.try_push((128 + opcode_num) to i9)?
+        val mask_bit: i27 = if self.is_server { 0 } else { 128 }
+        if plen < 126 {
+            frame.try_push((mask_bit + plen) to i9)?
+        } else if plen < 65536 {
+            frame.try_push((mask_bit + 126) to i9)?
+            frame.try_push(((plen / 256) % 256) to i9)?
+            frame.try_push((plen % 256) to i9)?
+        } else {
+            frame.try_push((mask_bit + 127) to i9)?
+            push_be32(frame, plen / U32_MOD)?
+            push_be32(frame, plen % U32_MOD)?
+        }
+        if !self.is_server {
+            val m0 = next_rand_byte(self.rng)
+            val m1 = next_rand_byte(self.rng)
+            val m2 = next_rand_byte(self.rng)
+            val m3 = next_rand_byte(self.rng)
+            frame.try_push(m0 to i9)?
+            frame.try_push(m1 to i9)?
+            frame.try_push(m2 to i9)?
+            frame.try_push(m3 to i9)?
+            var i: i27 = 0
+            while i < plen {
+                val mod4 = i % 4
+                val mk = if mod4 == 0 { m0 } else if mod4 == 1 { m1 } else if mod4 == 2 { m2 } else { m3 }
+                frame.try_push(xor_byte(payload[i] as i27, mk) to i9)?
+                i += 1
+            }
+        } else {
+            var i: i27 = 0
+            while i < plen {
+                frame.try_push(payload[i])?
+                i += 1
+            }
+        }
+        return self.stream.write_all_bytes(frame)
+    }
+
+    pub func send_text(var self, text: string) -> Result<unit, Error> {
+        return self.send_frame(1, string_to_bytes(text)?)
+    }
+
+    pub func send_binary(var self, data: list<i9>) -> Result<unit, Error> {
+        return self.send_frame(2, data)
+    }
+
+    pub func send_ping(var self, payload: list<i9>) -> Result<unit, Error> {
+        return self.send_frame(9, payload)
+    }
+
+    pub func send_pong(var self, payload: list<i9>) -> Result<unit, Error> {
+        return self.send_frame(10, payload)
+    }
+
+    pub func close(var self) -> Result<unit, Error> {
+        if !self.closed {
+            var payload = list<i9>.with_capacity(2)?
+            payload.try_push(3 to i9)?
+            payload.try_push(232 to i9)?
+            val _s = self.send_frame(8, payload)
+            self.closed = true
+        }
+        if self.stream.is_open() {
+            return self.stream.close()
+        }
+        return Ok
+    }
+
+    func read_raw_frame(var self) -> Result<(bool, i27, list<i9>), Error> {
+        var b0: i27 = 0
+        match self.reader.read_byte(self.stream)? {
+            Option.Some(v) -> b0 = v
+            Option.None -> return Err(Error { code: sys.ECONNRESET })
+        }
+        var b1: i27 = 0
+        match self.reader.read_byte(self.stream)? {
+            Option.Some(v) -> b1 = v
+            Option.None -> return Err(Error { code: sys.ECONNRESET })
+        }
+        val fin = b0 >= 128
+        val op = b0 % 16
+        val masked = b1 >= 128
+        val len7 = b1 % 128
+        var plen = len7
+        if len7 == 126 {
+            val lb = self.reader.read_exact_bytes(self.stream, 2)?
+            val l0 = (lb[0] as i27 + 256) % 256
+            val l1 = (lb[1] as i27 + 256) % 256
+            plen = l0 * 256 + l1
+        } else if len7 == 127 {
+            val lb = self.reader.read_exact_bytes(self.stream, 8)?
+            var acc: i27 = 0
+            var k: i27 = 0
+            while k < 8 {
+                val byte_v = (lb[k] as i27 + 256) % 256
+                if acc > 1000000000 {
+                    return Err(Error { code: sys.EOVERFLOW })
+                }
+                acc = acc * 256 + byte_v
+                k += 1
+            }
+            plen = acc
+        }
+        var mask_bytes = list<i9>.new()
+        if masked {
+            mask_bytes = self.reader.read_exact_bytes(self.stream, 4)?
+        }
+        var payload = self.reader.read_exact_bytes(self.stream, plen)?
+        if masked {
+            val m0 = (mask_bytes[0] as i27 + 256) % 256
+            val m1 = (mask_bytes[1] as i27 + 256) % 256
+            val m2 = (mask_bytes[2] as i27 + 256) % 256
+            val m3 = (mask_bytes[3] as i27 + 256) % 256
+            var i: i27 = 0
+            while i < plen {
+                val mod4 = i % 4
+                val mk = if mod4 == 0 { m0 } else if mod4 == 1 { m1 } else if mod4 == 2 { m2 } else { m3 }
+                payload[i] = xor_byte(payload[i] as i27, mk) to i9
+                i += 1
+            }
+        }
+        return Ok((fin, op, move payload))
+    }
+
+    pub func recv(var self) -> Result<WsMessage, Error> {
+        var frag_op: i27 = -1
+        var acc = list<i9>.new()
+        while true {
+            val (fin, op, payload) = self.read_raw_frame()?
+            if op == 8 {
+                var code: i27 = 1005
+                if payload.len() >= 2 {
+                    val c0 = (payload[0] as i27 + 256) % 256
+                    val c1 = (payload[1] as i27 + 256) % 256
+                    code = c0 * 256 + c1
+                }
+                if !self.closed {
+                    var ack = list<i9>.new()
+                    if payload.len() >= 2 {
+                        ack.try_push(payload[0])?
+                        ack.try_push(payload[1])?
+                    }
+                    val _s = self.send_frame(8, ack)
+                    self.closed = true
+                }
+                return Ok(WsMessage {
+                    opcode: WsOpcode.Close,
+                    text: "",
+                    data: move payload,
+                    close_code: code
+                })
+            } else if op == 9 {
+                if !self.closed {
+                    self.send_frame(10, payload)?
+                }
+            } else if op == 10 {
+            } else if op == 1 or op == 2 {
+                if frag_op >= 0 {
+                    return Err(Error { code: sys.EINVAL })
+                }
+                if fin {
+                    val wop = if op == 1 { WsOpcode.Text } else { WsOpcode.Binary }
+                    val txt = if op == 1 { bytes_to_string(payload)? } else { "" }
+                    return Ok(WsMessage {
+                        opcode: wop,
+                        text: txt,
+                        data: move payload,
+                        close_code: 0
+                    })
+                }
+                frag_op = op
+                acc = move payload
+            } else if op == 0 {
+                if frag_op < 0 {
+                    return Err(Error { code: sys.EINVAL })
+                }
+                var i: i27 = 0
+                val pn = payload.len()
+                while i < pn {
+                    acc.try_push(payload[i])?
+                    i += 1
+                }
+                if fin {
+                    val wop = if frag_op == 1 { WsOpcode.Text } else { WsOpcode.Binary }
+                    val txt = if frag_op == 1 { bytes_to_string(acc)? } else { "" }
+                    return Ok(WsMessage {
+                        opcode: wop,
+                        text: txt,
+                        data: move acc,
+                        close_code: 0
+                    })
+                }
+            } else {
+                return Err(Error { code: sys.EINVAL })
+            }
+        }
+        return Err(Error { code: sys.ECONNRESET })
+    }
+}

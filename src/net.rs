@@ -16,11 +16,29 @@ pub const NET_CTL_SET_WRITE_TIMEOUT: i64 = 3;
 pub const NET_CTL_SET_NODELAY: i64 = 4;
 pub const NET_CTL_LOCAL_ADDR: i64 = 5;
 pub const NET_CTL_PEER_ADDR: i64 = 6;
+pub const NET_CTL_TLS_UPGRADE: i64 = 7;
+pub const NET_CTL_SET_BROADCAST: i64 = 8;
+pub const NET_CTL_UDP_CONNECT: i64 = 9;
+
+pub const QUIC_STREAM_BIDI: i64 = 0;
+pub const QUIC_STREAM_UNI: i64 = 1;
+
+pub const QUIC_CTL_CLOSE: i64 = 0;
+pub const QUIC_CTL_LOCAL_ADDR: i64 = 1;
+pub const QUIC_CTL_PEER_ADDR: i64 = 2;
+pub const QUIC_CTL_ALPN: i64 = 3;
+pub const QUIC_CTL_SET_NONBLOCK: i64 = 4;
+pub const QUIC_CTL_SET_READ_TIMEOUT: i64 = 5;
+pub const QUIC_CTL_SET_WRITE_TIMEOUT: i64 = 6;
+pub const QUIC_CTL_MAX_DATAGRAM_SIZE: i64 = 7;
 
 pub const MAX_NET_ADDR_BYTES: i64 = 1024;
 pub const MAX_NET_HOST_BYTES: i64 = 1024;
 pub const MAX_UDP_PACKET_BYTES: usize = 65_536;
 pub const MAX_POLL_FDS: usize = 1024;
+pub const MAX_QUIC_CERT_BYTES: i64 = 65_536;
+pub const MAX_QUIC_ALPN_BYTES: i64 = 256;
+pub const MAX_QUIC_DATAGRAM_BYTES: usize = 65_536;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NetShutdown {
@@ -44,6 +62,32 @@ impl NetShutdown {
 pub enum NetCtlResult {
     Unit,
     Addr(String),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum QuicCtlResult {
+    Unit,
+    Value(i64),
+    Text(String),
+}
+
+/// Parses a comma-separated list of non-empty ASCII ALPN protocol identifiers.
+pub fn parse_alpn_list(raw: &str) -> Result<Vec<Vec<u8>>, SysError> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for token in raw.split(',') {
+        if token.is_empty()
+            || token.len() > 255
+            || !token.is_ascii()
+            || token.chars().any(|c| c.is_control())
+        {
+            return Err(SysError::Einval);
+        }
+        out.push(token.as_bytes().to_vec());
+    }
+    Ok(out)
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

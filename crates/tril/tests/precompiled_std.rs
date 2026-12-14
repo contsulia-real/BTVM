@@ -112,9 +112,12 @@ use std.math
 use std.net.SocketAddr
 use std.option.Option
 use std.parallel
+use std.quic
 use std.rand.Rng
 use std.str
 use std.test
+use std.url.{QueryParams, decode_component, encode_component}
+use std.ws
 
 func main() -> i27 {
     var m = Map<string, i27>.new()
@@ -175,11 +178,31 @@ func main() -> i27 {
     var hdrs = Headers.new()
     val _hs = hdrs.set("X-Test", "ok")
     val hdr_txt = hdrs.get("x-test").unwrap_or("")
+    val q_enc = match encode_component("a b") {
+        Ok(v) -> v
+        Err(_e) -> ""
+    }
+    val q_dec = match decode_component("hello%20world") {
+        Ok(v) -> v
+        Err(_e) -> ""
+    }
+    var qp = match QueryParams.parse("k=1&k2=two+words") {
+        Ok(v) -> v
+        Err(_e) -> QueryParams.new()
+    }
+    val _qps = qp.set("x", "9")
+    val qp_v = qp.get("k2").unwrap_or("")
+    val ws_acc = match ws.accept_key("dGhlIHNhbXBsZSBub25jZQ==") {
+        Ok(v) -> v
+        Err(_e) -> ""
+    }
+    val quic_detached = quic.QuicStream.detached()
+    val quic_open = quic_detached.is_open()
     val built = match sb.to_string() {
         Ok(txt) -> txt
         Err(_e) -> ""
     }
-    io.println_str("${built}|${out_json}|${sock_txt}|${url_txt}|${hdr_txt}")
+    io.println_str("${built}|${out_json}|${sock_txt}|${url_txt}|${hdr_txt}|${q_enc}|${q_dec}|${qp_v}|${ws_acc}|${quic_open}")
     return sum + clamped + g
 }
 "#;

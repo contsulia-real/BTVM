@@ -62,6 +62,10 @@ impl MemoryHost {
         self.net.add_dns_record(host, ips);
     }
 
+    pub fn reject_tls_sni(&mut self, sni: &str) {
+        self.net.reject_tls_sni(sni);
+    }
+
     pub fn set_tcp_max_read_chunk(&mut self, max_chunk: Option<usize>) {
         self.net.set_tcp_max_read_chunk(max_chunk);
     }

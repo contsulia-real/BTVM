@@ -24,6 +24,24 @@ pub(super) struct StdTcpStream {
     pub peer_closed: bool,
     pub shut_read: bool,
     pub shut_write: bool,
+    #[cfg(feature = "tls")]
+    pub tls: Option<Box<btvm_tls::TlsSession>>,
+}
+
+impl StdTcpStream {
+    pub(super) fn new(stream: TcpStream) -> Self {
+        Self {
+            stream,
+            nonblocking: false,
+            read_timeout_ms: None,
+            write_timeout_ms: None,
+            peer_closed: false,
+            shut_read: false,
+            shut_write: false,
+            #[cfg(feature = "tls")]
+            tls: None,
+        }
+    }
 }
 
 pub(super) struct StdUdpSocket {
@@ -31,6 +49,7 @@ pub(super) struct StdUdpSocket {
     pub nonblocking: bool,
     pub read_timeout_ms: Option<i64>,
     pub write_timeout_ms: Option<i64>,
+    pub connected_peer: Option<SocketAddr>,
 }
 
 pub(super) enum StdNetPollTarget<'a> {
@@ -193,15 +212,7 @@ impl StdNetState {
 fn finish_connected_stream(res: io::Result<TcpStream>) -> Result<StdTcpStream, SysError> {
     let stream = res.map_err(map_net_io_error)?;
     stream.set_nonblocking(true).map_err(map_net_io_error)?;
-    Ok(StdTcpStream {
-        stream,
-        nonblocking: false,
-        read_timeout_ms: None,
-        write_timeout_ms: None,
-        peer_closed: false,
-        shut_read: false,
-        shut_write: false,
-    })
+    Ok(StdTcpStream::new(stream))
 }
 
 fn connect_any_blocking(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
@@ -305,36 +316,14 @@ pub(super) fn tcp_accept(
     timeout_ms: i64,
 ) -> IoOpOutcome<(StdTcpStream, String)> {
     if let Some((stream, peer)) = listener.pending_accepted.pop_front() {
-        return IoOpOutcome::Ready(Ok((
-            StdTcpStream {
-                stream,
-                nonblocking: false,
-                read_timeout_ms: None,
-                write_timeout_ms: None,
-                peer_closed: false,
-                shut_read: false,
-                shut_write: false,
-            },
-            format_socket_addr(peer),
-        )));
+        return IoOpOutcome::Ready(Ok((StdTcpStream::new(stream), format_socket_addr(peer))));
     }
     match listener.listener.accept() {
         Ok((stream, peer)) => {
             if let Err(err) = stream.set_nonblocking(true) {
                 return IoOpOutcome::Ready(Err(map_net_io_error(err)));
             }
-            IoOpOutcome::Ready(Ok((
-                StdTcpStream {
-                    stream,
-                    nonblocking: false,
-                    read_timeout_ms: None,
-                    write_timeout_ms: None,
-                    peer_closed: false,
-                    shut_read: false,
-                    shut_write: false,
-                },
-                format_socket_addr(peer),
-            )))
+            IoOpOutcome::Ready(Ok((StdTcpStream::new(stream), format_socket_addr(peer))))
         }
         Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
             if listener.nonblocking || timeout_ms == 0 {
@@ -355,6 +344,10 @@ pub(super) fn tcp_accept(
 }
 
 pub(super) fn tcp_read(stream: &mut StdTcpStream, buf: &mut [u8]) -> IoOpOutcome<usize> {
+    #[cfg(feature = "tls")]
+    if stream.tls.is_some() {
+        return super::tls::tls_read(stream, buf);
+    }
     if stream.shut_read || buf.is_empty() {
         return IoOpOutcome::Ready(Ok(0));
     }
@@ -378,6 +371,10 @@ pub(super) fn tcp_read(stream: &mut StdTcpStream, buf: &mut [u8]) -> IoOpOutcome
 }
 
 pub(super) fn tcp_write(stream: &mut StdTcpStream, buf: &[u8]) -> IoOpOutcome<usize> {
+    #[cfg(feature = "tls")]
+    if stream.tls.is_some() {
+        return super::tls::tls_write(stream, buf);
+    }
     if stream.shut_write {
         return IoOpOutcome::Ready(Err(SysError::Econnreset));
     }
@@ -410,6 +407,7 @@ pub(super) fn udp_bind(addr: &str) -> Result<(StdUdpSocket, u16), SysError> {
             nonblocking: false,
             read_timeout_ms: None,
             write_timeout_ms: None,
+            connected_peer: None,
         },
         port,
     ))
@@ -440,6 +438,51 @@ pub(super) fn udp_recvfrom(
                 };
                 IoOpOutcome::WouldBlock {
                     timeout_ms: eff_timeout,
+                }
+            }
+        }
+        Err(err) => IoOpOutcome::Ready(Err(map_net_io_error(err))),
+    }
+}
+
+pub(super) fn udp_connect(sock: &mut StdUdpSocket, addr: &str) -> Result<(), SysError> {
+    let addrs = resolve_socket_addrs(addr)?;
+    sock.socket.connect(addrs[0]).map_err(map_net_io_error)?;
+    sock.connected_peer = Some(addrs[0]);
+    Ok(())
+}
+
+pub(super) fn udp_read(sock: &StdUdpSocket, buf: &mut [u8]) -> IoOpOutcome<usize> {
+    if sock.connected_peer.is_none() {
+        return IoOpOutcome::Ready(Err(SysError::Enotconn));
+    }
+    match sock.socket.recv(buf) {
+        Ok(n) => IoOpOutcome::Ready(Ok(n)),
+        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+            if sock.nonblocking {
+                IoOpOutcome::Ready(Err(SysError::Eagain))
+            } else {
+                IoOpOutcome::WouldBlock {
+                    timeout_ms: sock.read_timeout_ms,
+                }
+            }
+        }
+        Err(err) => IoOpOutcome::Ready(Err(map_net_io_error(err))),
+    }
+}
+
+pub(super) fn udp_write(sock: &StdUdpSocket, buf: &[u8]) -> IoOpOutcome<usize> {
+    if sock.connected_peer.is_none() {
+        return IoOpOutcome::Ready(Err(SysError::Enotconn));
+    }
+    match sock.socket.send(buf) {
+        Ok(n) => IoOpOutcome::Ready(Ok(n)),
+        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+            if sock.nonblocking {
+                IoOpOutcome::Ready(Err(SysError::Eagain))
+            } else {
+                IoOpOutcome::WouldBlock {
+                    timeout_ms: sock.write_timeout_ms,
                 }
             }
         }

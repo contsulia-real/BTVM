@@ -1,0 +1,15 @@
+[package]
+name = "btvm-tls"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8.5"
+rustls-pki-types = "1.16.0"
+webpki-roots = "1.0.12"
+
+[dev-dependencies]
+btvm = { path = "../.." }
+rcgen = "0.14.12"
+tril = { path = "../tril" }

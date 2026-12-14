@@ -1,142 +1,11 @@
 use std.collections.StringBuilder
 use std.json
-use std.net.{SocketAddr, TcpListener, TcpStream}
+use std.net.{TcpListener, TcpStream}
 use std.option.Option
 use std.str
 use std.sys
-
-func parse_port(raw: string) -> Result<i27, Error> {
-    val port = raw.parse_i27()?
-    if port < 1 or port > 65535 {
-        return Err(Error { code: sys.EINVAL })
-    }
-    return Ok(port)
-}
-
-func split_path_query(raw: string) -> Result<(string, string), Error> {
-    match raw.find("?") {
-        Option.Some(qi) -> {
-            var path = raw.slice(0, qi)?
-            if path.len() == 0 {
-                path = "/"
-            }
-            return Ok((path, raw.slice(qi + 1, raw.len())?))
-        }
-        Option.None -> {
-            val path = if raw.len() == 0 { "/" } else { raw.clone() }
-            return Ok((path, ""))
-        }
-    }
-}
-
-pub struct Url : Clone {
-    pub val scheme: string
-    pub val host: string
-    pub val port: i27
-    pub val path: string
-    pub val query: string
-
-    pub func parse(raw: string) -> Result<Url, Error> {
-        var rest = ""
-        var scheme = "http"
-        var default_port: i27 = 80
-        if raw.starts_with("http://") {
-            rest = raw.slice(7, raw.len())?
-        } else if raw.starts_with("https://") {
-            scheme = "https"
-            default_port = 443
-            rest = raw.slice(8, raw.len())?
-        } else {
-            return Err(Error { code: sys.EINVAL })
-        }
-        if rest.len() == 0 {
-            return Err(Error { code: sys.EINVAL })
-        }
-        var split_at = rest.len()
-        match rest.find("/") {
-            Option.Some(si) -> split_at = si
-            Option.None -> {}
-        }
-        match rest.find("?") {
-            Option.Some(qi) -> {
-                if qi < split_at {
-                    split_at = qi
-                }
-            }
-            Option.None -> {}
-        }
-        val authority = rest.slice(0, split_at)?
-        val path_and_query = rest.slice(split_at, rest.len())?
-        if authority.len() == 0 {
-            return Err(Error { code: sys.EINVAL })
-        }
-        var host = ""
-        var port = default_port
-        if authority.byte_at(0) == 91 {
-            match authority.find("]") {
-                Option.Some(close_idx) -> {
-                    if close_idx <= 1 {
-                        return Err(Error { code: sys.EINVAL })
-                    }
-                    host = authority.slice(1, close_idx)?
-                    if close_idx + 1 < authority.len() {
-                        if authority.byte_at(close_idx + 1) != 58 {
-                            return Err(Error { code: sys.EINVAL })
-                        }
-                        port = parse_port(authority.slice(close_idx + 2, authority.len())?)?
-                    }
-                }
-                Option.None -> return Err(Error { code: sys.EINVAL })
-            }
-        } else {
-            match authority.rfind(":") {
-                Option.Some(ci) -> {
-                    if ci <= 0 or ci + 1 >= authority.len() {
-                        return Err(Error { code: sys.EINVAL })
-                    }
-                    host = authority.slice(0, ci)?
-                    if host.contains(":") {
-                        return Err(Error { code: sys.EINVAL })
-                    }
-                    port = parse_port(authority.slice(ci + 1, authority.len())?)?
-                }
-                Option.None -> host = authority.clone()
-            }
-        }
-        if host.len() == 0 {
-            return Err(Error { code: sys.EINVAL })
-        }
-        val (path, query) = split_path_query(path_and_query)?
-        return Ok(Url {
-            scheme: scheme,
-            host: host,
-            port: port,
-            path: path,
-            query: query
-        })
-    }
-
-    pub func socket_addr(self) -> string {
-        return SocketAddr.new(self.host.clone(), self.port).to_string()
-    }
-
-    pub func request_target(self) -> string {
-        if self.query.len() == 0 {
-            return self.path.clone()
-        }
-        return "${self.path}?${self.query}"
-    }
-
-    pub func clone(self) -> Self {
-        return Url {
-            scheme: self.scheme.clone(),
-            host: self.host.clone(),
-            port: self.port,
-            path: self.path.clone(),
-            query: self.query.clone()
-        }
-    }
-}
+use std.url
+pub use std.url.Url
 
 func validate_header_str(s: string) -> Result<unit, Error> {
     var i: i27 = 0
@@ -157,11 +26,7 @@ pub struct Headers : Clone {
     var values: list<string>
 
     pub func new() -> Headers {
-        return Headers {
-            names: list<string>.new(),
-            lower_names: list<string>.new(),
-            values: list<string>.new()
-        }
+        return Headers { names: list<string>.new(), lower_names: list<string>.new(), values: list<string>.new() }
     }
 
     pub func len(self) -> i27 {
@@ -269,11 +134,7 @@ pub struct Headers : Clone {
     }
 
     pub func clone(self) -> Self {
-        return Headers {
-            names: self.names.clone(),
-            lower_names: self.lower_names.clone(),
-            values: self.values.clone()
-        }
+        return Headers { names: self.names.clone(), lower_names: self.lower_names.clone(), values: self.values.clone() }
     }
 }
 
@@ -308,9 +169,16 @@ pub struct Response {
 
 pub func status_reason(status: i27) -> string {
     return match status {
+        101 -> "Switching Protocols",
         200 -> "OK",
         201 -> "Created",
         204 -> "No Content",
+        301 -> "Moved Permanently",
+        302 -> "Found",
+        303 -> "See Other",
+        304 -> "Not Modified",
+        307 -> "Temporary Redirect",
+        308 -> "Permanent Redirect",
         400 -> "Bad Request",
         401 -> "Unauthorized",
         403 -> "Forbidden",
@@ -342,10 +210,12 @@ struct HttpStreamReader {
     var pos: i27
 
     func new() -> HttpStreamReader {
-        return HttpStreamReader {
-            buf: list<i9>.new(),
-            pos: 0
-        }
+        return HttpStreamReader { buf: list<i9>.new(), pos: 0 }
+    }
+
+    func reset(var self) -> unit {
+        self.buf.clear()
+        self.pos = 0
     }
 
     func fill(var self, var stream: TcpStream) -> Result<bool, Error> {
@@ -362,38 +232,41 @@ struct HttpStreamReader {
         return Ok(true)
     }
 
-    func read_byte(var self, var stream: TcpStream) -> Result<Option<i9>, Error> {
-        if !self.fill(stream)? {
-            return Ok(Option<i9>.None)
-        }
-        val b = self.buf[self.pos]
-        self.pos += 1
-        return Ok(Option<i9>.Some(b))
-    }
-
     func read_line_crlf(var self, var stream: TcpStream) -> Result<Option<string>, Error> {
         var line = list<i9>.new()
         var saw = false
-        while true {
-            match self.read_byte(stream)? {
-                Option.None -> break
-                Option.Some(b) -> {
-                    saw = true
-                    if b == (10 to i9) {
-                        break
-                    }
-                    line.try_push(b)?
+        while self.fill(stream)? {
+            val n = self.buf.len()
+            var hit_lf = false
+            while self.pos < n {
+                val b = self.buf[self.pos]
+                self.pos += 1
+                saw = true
+                if b == (10 to i9) {
+                    hit_lf = true
+                    break
                 }
+                line.try_push(b)?
+            }
+            if hit_lf {
+                break
             }
         }
         if !saw {
             return Ok(Option<string>.None)
         }
-        var n = line.len()
+        val n = line.len()
         if n > 0 and line[n - 1] == (13 to i9) {
             val _popped = line.pop()
         }
         return Ok(Option<string>.Some(bytes_to_string(line)?))
+    }
+
+    func read_line_req(var self, var stream: TcpStream) -> Result<string, Error> {
+        return match self.read_line_crlf(stream)? {
+            Option.Some(l) -> Ok(l),
+            Option.None -> Err(Error { code: sys.ECONNRESET })
+        }
     }
 
     func read_exact_string(var self, var stream: TcpStream, count: i27) -> Result<string, Error> {
@@ -437,9 +310,6 @@ struct HttpStreamReader {
 
 func parse_hex_i27(raw: string) -> Result<i27, Error> {
     val trimmed = raw.trim()?
-    if trimmed.len() == 0 {
-        return Err(Error { code: sys.EINVAL })
-    }
     var semi = trimmed.len()
     match trimmed.find(";") {
         Option.Some(idx) -> semi = idx
@@ -476,24 +346,18 @@ func parse_hex_i27(raw: string) -> Result<i27, Error> {
 func read_headers(var reader: HttpStreamReader, var stream: TcpStream) -> Result<Headers, Error> {
     var headers = Headers.new()
     while true {
-        match reader.read_line_crlf(stream)? {
-            Option.None -> return Err(Error { code: sys.ECONNRESET })
-            Option.Some(line) -> {
-                if line.len() == 0 {
-                    break
+        val line = reader.read_line_req(stream)?
+        if line.len() == 0 {
+            break
+        }
+        match line.find(":") {
+            Option.Some(colon) -> {
+                if colon <= 0 {
+                    return Err(Error { code: sys.EINVAL })
                 }
-                match line.find(":") {
-                    Option.Some(colon) -> {
-                        if colon <= 0 {
-                            return Err(Error { code: sys.EINVAL })
-                        }
-                        val name = line.slice(0, colon)?.trim()?
-                        val value = line.slice(colon + 1, line.len())?.trim()?
-                        headers.append(name, value)?
-                    }
-                    Option.None -> return Err(Error { code: sys.EINVAL })
-                }
+                headers.append(line.slice(0, colon)?.trim()?, line.slice(colon + 1, line.len())?.trim()?)?
             }
+            Option.None -> return Err(Error { code: sys.EINVAL })
         }
     }
     return Ok(move headers)
@@ -502,43 +366,33 @@ func read_headers(var reader: HttpStreamReader, var stream: TcpStream) -> Result
 func read_chunked_body(var reader: HttpStreamReader, var stream: TcpStream) -> Result<string, Error> {
     var sb = StringBuilder.new()
     while true {
-        var size_line = ""
-        match reader.read_line_crlf(stream)? {
-            Option.Some(l) -> size_line = l
-            Option.None -> return Err(Error { code: sys.ECONNRESET })
-        }
-        val chunk_len = parse_hex_i27(size_line)?
+        val chunk_len = parse_hex_i27(reader.read_line_req(stream)?)?
         if chunk_len == 0 {
             while true {
-                match reader.read_line_crlf(stream)? {
-                    Option.Some(trailer) -> {
-                        if trailer.len() == 0 {
-                            break
-                        }
-                    }
-                    Option.None -> break
+                val done = match reader.read_line_crlf(stream)? {
+                    Option.Some(line) -> line.len() == 0,
+                    Option.None -> true
+                }
+                if done {
+                    break
                 }
             }
             break
         }
-        val chunk_data = reader.read_exact_string(stream, chunk_len)?
-        sb.push_str(chunk_data)?
-        val _crlf = reader.read_line_crlf(stream)?
+        sb.push_str(reader.read_exact_string(stream, chunk_len)?)?
+        val _crlf = reader.read_line_req(stream)?
     }
     return sb.build()
 }
 
-func read_http_body(
-    var reader: HttpStreamReader,
-    var stream: TcpStream,
-    headers: Headers,
-    read_eof_if_unframed: bool
-) -> Result<string, Error> {
+func read_http_body(var reader: HttpStreamReader, var stream: TcpStream, headers: Headers, no_body: bool, read_eof_if_unframed: bool) -> Result<(string, bool), Error> {
+    if no_body {
+        return Ok(("", true))
+    }
     match headers.get("transfer-encoding") {
         Option.Some(te) -> {
-            val low = te.to_ascii_lower()?
-            if low.contains("chunked") {
-                return read_chunked_body(reader, stream)
+            if te.to_ascii_lower()?.contains("chunked") {
+                return Ok((read_chunked_body(reader, stream)?, true))
             }
         }
         Option.None -> {}
@@ -549,103 +403,237 @@ func read_http_body(
             if cl < 0 {
                 return Err(Error { code: sys.EINVAL })
             }
-            return reader.read_exact_string(stream, cl)
+            return Ok((reader.read_exact_string(stream, cl)?, true))
         }
         Option.None -> {}
     }
     if read_eof_if_unframed {
-        return reader.read_to_eof_string(stream)
+        return Ok((reader.read_to_eof_string(stream)?, false))
     }
-    return Ok("")
+    return Ok(("", true))
+}
+
+func open_http_stream(url: Url, timeout_ms: i27) -> Result<TcpStream, Error> {
+    if url.scheme != "http" and url.scheme != "https" {
+        return Err(Error { code: sys.EINVAL })
+    }
+    var stream = TcpStream.connect_timeout(url.socket_addr(), timeout_ms)?
+    if timeout_ms > 0 {
+        stream.set_read_timeout(timeout_ms)?
+        stream.set_write_timeout(timeout_ms)?
+    }
+    if url.scheme == "https" {
+        stream.upgrade_tls(url.host.clone())?
+    }
+    return Ok(move stream)
+}
+
+func execute_single_http(var stream: TcpStream, var reader: HttpStreamReader, url: Url, method: string, headers: Headers, body: string, want_keep_alive: bool) -> Result<(Response, bool), Error> {
+    var out_headers = headers.clone()
+    if !out_headers.contains("Host") {
+        out_headers.set("Host", url.host_header())?
+    }
+    if !out_headers.contains("Connection") {
+        out_headers.set("Connection", if want_keep_alive { "keep-alive" } else { "close" })?
+    }
+    if body.len() > 0 or method == "POST" or method == "PUT" or method == "PATCH" {
+        if !out_headers.contains("Content-Length") {
+            out_headers.set("Content-Length", body.len() to string)?
+        }
+    }
+
+    var sb = StringBuilder.new()
+    sb.push_str(method)?
+    sb.push_str(" ")?
+    sb.push_str(url.request_target())?
+    sb.push_str(" HTTP/1.1\r\n")?
+    sb.push_str(out_headers.serialize()?)?
+    sb.push_str("\r\n")?
+    sb.push_str(body)?
+    stream.write_str(sb.build()?)?
+
+    val status_line = reader.read_line_req(stream)?
+    var first_sp: i27 = -1
+    match status_line.find(" ") {
+        Option.Some(i) -> first_sp = i
+        Option.None -> return Err(Error { code: sys.EINVAL })
+    }
+    val version = status_line.slice(0, first_sp)?
+    val after_ver = status_line.slice(first_sp + 1, status_line.len())?.trim_start()?
+    var status_str = after_ver.clone()
+    var reason = ""
+    match after_ver.find(" ") {
+        Option.Some(sp2) -> {
+            status_str = after_ver.slice(0, sp2)?
+            reason = after_ver.slice(sp2 + 1, after_ver.len())?
+        }
+        Option.None -> {}
+    }
+    val status = status_str.parse_i27()?
+    val resp_headers = read_headers(reader, stream)?
+    val no_body = method == "HEAD" or status == 204 or status == 304 or (status >= 100 and status < 200)
+    val (resp_body, framed) = read_http_body(reader, stream, resp_headers, no_body, true)?
+    var keep = framed and version == "HTTP/1.1"
+    match resp_headers.get("connection") {
+        Option.Some(conn) -> {
+            val low = conn.to_ascii_lower()?
+            if low.contains("close") {
+                keep = false
+            } else if framed and low.contains("keep-alive") {
+                keep = true
+            }
+        }
+        Option.None -> {}
+    }
+    return Ok((Response { status: status, reason: reason, version: version, headers: move resp_headers, body: resp_body }, keep))
+}
+
+func make_post_headers(ctype: string) -> Result<Headers, Error> {
+    var h = Headers.new()
+    h.set("Content-Type", ctype)?
+    return Ok(move h)
+}
+
+pub struct Session {
+    pub val timeout_ms: i27
+    pub var max_redirects: i27
+    var keep_alive: bool
+    var origin: string
+    var stream: TcpStream
+    var reader: HttpStreamReader
+
+    pub func new() -> Session {
+        return Session.with_timeout(10000)
+    }
+
+    pub func with_timeout(timeout_ms: i27) -> Session {
+        return Session { timeout_ms: timeout_ms, max_redirects: 5, keep_alive: true, origin: "", stream: TcpStream.detached(), reader: HttpStreamReader.new() }
+    }
+
+    pub func is_connected(self) -> bool {
+        return self.stream.is_open()
+    }
+
+    pub func close(var self) -> Result<unit, Error> {
+        self.origin = ""
+        self.reader.reset()
+        if self.stream.is_open() {
+            return self.stream.close()
+        }
+        return Ok
+    }
+
+    func open_origin(var self, url: Url) -> Result<unit, Error> {
+        self.close()?
+        self.stream = open_http_stream(url, self.timeout_ms)?
+        self.origin = url.origin_key()
+        self.reader.reset()
+        return Ok
+    }
+
+    func send_once(var self, url: Url, method: string, headers: Headers, body: string) -> Result<Response, Error> {
+        val want_origin = url.origin_key()
+        var attempt: i27 = 0
+        while true {
+            val reused = self.keep_alive and self.stream.is_open() and self.origin == want_origin
+            if !reused {
+                self.open_origin(url)?
+            }
+            match execute_single_http(self.stream, self.reader, url, method, headers, body, self.keep_alive) {
+                Ok(pair) -> {
+                    val (resp, keep) = pair
+                    if !self.keep_alive or !keep {
+                        self.close()?
+                    }
+                    return Ok(move resp)
+                }
+                Err(err) -> {
+                    self.close()?
+                    if !reused or attempt > 0 or err.code != sys.ECONNRESET {
+                        return Err(err)
+                    }
+                    attempt += 1
+                }
+            }
+        }
+        return Err(Error { code: sys.ECONNRESET })
+    }
+
+    pub func request(var self, method: string, url_str: string, headers: Headers, body: string) -> Result<Response, Error> {
+        var cur_url = Url.parse(url_str)?
+        var cur_method = method.clone()
+        var cur_headers = headers.clone()
+        var cur_body = body.clone()
+        var redirects: i27 = 0
+        while true {
+            val resp = self.send_once(cur_url, cur_method, cur_headers, cur_body)?
+            val st = resp.status
+            val is_redir = st == 301 or st == 302 or st == 303 or st == 307 or st == 308
+            if !is_redir or !resp.headers.contains("location") {
+                return Ok(move resp)
+            }
+            if redirects >= self.max_redirects {
+                if self.max_redirects == 0 {
+                    return Ok(move resp)
+                }
+                return Err(Error { code: sys.EINVAL })
+            }
+            val loc = resp.headers.get("location").unwrap_or("")
+            val next_url = cur_url.resolve(loc)?
+            if next_url.origin_key() != cur_url.origin_key() {
+                cur_headers.remove("Authorization")?
+                cur_headers.remove("Cookie")?
+            }
+            if st == 303 or ((st == 301 or st == 302) and cur_method == "POST") {
+                cur_method = "GET"
+                cur_body = ""
+                cur_headers.remove("Content-Type")?
+                cur_headers.remove("Content-Length")?
+            }
+            cur_url = move next_url
+            redirects += 1
+        }
+        return Err(Error { code: sys.EINVAL })
+    }
+
+    pub func get(var self, url: string) -> Result<Response, Error> {
+        return self.request("GET", url, Headers.new(), "")
+    }
+
+    pub func post(var self, url: string, body: string) -> Result<Response, Error> {
+        return self.request("POST", url, make_post_headers("text/plain; charset=utf-8")?, body)
+    }
+
+    pub func post_json(var self, url: string, value: json.JsonValue) -> Result<Response, Error> {
+        return self.request("POST", url, make_post_headers("application/json")?, json.stringify(value)?)
+    }
 }
 
 pub struct Client {
     pub val timeout_ms: i27
+    pub val max_redirects: i27
 
     pub func new() -> Client {
-        return Client { timeout_ms: 10000 }
+        return Client { timeout_ms: 10000, max_redirects: 5 }
     }
 
     pub func with_timeout(timeout_ms: i27) -> Client {
-        return Client { timeout_ms: timeout_ms }
+        return Client { timeout_ms: timeout_ms, max_redirects: 5 }
     }
 
-    pub func request(
-        self,
-        method: string,
-        url_str: string,
-        headers: Headers,
-        body: string
-    ) -> Result<Response, Error> {
-        val url = Url.parse(url_str)?
-        if url.scheme == "https" {
-            return Err(Error { code: sys.ENOSYS })
-        }
-        var stream = TcpStream.connect_timeout(url.socket_addr(), self.timeout_ms)?
-        if self.timeout_ms > 0 {
-            stream.set_read_timeout(self.timeout_ms)?
-            stream.set_write_timeout(self.timeout_ms)?
-        }
-        var out_headers = headers.clone()
-        if !out_headers.contains("Host") {
-            if url.port == 80 {
-                out_headers.set("Host", url.host.clone())?
-            } else {
-                out_headers.set("Host", url.socket_addr())?
-            }
-        }
-        if !out_headers.contains("Connection") {
-            out_headers.set("Connection", "close")?
-        }
-        if body.len() > 0 or method == "POST" or method == "PUT" or method == "PATCH" {
-            if !out_headers.contains("Content-Length") {
-                out_headers.set("Content-Length", body.len() to string)?
-            }
-        }
+    pub func with_max_redirects(self, max_redirects: i27) -> Client {
+        return Client { timeout_ms: self.timeout_ms, max_redirects: max_redirects }
+    }
 
-        var sb = StringBuilder.new()
-        sb.push_str(method)?
-        sb.push_str(" ")?
-        sb.push_str(url.request_target())?
-        sb.push_str(" HTTP/1.1\r\n")?
-        sb.push_str(out_headers.serialize()?)?
-        sb.push_str("\r\n")?
-        sb.push_str(body)?
-        val raw_req = sb.build()?
-        stream.write_str(raw_req)?
+    pub func no_redirects(self) -> Client {
+        return Client { timeout_ms: self.timeout_ms, max_redirects: 0 }
+    }
 
-        var reader = HttpStreamReader.new()
-        var status_line = ""
-        match reader.read_line_crlf(stream)? {
-            Option.Some(l) -> status_line = l
-            Option.None -> return Err(Error { code: sys.ECONNRESET })
-        }
-        var first_sp: i27 = -1
-        match status_line.find(" ") {
-            Option.Some(i) -> first_sp = i
-            Option.None -> return Err(Error { code: sys.EINVAL })
-        }
-        val version = status_line.slice(0, first_sp)?
-        val after_ver = status_line.slice(first_sp + 1, status_line.len())?.trim_start()?
-        var status_str = after_ver.clone()
-        var reason = ""
-        match after_ver.find(" ") {
-            Option.Some(sp2) -> {
-                status_str = after_ver.slice(0, sp2)?
-                reason = after_ver.slice(sp2 + 1, after_ver.len())?
-            }
-            Option.None -> {}
-        }
-        val status = status_str.parse_i27()?
-        val resp_headers = read_headers(reader, stream)?
-        val resp_body = read_http_body(reader, stream, resp_headers, true)?
-        return Ok(Response {
-            status: status,
-            reason: reason,
-            version: version,
-            headers: move resp_headers,
-            body: resp_body
-        })
+    pub func request(self, method: string, url_str: string, headers: Headers, body: string) -> Result<Response, Error> {
+        var sess = Session.with_timeout(self.timeout_ms)
+        sess.max_redirects = self.max_redirects
+        sess.keep_alive = false
+        return sess.request(method, url_str, headers, body)
     }
 
     pub func get(self, url: string) -> Result<Response, Error> {
@@ -653,16 +641,11 @@ pub struct Client {
     }
 
     pub func post(self, url: string, body: string) -> Result<Response, Error> {
-        var h = Headers.new()
-        h.set("Content-Type", "text/plain; charset=utf-8")?
-        return self.request("POST", url, h, body)
+        return self.request("POST", url, make_post_headers("text/plain; charset=utf-8")?, body)
     }
 
     pub func post_json(self, url: string, value: json.JsonValue) -> Result<Response, Error> {
-        var h = Headers.new()
-        h.set("Content-Type", "application/json")?
-        val body = json.stringify(value)?
-        return self.request("POST", url, h, body)
+        return self.request("POST", url, make_post_headers("application/json")?, json.stringify(value)?)
     }
 }
 
@@ -678,37 +661,51 @@ pub func post(url: string, body: string) -> Result<Response, Error> {
     return Client.new().post(url, body)
 }
 
+func serialize_http_response(status: i27, headers: Headers, body: string, keep_alive: bool) -> Result<string, Error> {
+    var out_headers = headers.clone()
+    if !out_headers.contains("Content-Length") {
+        out_headers.set("Content-Length", body.len() to string)?
+    }
+    if !out_headers.contains("Connection") {
+        out_headers.set("Connection", if keep_alive { "keep-alive" } else { "close" })?
+    }
+    var sb = StringBuilder.new()
+    sb.push_str("HTTP/1.1 ")?
+    sb.push_str(status to string)?
+    sb.push_str(" ")?
+    sb.push_str(status_reason(status))?
+    sb.push_str("\r\n")?
+    sb.push_str(out_headers.serialize()?)?
+    sb.push_str("\r\n")?
+    sb.push_str(body)?
+    return sb.build()
+}
+
+func read_server_request(var stream: TcpStream, var reader: HttpStreamReader) -> Result<Option<Request>, Error> {
+    var req_line = ""
+    match reader.read_line_crlf(stream)? {
+        Option.Some(l) -> req_line = l
+        Option.None -> return Ok(Option<Request>.None)
+    }
+    val parts = req_line.split(" ")?
+    if parts.len() < 3 {
+        return Err(Error { code: sys.EINVAL })
+    }
+    val (path, query) = url.split_target(parts[1])?
+    val req_headers = read_headers(reader, stream)?
+    val (req_body, _framed) = read_http_body(reader, stream, req_headers, false, false)?
+    return Ok(Option<Request>.Some(Request { method: parts[0].clone(), path: path, query: query, version: parts[2].clone(), headers: move req_headers, body: req_body }))
+}
+
 pub struct ResponseWriter {
     var stream: TcpStream
     var sent: bool
 
-    pub func respond_with_headers(
-        var self,
-        status: i27,
-        headers: Headers,
-        body: string
-    ) -> Result<unit, Error> {
+    pub func respond_with_headers(var self, status: i27, headers: Headers, body: string) -> Result<unit, Error> {
         if self.sent {
             return Err(Error { code: sys.EINVAL })
         }
-        var out_headers = headers.clone()
-        if !out_headers.contains("Content-Length") {
-            out_headers.set("Content-Length", body.len() to string)?
-        }
-        if !out_headers.contains("Connection") {
-            out_headers.set("Connection", "close")?
-        }
-        var sb = StringBuilder.new()
-        sb.push_str("HTTP/1.1 ")?
-        sb.push_str(status to string)?
-        sb.push_str(" ")?
-        sb.push_str(status_reason(status))?
-        sb.push_str("\r\n")?
-        sb.push_str(out_headers.serialize()?)?
-        sb.push_str("\r\n")?
-        sb.push_str(body)?
-        val raw = sb.build()?
-        self.stream.write_str(raw)?
+        self.stream.write_str(serialize_http_response(status, headers, body, false)?)?
         self.sent = true
         return self.stream.close()
     }
@@ -722,8 +719,31 @@ pub struct ResponseWriter {
     }
 
     pub func respond_json(var self, status: i27, value: json.JsonValue) -> Result<unit, Error> {
-        val body = json.stringify(value)?
-        return self.respond(status, "application/json", body)
+        return self.respond(status, "application/json", json.stringify(value)?)
+    }
+}
+
+pub struct ServerConn {
+    var stream: TcpStream
+    var reader: HttpStreamReader
+
+    pub func read_request(var self) -> Result<Option<Request>, Error> {
+        return read_server_request(self.stream, self.reader)
+    }
+
+    pub func respond(var self, status: i27, headers: Headers, body: string, keep_alive: bool) -> Result<unit, Error> {
+        self.stream.write_str(serialize_http_response(status, headers, body, keep_alive)?)?
+        if !keep_alive {
+            return self.stream.close()
+        }
+        return Ok
+    }
+
+    pub func close(var self) -> Result<unit, Error> {
+        if self.stream.is_open() {
+            return self.stream.close()
+        }
+        return Ok
     }
 }
 
@@ -743,6 +763,15 @@ pub struct Server {
         return self.listener.local_addr()
     }
 
+    pub func accept_conn(self) -> Result<ServerConn, Error> {
+        return self.accept_conn_timeout(-1)
+    }
+
+    pub func accept_conn_timeout(self, timeout_ms: i27) -> Result<ServerConn, Error> {
+        val (stream, _peer) = self.listener.accept_timeout(timeout_ms)?
+        return Ok(ServerConn { stream: move stream, reader: HttpStreamReader.new() })
+    }
+
     pub func accept(self) -> Result<(Request, ResponseWriter), Error> {
         return self.accept_timeout(-1)
     }
@@ -750,34 +779,10 @@ pub struct Server {
     pub func accept_timeout(self, timeout_ms: i27) -> Result<(Request, ResponseWriter), Error> {
         var (stream, _peer) = self.listener.accept_timeout(timeout_ms)?
         var reader = HttpStreamReader.new()
-        var req_line = ""
-        match reader.read_line_crlf(stream)? {
-            Option.Some(l) -> req_line = l
+        match read_server_request(stream, reader)? {
+            Option.Some(req) -> return Ok((move req, ResponseWriter { stream: move stream, sent: false })),
             Option.None -> return Err(Error { code: sys.ECONNRESET })
         }
-        val parts = req_line.split(" ")?
-        if parts.len() < 3 {
-            return Err(Error { code: sys.EINVAL })
-        }
-        val method = parts[0].clone()
-        val target = parts[1].clone()
-        val version = parts[2].clone()
-        val (path, query) = split_path_query(target)?
-        val req_headers = read_headers(reader, stream)?
-        val req_body = read_http_body(reader, stream, req_headers, false)?
-        val writer = ResponseWriter {
-            stream: move stream,
-            sent: false
-        }
-        val req = Request {
-            method: method,
-            path: path,
-            query: query,
-            version: version,
-            headers: move req_headers,
-            body: req_body
-        }
-        return Ok((move req, move writer))
     }
 
     pub func close(var self) -> Result<unit, Error> {

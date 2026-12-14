@@ -7,7 +7,7 @@ use crate::gui::{
     BackdropMode, CursorKind, DrawCmd, GuiEvent, MemoryDisplay, ResizeDir, TextMetrics,
     TextureUpload, WindowConfig,
 };
-use crate::net::{NetCtlResult, PollEntry, is_ip_literal};
+use crate::net::{NetCtlResult, PollEntry, QuicCtlResult, is_ip_literal};
 use crate::perm::{
     MemoryPermissionStore, PermissionEnforcer, PermissionGrant, PermissionKind, PermissionManifest,
     PermissionRequest, ProgramIdentity,
@@ -15,18 +15,21 @@ use crate::perm::{
 use crate::pkg_meta::DynaNeed;
 
 use super::{
-    ClockId, FileKind, Host, IoOpOutcome, OpenFlags, SeekWhence, Stat, SysError, Timestamp,
-    normalized_key, pick_best_dyna_candidate,
+    ClockId, Host, IoOpOutcome, OpenFlags, SeekWhence, Stat, SysError, Timestamp, normalized_key,
+    pick_best_dyna_candidate,
 };
 
+mod fds;
 mod gui;
 mod net;
 mod net_ops;
 #[cfg(test)]
 mod net_tests;
+mod quic;
 mod setup;
 
 use net::MemoryNet;
+use quic::MemoryQuic;
 
 #[derive(Clone, Debug)]
 struct MemDir {
@@ -56,7 +59,7 @@ impl fmt::Debug for PermHandler {
 }
 
 #[derive(Clone, Debug)]
-enum MemFd {
+pub(super) enum MemFd {
     Stdin {
         pos: usize,
     },
@@ -84,6 +87,15 @@ enum MemFd {
     },
     UdpSocket {
         id: usize,
+    },
+    QuicListener {
+        id: usize,
+    },
+    QuicConn {
+        end_id: usize,
+    },
+    QuicStream {
+        end_id: usize,
     },
 }
 
@@ -122,6 +134,7 @@ pub struct MemoryHost {
     poll_clock_step_ns: i128,
     display: MemoryDisplay,
     net: MemoryNet,
+    quic: MemoryQuic,
     cli_net_manifest: PermissionManifest,
 }
 
@@ -166,6 +179,7 @@ impl MemoryHost {
             poll_clock_step_ns: 0,
             display: MemoryDisplay::new(),
             net: MemoryNet::new(),
+            quic: MemoryQuic::new(),
             cli_net_manifest: PermissionManifest::default(),
         }
     }
@@ -218,251 +232,27 @@ impl MemoryHost {
 
 impl Host for MemoryHost {
     fn read(&mut self, fd: i64, buf: &mut [u8]) -> Result<usize, SysError> {
-        if self.fail_next_io {
-            self.fail_next_io = false;
-            return Err(SysError::Eio);
-        }
-        match self.fds.get_mut(&fd).ok_or(SysError::Ebadf)? {
-            MemFd::Stdin { pos } => {
-                let avail = &self.stdin[*pos..];
-                let n = avail.len().min(buf.len());
-                buf[..n].copy_from_slice(&avail[..n]);
-                *pos += n;
-                Ok(n)
-            }
-            MemFd::Stdout
-            | MemFd::Stderr
-            | MemFd::PipeWrite { .. }
-            | MemFd::TcpListener { .. }
-            | MemFd::UdpSocket { .. } => Err(SysError::Ebadf),
-            MemFd::TcpStream { end_id } => {
-                let id = *end_id;
-                match self.net.tcp_read(id, buf) {
-                    IoOpOutcome::Ready(res) => res,
-                    IoOpOutcome::WouldBlock { .. } => Err(SysError::Eagain),
-                }
-            }
-            MemFd::PipeRead { pipe_id } => {
-                let pipe = self.pipes.get_mut(pipe_id).ok_or(SysError::Ebadf)?;
-                if pipe.buf.is_empty() {
-                    if pipe.closed_write {
-                        return Ok(0);
-                    }
-                    return Err(SysError::Eagain);
-                }
-                let n = pipe.buf.len().min(buf.len());
-                for slot in &mut buf[..n] {
-                    *slot = pipe.buf.pop_front().unwrap();
-                }
-                Ok(n)
-            }
-            MemFd::File {
-                dir_id,
-                key,
-                pos,
-                read,
-                ..
-            } => {
-                if !*read {
-                    return Err(SysError::Ebadf);
-                }
-                let data = self.dirs[*dir_id].files.get(key).ok_or(SysError::Eio)?;
-                let start = usize::try_from(*pos).unwrap_or(data.len()).min(data.len());
-                let avail = &data[start..];
-                let n = avail.len().min(buf.len());
-                buf[..n].copy_from_slice(&avail[..n]);
-                *pos += n as u64;
-                Ok(n)
-            }
-        }
+        self.read_fd(fd, buf)
     }
 
     fn write(&mut self, fd: i64, buf: &[u8]) -> Result<usize, SysError> {
-        if self.fail_next_io {
-            self.fail_next_io = false;
-            return Err(SysError::Eio);
-        }
-        match self.fds.get_mut(&fd).ok_or(SysError::Ebadf)? {
-            MemFd::Stdout => {
-                self.stdout.extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            MemFd::Stderr => {
-                self.stderr.extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            MemFd::Stdin { .. }
-            | MemFd::PipeRead { .. }
-            | MemFd::TcpListener { .. }
-            | MemFd::UdpSocket { .. } => Err(SysError::Ebadf),
-            MemFd::TcpStream { end_id } => {
-                let id = *end_id;
-                match self.net.tcp_write(id, buf) {
-                    IoOpOutcome::Ready(res) => res,
-                    IoOpOutcome::WouldBlock { .. } => Err(SysError::Eagain),
-                }
-            }
-            MemFd::PipeWrite { pipe_id } => {
-                let pipe = self.pipes.get_mut(pipe_id).ok_or(SysError::Ebadf)?;
-                if pipe.closed_write {
-                    return Err(SysError::Espipe);
-                }
-                pipe.buf.extend(buf);
-                Ok(buf.len())
-            }
-            MemFd::File {
-                dir_id,
-                key,
-                pos,
-                write,
-                append,
-                ..
-            } => {
-                if !*write {
-                    return Err(SysError::Ebadf);
-                }
-                if buf.is_empty() {
-                    return Ok(0);
-                }
-                let data = self.dirs[*dir_id].files.get_mut(key).ok_or(SysError::Eio)?;
-                let start = if *append {
-                    data.len()
-                } else {
-                    usize::try_from(*pos).map_err(|_| SysError::Enomem)?
-                };
-                let end = start.checked_add(buf.len()).ok_or(SysError::Enomem)?;
-                if end > self.max_file_bytes {
-                    return Err(SysError::Enomem);
-                }
-                if end > data.len() {
-                    data.try_reserve(end - data.len())
-                        .map_err(|_| SysError::Enomem)?;
-                    data.resize(end, 0);
-                }
-                data[start..end].copy_from_slice(buf);
-                *pos = end as u64;
-                Ok(buf.len())
-            }
-        }
+        self.write_fd(fd, buf)
     }
 
     fn open(&mut self, dir_id: i64, path: &str, flags: OpenFlags) -> Result<i64, SysError> {
-        let key = normalized_key(path)?;
-        let idx = if dir_id == -1 {
-            let manifest_idx = self.manifest_dir_id.ok_or(SysError::Enoent)?;
-            let kind = if flags.needs_write_access() {
-                PermissionKind::FsRw
-            } else {
-                PermissionKind::FsRead
-            };
-            self.authorize(kind, &key)?;
-            manifest_idx
-        } else {
-            usize::try_from(dir_id).map_err(|_| SysError::Enoent)?
-        };
-        let dir = self.dirs.get_mut(idx).ok_or(SysError::Enoent)?;
-        if dir.read_only && flags.needs_write_access() {
-            return Err(SysError::Eacces);
-        }
-        let exists = dir.files.contains_key(&key);
-        if !exists {
-            if !flags.create {
-                return Err(SysError::Enoent);
-            }
-            dir.files.insert(key.clone(), Vec::new());
-        } else if flags.truncate {
-            dir.files.get_mut(&key).unwrap().clear();
-            dir.synthetic_sizes.remove(&key);
-        }
-        let fd = self.alloc_fd();
-        self.fds.insert(
-            fd,
-            MemFd::File {
-                dir_id: idx,
-                key,
-                pos: 0,
-                read: flags.read,
-                write: flags.write,
-                append: flags.append,
-            },
-        );
-        Ok(fd)
+        self.open_fd(dir_id, path, flags)
     }
 
     fn close(&mut self, fd: i64) -> Result<(), SysError> {
-        let removed = self.fds.remove(&fd).ok_or(SysError::Ebadf)?;
-        match removed {
-            MemFd::PipeWrite { pipe_id } => {
-                if let Some(pipe) = self.pipes.get_mut(&pipe_id) {
-                    pipe.closed_write = true;
-                }
-            }
-            MemFd::TcpListener { id } => self.net.close_listener(id),
-            MemFd::TcpStream { end_id } => self.net.close_stream(end_id),
-            MemFd::UdpSocket { id } => self.net.close_udp(id),
-            _ => {}
-        }
-        Ok(())
+        self.close_fd(fd)
     }
 
     fn seek(&mut self, fd: i64, offset: i64, whence: SeekWhence) -> Result<i64, SysError> {
-        let (dir_id, key, cur) = match self.fds.get(&fd).ok_or(SysError::Ebadf)? {
-            MemFd::Stdin { .. }
-            | MemFd::Stdout
-            | MemFd::Stderr
-            | MemFd::PipeRead { .. }
-            | MemFd::PipeWrite { .. }
-            | MemFd::TcpListener { .. }
-            | MemFd::TcpStream { .. }
-            | MemFd::UdpSocket { .. } => return Err(SysError::Espipe),
-            MemFd::File {
-                dir_id, key, pos, ..
-            } => (*dir_id, key.clone(), *pos),
-        };
-        let base = match whence {
-            SeekWhence::Set => 0_i128,
-            SeekWhence::Cur => i128::from(cur),
-            SeekWhence::End => i128::from(self.file_len(dir_id, &key)),
-        };
-        let target = base + i128::from(offset);
-        if target < 0 {
-            return Err(SysError::Einval);
-        }
-        if target > i128::from(H) {
-            return Err(SysError::Eoverflow);
-        }
-        if let Some(MemFd::File { pos, .. }) = self.fds.get_mut(&fd) {
-            *pos = target as u64;
-        }
-        Ok(target as i64)
+        self.seek_fd(fd, offset, whence)
     }
 
     fn stat(&mut self, fd: i64) -> Result<Stat, SysError> {
-        match self.fds.get(&fd).ok_or(SysError::Ebadf)? {
-            MemFd::Stdin { .. }
-            | MemFd::Stdout
-            | MemFd::Stderr
-            | MemFd::PipeRead { .. }
-            | MemFd::PipeWrite { .. }
-            | MemFd::TcpStream { .. } => Ok(Stat {
-                size: 0,
-                kind: FileKind::Stream,
-            }),
-            MemFd::TcpListener { .. } | MemFd::UdpSocket { .. } => Ok(Stat {
-                size: 0,
-                kind: FileKind::Other,
-            }),
-            MemFd::File { dir_id, key, .. } => {
-                let len = i128::from(self.file_len(*dir_id, key));
-                if len > i128::from(H) {
-                    return Err(SysError::Eoverflow);
-                }
-                Ok(Stat {
-                    size: len as i64,
-                    kind: FileKind::Regular,
-                })
-            }
-        }
+        self.stat_fd(fd)
     }
 
     fn clock(&mut self, id: ClockId) -> Result<Timestamp, SysError> {
@@ -563,46 +353,11 @@ impl Host for MemoryHost {
     }
 
     fn read_cooperative(&mut self, fd: i64, buf: &mut [u8]) -> IoOpOutcome<usize> {
-        if self.fail_next_io {
-            self.fail_next_io = false;
-            return IoOpOutcome::Ready(Err(SysError::Eio));
-        }
-        if let Some(&MemFd::TcpStream { end_id }) = self.fds.get(&fd) {
-            return self.net.tcp_read(end_id, buf);
-        }
-        if let Some(&MemFd::PipeRead { pipe_id }) = self.fds.get(&fd) {
-            let Some(pipe) = self.pipes.get_mut(&pipe_id) else {
-                return IoOpOutcome::Ready(Err(SysError::Ebadf));
-            };
-            if !pipe.buf.is_empty() {
-                let n = pipe.buf.len().min(buf.len());
-                for slot in &mut buf[..n] {
-                    *slot = pipe.buf.pop_front().unwrap();
-                }
-                return IoOpOutcome::Ready(Ok(n));
-            }
-            if pipe.closed_write {
-                return IoOpOutcome::Ready(Ok(0));
-            }
-            if pipe.blocking {
-                return IoOpOutcome::WouldBlock {
-                    timeout_ms: pipe.read_timeout_ms,
-                };
-            }
-            return IoOpOutcome::Ready(Err(SysError::Eagain));
-        }
-        IoOpOutcome::Ready(self.read(fd, buf))
+        self.read_cooperative_fd(fd, buf)
     }
 
     fn write_cooperative(&mut self, fd: i64, buf: &[u8]) -> IoOpOutcome<usize> {
-        if self.fail_next_io {
-            self.fail_next_io = false;
-            return IoOpOutcome::Ready(Err(SysError::Eio));
-        }
-        if let Some(&MemFd::TcpStream { end_id }) = self.fds.get(&fd) {
-            return self.net.tcp_write(end_id, buf);
-        }
-        IoOpOutcome::Ready(self.write(fd, buf))
+        self.write_cooperative_fd(fd, buf)
     }
 
     fn poll_waiters(&mut self, _timeout_ms: u64) -> bool {
@@ -610,6 +365,7 @@ impl Host for MemoryHost {
             self.monotonic.1 += self.poll_clock_step_ns;
         }
         self.net.take_progress()
+            || self.quic.take_progress()
             || self.display.has_pending_events()
             || self.fds.values().any(|fd| {
                 if let MemFd::PipeRead { pipe_id } = fd
@@ -684,6 +440,76 @@ impl Host for MemoryHost {
 
     fn net_resolve(&mut self, host: &str) -> Result<Vec<String>, SysError> {
         self.net_resolve_impl(host)
+    }
+
+    fn net_tls_upgrade(&mut self, fd: i64, server_name: &str) -> IoOpOutcome<()> {
+        self.net_tls_upgrade_impl(fd, server_name)
+    }
+
+    fn net_udp_connect(&mut self, fd: i64, addr: &str) -> Result<(), SysError> {
+        self.net_udp_connect_impl(fd, addr)
+    }
+
+    fn net_quic_connect(
+        &mut self,
+        _controller_idx: usize,
+        addr: &str,
+        sni: &str,
+        alpn: &str,
+        _timeout_ms: i64,
+        _flags: i64,
+    ) -> IoOpOutcome<i64> {
+        self.net_quic_connect_impl(addr, sni, alpn)
+    }
+
+    fn net_quic_listen(
+        &mut self,
+        addr: &str,
+        _cert_der: &[u8],
+        _key_der: &[u8],
+        alpn: &str,
+        _flags: i64,
+    ) -> Result<(i64, u16), SysError> {
+        self.net_quic_listen_impl(addr, alpn)
+    }
+
+    fn net_quic_accept(&mut self, listener_fd: i64, timeout_ms: i64) -> IoOpOutcome<(i64, String)> {
+        self.net_quic_accept_impl(listener_fd, timeout_ms)
+    }
+
+    fn net_quic_open_stream(&mut self, conn_fd: i64, is_bidi: bool) -> Result<i64, SysError> {
+        self.net_quic_open_stream_impl(conn_fd, is_bidi)
+    }
+
+    fn net_quic_accept_stream(
+        &mut self,
+        conn_fd: i64,
+        timeout_ms: i64,
+    ) -> IoOpOutcome<(i64, bool)> {
+        self.net_quic_accept_stream_impl(conn_fd, timeout_ms)
+    }
+
+    fn net_quic_send_datagram(&mut self, conn_fd: i64, data: &[u8]) -> Result<usize, SysError> {
+        self.net_quic_send_datagram_impl(conn_fd, data)
+    }
+
+    fn net_quic_recv_datagram(
+        &mut self,
+        conn_fd: i64,
+        buf: &mut [u8],
+        timeout_ms: i64,
+    ) -> IoOpOutcome<usize> {
+        self.net_quic_recv_datagram_impl(conn_fd, buf, timeout_ms)
+    }
+
+    fn net_quic_ctl(
+        &mut self,
+        fd: i64,
+        cmd: i64,
+        arg0: i64,
+        _arg1: i64,
+    ) -> Result<QuicCtlResult, SysError> {
+        self.net_quic_ctl_impl(fd, cmd, arg0)
     }
 
     fn gui_open_window(&mut self, cfg: &WindowConfig) -> Result<i64, SysError> {

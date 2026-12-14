@@ -1,21 +1,19 @@
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
+#[cfg(feature = "quic")]
+use std::collections::HashMap;
+use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cap_std::ambient_authority;
-use cap_std::fs::{Dir, File, OpenOptions};
+use cap_std::fs::Dir;
 
-use super::{
-    ClockId, FileKind, Host, IoOpOutcome, OpenFlags, SeekWhence, Stat, SysError, Timestamp,
-    normalized_key, validate_relative_path,
-};
-use crate::core::H;
+use super::{ClockId, Host, IoOpOutcome, OpenFlags, SeekWhence, Stat, SysError, Timestamp};
 use crate::gui::{
     BackdropMode, CursorKind, DrawCmd, GuiEvent, ResizeDir, TextMetrics, TextureUpload,
     WindowConfig,
 };
-use crate::net::{NetCtlResult, PollEntry};
+use crate::net::{NetCtlResult, PollEntry, QuicCtlResult};
 use crate::perm::store::FilePermissionStore;
 use crate::perm::{
     PermissionEnforcer, PermissionGrant, PermissionKind, PermissionManifest, PermissionRequest,
@@ -24,13 +22,18 @@ use crate::perm::{
 use crate::pkg_meta::DynaNeed;
 
 mod dyna;
+mod fds;
 #[cfg(feature = "gui")]
 mod gui;
 mod net;
 mod net_ctl;
+mod quic;
+#[cfg(feature = "tls")]
+mod tls;
 
 pub use dyna::MountedDynaDir;
-use net::{StdNetState, StdTcpListener, StdTcpStream, StdUdpSocket};
+use fds::StdFd;
+use net::StdNetState;
 
 pub struct MountedDir {
     dir: Dir,
@@ -42,16 +45,6 @@ impl MountedDir {
         let dir = Dir::open_ambient_dir(path, ambient_authority())?;
         Ok(Self { dir, read_only })
     }
-}
-
-enum StdFd {
-    Stdin(Box<dyn Read>),
-    Stdout(Box<dyn Write>),
-    Stderr(Box<dyn Write>),
-    File { file: File, read: bool, write: bool },
-    TcpListener(StdTcpListener),
-    TcpStream(StdTcpStream),
-    UdpSocket(StdUdpSocket),
 }
 
 /// Capability-sandboxed host backed by `cap-std = "4.0.3"`.
@@ -67,6 +60,14 @@ pub struct StdHost {
     session_in_use: bool,
     manifest_fs_root: Option<Dir>,
     net: StdNetState,
+    #[cfg(feature = "tls")]
+    tls_config: btvm_tls::TlsClientConfig,
+    #[cfg(feature = "quic")]
+    quic_config: btvm_quic::QuicClientConfig,
+    #[cfg(feature = "quic")]
+    quic: btvm_quic::QuicRuntime,
+    #[cfg(feature = "quic")]
+    pending_quic_connects: HashMap<usize, (String, usize)>,
     #[cfg(feature = "gui")]
     gui: Option<super::GuiBridge>,
     #[cfg(feature = "gui")]
@@ -97,6 +98,14 @@ impl StdHost {
             session_in_use: true,
             manifest_fs_root: None,
             net: StdNetState::new(),
+            #[cfg(feature = "tls")]
+            tls_config: btvm_tls::TlsClientConfig::default_shared(),
+            #[cfg(feature = "quic")]
+            quic_config: btvm_quic::QuicClientConfig::default_shared(),
+            #[cfg(feature = "quic")]
+            quic: btvm_quic::QuicRuntime::new(),
+            #[cfg(feature = "quic")]
+            pending_quic_connects: HashMap::new(),
             #[cfg(feature = "gui")]
             gui: None,
             #[cfg(feature = "gui")]
@@ -108,6 +117,29 @@ impl StdHost {
     pub fn with_gui(mut self, gui: super::GuiBridge) -> Self {
         self.gui = Some(gui);
         self
+    }
+
+    #[cfg(feature = "tls")]
+    pub fn with_extra_tls_root_ders(
+        mut self,
+        extra_ders: &[Vec<u8>],
+    ) -> Result<Self, btvm_tls::TlsError> {
+        self.tls_config = btvm_tls::TlsClientConfig::with_extra_root_ders(extra_ders)?;
+        #[cfg(feature = "quic")]
+        {
+            self.quic_config = btvm_quic::QuicClientConfig::with_extra_root_ders(extra_ders)
+                .map_err(|err| btvm_tls::TlsError::InvalidCertificate(err.to_string()))?;
+        }
+        Ok(self)
+    }
+
+    #[cfg(feature = "quic")]
+    pub fn with_extra_quic_root_ders(
+        mut self,
+        extra_ders: &[Vec<u8>],
+    ) -> Result<Self, btvm_quic::QuicError> {
+        self.quic_config = btvm_quic::QuicClientConfig::with_extra_root_ders(extra_ders)?;
+        Ok(self)
     }
 
     pub fn with_sandbox_only(mut self, sandbox_only: bool) -> Self {
@@ -190,7 +222,12 @@ impl StdHost {
         self.fds.values().any(|f| {
             matches!(
                 f,
-                StdFd::TcpListener(_) | StdFd::TcpStream(_) | StdFd::UdpSocket(_)
+                StdFd::TcpListener(_)
+                    | StdFd::TcpStream(_)
+                    | StdFd::UdpSocket(_)
+                    | StdFd::QuicListener { .. }
+                    | StdFd::QuicConn { .. }
+                    | StdFd::QuicStream { .. }
             )
         })
     }
@@ -222,173 +259,27 @@ fn map_io_error(error: io::Error) -> SysError {
 
 impl Host for StdHost {
     fn read(&mut self, fd: i64, buf: &mut [u8]) -> Result<usize, SysError> {
-        match self.fds.get_mut(&fd).ok_or(SysError::Ebadf)? {
-            StdFd::Stdin(reader) => {
-                if buf.is_empty() {
-                    return Ok(0);
-                }
-                reader.read(buf).map_err(map_io_error)
-            }
-            StdFd::Stdout(_) | StdFd::Stderr(_) | StdFd::TcpListener(_) | StdFd::UdpSocket(_) => {
-                Err(SysError::Ebadf)
-            }
-            StdFd::TcpStream(stream) => match net::tcp_read(stream, buf) {
-                IoOpOutcome::Ready(res) => res,
-                IoOpOutcome::WouldBlock { .. } => Err(SysError::Eagain),
-            },
-            StdFd::File { file, read, .. } => {
-                if !*read {
-                    return Err(SysError::Ebadf);
-                }
-                if buf.is_empty() {
-                    return Ok(0);
-                }
-                file.read(buf).map_err(map_io_error)
-            }
-        }
+        self.read_fd(fd, buf)
     }
 
     fn write(&mut self, fd: i64, buf: &[u8]) -> Result<usize, SysError> {
-        match self.fds.get_mut(&fd).ok_or(SysError::Ebadf)? {
-            StdFd::Stdout(writer) | StdFd::Stderr(writer) => {
-                if buf.is_empty() {
-                    return Ok(0);
-                }
-                let n = writer.write(buf).map_err(map_io_error)?;
-                writer.flush().map_err(map_io_error)?;
-                Ok(n)
-            }
-            StdFd::Stdin(_) | StdFd::TcpListener(_) | StdFd::UdpSocket(_) => Err(SysError::Ebadf),
-            StdFd::TcpStream(stream) => match net::tcp_write(stream, buf) {
-                IoOpOutcome::Ready(res) => res,
-                IoOpOutcome::WouldBlock { .. } => Err(SysError::Eagain),
-            },
-            StdFd::File { file, write, .. } => {
-                if !*write {
-                    return Err(SysError::Ebadf);
-                }
-                if buf.is_empty() {
-                    return Ok(0);
-                }
-                file.write(buf).map_err(map_io_error)
-            }
-        }
+        self.write_fd(fd, buf)
     }
 
     fn open(&mut self, dir_id: i64, path: &str, flags: OpenFlags) -> Result<i64, SysError> {
-        let rel = validate_relative_path(path)?;
-        let mut opts = OpenOptions::new();
-        opts.read(flags.read)
-            .write(flags.write)
-            .create(flags.create)
-            .truncate(flags.truncate)
-            .append(flags.append);
-        let file = if dir_id == -1 {
-            if self.manifest_fs_root.is_none() {
-                return Err(SysError::Enoent);
-            }
-            let key = normalized_key(path)?;
-            let kind = if flags.needs_write_access() {
-                PermissionKind::FsRw
-            } else {
-                PermissionKind::FsRead
-            };
-            self.authorize(kind, &key)?;
-            let root = self.manifest_fs_root.as_ref().ok_or(SysError::Enoent)?;
-            root.open_with(&rel, &opts).map_err(map_io_error)?
-        } else {
-            let idx = usize::try_from(dir_id).map_err(|_| SysError::Enoent)?;
-            let mounted = self.dirs.get(idx).ok_or(SysError::Enoent)?;
-            if mounted.read_only && flags.needs_write_access() {
-                return Err(SysError::Eacces);
-            }
-            mounted.dir.open_with(&rel, &opts).map_err(map_io_error)?
-        };
-        let fd = self.alloc_fd();
-        self.fds.insert(
-            fd,
-            StdFd::File {
-                file,
-                read: flags.read,
-                write: flags.write,
-            },
-        );
-        Ok(fd)
+        self.open_fd(dir_id, path, flags)
     }
 
     fn close(&mut self, fd: i64) -> Result<(), SysError> {
-        let removed = self.fds.remove(&fd).ok_or(SysError::Ebadf)?;
-        if matches!(
-            removed,
-            StdFd::TcpListener(_) | StdFd::TcpStream(_) | StdFd::UdpSocket(_)
-        ) {
-            self.net.mark_progress();
-        }
-        Ok(())
+        self.close_fd(fd)
     }
 
     fn seek(&mut self, fd: i64, offset: i64, whence: SeekWhence) -> Result<i64, SysError> {
-        let file = match self.fds.get_mut(&fd).ok_or(SysError::Ebadf)? {
-            StdFd::Stdin(_)
-            | StdFd::Stdout(_)
-            | StdFd::Stderr(_)
-            | StdFd::TcpListener(_)
-            | StdFd::TcpStream(_)
-            | StdFd::UdpSocket(_) => {
-                return Err(SysError::Espipe);
-            }
-            StdFd::File { file, .. } => file,
-        };
-        let base = match whence {
-            SeekWhence::Set => 0_i128,
-            SeekWhence::Cur => i128::from(file.stream_position().map_err(map_io_error)?),
-            SeekWhence::End => i128::from(file.metadata().map_err(map_io_error)?.len()),
-        };
-        let target = base + i128::from(offset);
-        if target < 0 {
-            return Err(SysError::Einval);
-        }
-        if target > i128::from(H) {
-            return Err(SysError::Eoverflow);
-        }
-        let new_pos = file
-            .seek(SeekFrom::Start(target as u64))
-            .map_err(map_io_error)?;
-        if i128::from(new_pos) > i128::from(H) {
-            return Err(SysError::Eoverflow);
-        }
-        Ok(new_pos as i64)
+        self.seek_fd(fd, offset, whence)
     }
 
     fn stat(&mut self, fd: i64) -> Result<Stat, SysError> {
-        match self.fds.get(&fd).ok_or(SysError::Ebadf)? {
-            StdFd::Stdin(_) | StdFd::Stdout(_) | StdFd::Stderr(_) | StdFd::TcpStream(_) => {
-                Ok(Stat {
-                    size: 0,
-                    kind: FileKind::Stream,
-                })
-            }
-            StdFd::TcpListener(_) | StdFd::UdpSocket(_) => Ok(Stat {
-                size: 0,
-                kind: FileKind::Other,
-            }),
-            StdFd::File { file, .. } => {
-                let meta = file.metadata().map_err(map_io_error)?;
-                let len = i128::from(meta.len());
-                if len > i128::from(H) {
-                    return Err(SysError::Eoverflow);
-                }
-                let kind = if meta.is_file() {
-                    FileKind::Regular
-                } else {
-                    FileKind::Other
-                };
-                Ok(Stat {
-                    size: len as i64,
-                    kind,
-                })
-            }
-        }
+        self.stat_fd(fd)
     }
 
     fn clock(&mut self, id: ClockId) -> Result<Timestamp, SysError> {
@@ -465,34 +356,23 @@ impl Host for StdHost {
     }
 
     fn read_cooperative(&mut self, fd: i64, buf: &mut [u8]) -> IoOpOutcome<usize> {
-        if let Some(StdFd::TcpStream(stream)) = self.fds.get_mut(&fd) {
-            let outcome = net::tcp_read(stream, buf);
-            if matches!(outcome, IoOpOutcome::Ready(Ok(n)) if n > 0) {
-                self.net.mark_progress();
-            }
-            return outcome;
-        }
-        IoOpOutcome::Ready(self.read(fd, buf))
+        self.read_cooperative_fd(fd, buf)
     }
 
     fn write_cooperative(&mut self, fd: i64, buf: &[u8]) -> IoOpOutcome<usize> {
-        if let Some(StdFd::TcpStream(stream)) = self.fds.get_mut(&fd) {
-            let outcome = net::tcp_write(stream, buf);
-            if matches!(outcome, IoOpOutcome::Ready(Ok(n)) if n > 0) {
-                self.net.mark_progress();
-            }
-            return outcome;
-        }
-        IoOpOutcome::Ready(self.write(fd, buf))
+        self.write_cooperative_fd(fd, buf)
     }
 
     fn cancel_pending_io(&mut self, controller_idx: usize) {
         self.net.cancel_controller(controller_idx);
+        self.cancel_quic_controller(controller_idx);
     }
 
     fn poll_waiters(&mut self, timeout_ms: u64) -> bool {
-        let net_active = self.has_net_fds() || self.net.has_pending_connects();
-        if self.net.take_progress() {
+        let quic_prog = self.drive_quic();
+        let net_active =
+            self.has_net_fds() || self.net.has_pending_connects() || self.has_quic_active();
+        if self.net.take_progress() || quic_prog {
             return true;
         }
         #[cfg(feature = "gui")]
@@ -511,7 +391,8 @@ impl Host for StdHost {
     }
 
     fn has_external_event_source(&self) -> bool {
-        let net_active = self.has_net_fds() || self.net.has_pending_connects();
+        let net_active =
+            self.has_net_fds() || self.net.has_pending_connects() || self.has_quic_active();
         #[cfg(feature = "gui")]
         {
             self.gui.is_some() || net_active
@@ -584,6 +465,76 @@ impl Host for StdHost {
 
     fn net_resolve(&mut self, host: &str) -> Result<Vec<String>, SysError> {
         self.net_resolve_impl(host)
+    }
+
+    fn net_tls_upgrade(&mut self, fd: i64, server_name: &str) -> IoOpOutcome<()> {
+        self.net_tls_upgrade_impl(fd, server_name)
+    }
+
+    fn net_udp_connect(&mut self, fd: i64, addr: &str) -> Result<(), SysError> {
+        self.net_udp_connect_impl(fd, addr)
+    }
+
+    fn net_quic_connect(
+        &mut self,
+        controller_idx: usize,
+        addr: &str,
+        sni: &str,
+        alpn: &str,
+        timeout_ms: i64,
+        _flags: i64,
+    ) -> IoOpOutcome<i64> {
+        self.net_quic_connect_impl(controller_idx, addr, sni, alpn, timeout_ms)
+    }
+
+    fn net_quic_listen(
+        &mut self,
+        addr: &str,
+        cert_der: &[u8],
+        key_der: &[u8],
+        alpn: &str,
+        _flags: i64,
+    ) -> Result<(i64, u16), SysError> {
+        self.net_quic_listen_impl(addr, cert_der, key_der, alpn)
+    }
+
+    fn net_quic_accept(&mut self, listener_fd: i64, timeout_ms: i64) -> IoOpOutcome<(i64, String)> {
+        self.net_quic_accept_impl(listener_fd, timeout_ms)
+    }
+
+    fn net_quic_open_stream(&mut self, conn_fd: i64, is_bidi: bool) -> Result<i64, SysError> {
+        self.net_quic_open_stream_impl(conn_fd, is_bidi)
+    }
+
+    fn net_quic_accept_stream(
+        &mut self,
+        conn_fd: i64,
+        timeout_ms: i64,
+    ) -> IoOpOutcome<(i64, bool)> {
+        self.net_quic_accept_stream_impl(conn_fd, timeout_ms)
+    }
+
+    fn net_quic_send_datagram(&mut self, conn_fd: i64, data: &[u8]) -> Result<usize, SysError> {
+        self.net_quic_send_datagram_impl(conn_fd, data)
+    }
+
+    fn net_quic_recv_datagram(
+        &mut self,
+        conn_fd: i64,
+        buf: &mut [u8],
+        timeout_ms: i64,
+    ) -> IoOpOutcome<usize> {
+        self.net_quic_recv_datagram_impl(conn_fd, buf, timeout_ms)
+    }
+
+    fn net_quic_ctl(
+        &mut self,
+        fd: i64,
+        cmd: i64,
+        arg0: i64,
+        _arg1: i64,
+    ) -> Result<QuicCtlResult, SysError> {
+        self.net_quic_ctl_impl(fd, cmd, arg0)
     }
 
     #[cfg(feature = "gui")]

@@ -9,7 +9,7 @@ use crate::gui::{
     BackdropMode, CursorKind, DrawCmd, GuiEvent, ResizeDir, TextMetrics, TextureUpload,
     WindowConfig,
 };
-use crate::net::{NetCtlResult, PollEntry};
+use crate::net::{NetCtlResult, PollEntry, QuicCtlResult};
 use crate::perm::{PermissionGrant, PermissionKind, PermissionRequest, ProgramIdentity};
 use crate::pkg_meta::{DynaNeed, VersionReq};
 
@@ -34,6 +34,7 @@ pub enum SysError {
     Econnreset = -15,
     Eaddrinuse = -16,
     Enotconn = -17,
+    Etls = -18,
 }
 
 /// Outcome of a potentially cooperative-blocking host I/O operation.
@@ -352,11 +353,85 @@ pub trait Host {
         Err(SysError::Enosys)
     }
 
+    fn net_tls_upgrade(&mut self, _fd: i64, _server_name: &str) -> IoOpOutcome<()> {
+        IoOpOutcome::Ready(Err(SysError::Enosys))
+    }
+
     fn net_poll(&mut self, _entries: &mut [PollEntry], _timeout_ms: i64) -> IoOpOutcome<usize> {
         IoOpOutcome::Ready(Err(SysError::Enosys))
     }
 
     fn net_resolve(&mut self, _host: &str) -> Result<Vec<String>, SysError> {
+        Err(SysError::Enosys)
+    }
+
+    fn net_udp_connect(&mut self, _fd: i64, _addr: &str) -> Result<(), SysError> {
+        Err(SysError::Enosys)
+    }
+
+    fn net_quic_connect(
+        &mut self,
+        _controller_idx: usize,
+        _addr: &str,
+        _sni: &str,
+        _alpn: &str,
+        _timeout_ms: i64,
+        _flags: i64,
+    ) -> IoOpOutcome<i64> {
+        IoOpOutcome::Ready(Err(SysError::Enosys))
+    }
+
+    fn net_quic_listen(
+        &mut self,
+        _addr: &str,
+        _cert_der: &[u8],
+        _key_der: &[u8],
+        _alpn: &str,
+        _flags: i64,
+    ) -> Result<(i64, u16), SysError> {
+        Err(SysError::Enosys)
+    }
+
+    fn net_quic_accept(
+        &mut self,
+        _listener_fd: i64,
+        _timeout_ms: i64,
+    ) -> IoOpOutcome<(i64, String)> {
+        IoOpOutcome::Ready(Err(SysError::Enosys))
+    }
+
+    fn net_quic_open_stream(&mut self, _conn_fd: i64, _is_bidi: bool) -> Result<i64, SysError> {
+        Err(SysError::Enosys)
+    }
+
+    fn net_quic_accept_stream(
+        &mut self,
+        _conn_fd: i64,
+        _timeout_ms: i64,
+    ) -> IoOpOutcome<(i64, bool)> {
+        IoOpOutcome::Ready(Err(SysError::Enosys))
+    }
+
+    fn net_quic_send_datagram(&mut self, _conn_fd: i64, _data: &[u8]) -> Result<usize, SysError> {
+        Err(SysError::Enosys)
+    }
+
+    fn net_quic_recv_datagram(
+        &mut self,
+        _conn_fd: i64,
+        _buf: &mut [u8],
+        _timeout_ms: i64,
+    ) -> IoOpOutcome<usize> {
+        IoOpOutcome::Ready(Err(SysError::Enosys))
+    }
+
+    fn net_quic_ctl(
+        &mut self,
+        _fd: i64,
+        _cmd: i64,
+        _arg0: i64,
+        _arg1: i64,
+    ) -> Result<QuicCtlResult, SysError> {
         Err(SysError::Enosys)
     }
 

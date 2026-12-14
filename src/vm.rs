@@ -25,6 +25,7 @@ mod scheduler;
 mod syscall;
 mod syscall_gui;
 mod syscall_net;
+mod syscall_quic;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
