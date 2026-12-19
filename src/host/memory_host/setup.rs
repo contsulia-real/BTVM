@@ -2,21 +2,12 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use crate::dyna::DynaImage;
-use crate::gui::MemoryDisplay;
 use crate::host::{SysError, normalized_key};
 use crate::perm::{MemoryPermissionStore, PermissionGrant, PermissionManifest, PermissionRequest};
 
 use super::{MemDir, MemFd, MemPipe, MemoryHost, PermHandler};
 
 impl MemoryHost {
-    pub fn display(&self) -> &MemoryDisplay {
-        &self.display
-    }
-
-    pub fn display_mut(&mut self) -> &mut MemoryDisplay {
-        &mut self.display
-    }
-
     pub fn with_shared_perm_store(mut self, store: Arc<Mutex<MemoryPermissionStore>>) -> Self {
         self.perm_store = store;
         self

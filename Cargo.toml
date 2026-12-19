@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/btvm-gpu", "crates/btvm-gui", "crates/btvm-jit", "crates/btvm-quic", "crates/btvm-simd", "crates/btvm-tls", "crates/tasm", "crates/tril", "crates/tril-lsp", "crates/trit"]
+members = [".", "crates/btvm-gpu", "crates/btvm-jit", "crates/btvm-quic", "crates/btvm-simd", "crates/btvm-tls", "crates/tasm", "crates/tril", "crates/tril-lsp", "crates/trit"]
 resolver = "3"
 
 [package]
@@ -8,18 +8,16 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-default = ["std-host", "simd", "jit", "gpu", "gui", "tls", "quic"]
+default = ["std-host", "simd", "jit", "gpu", "tls", "quic"]
 simd = ["dep:btvm-simd"]
 jit = ["dep:btvm-jit"]
 gpu = ["dep:btvm-gpu"]
-gui = ["std-host", "dep:btvm-gui"]
 std-host = ["dep:cap-std"]
 tls = ["std-host", "dep:btvm-tls"]
 quic = ["std-host", "dep:btvm-quic"]
 
 [dependencies]
 btvm-gpu = { path = "crates/btvm-gpu", optional = true }
-btvm-gui = { path = "crates/btvm-gui", optional = true }
 btvm-jit = { path = "crates/btvm-jit", optional = true }
 btvm-quic = { path = "crates/btvm-quic", optional = true }
 btvm-simd = { path = "crates/btvm-simd", optional = true }
@@ -36,9 +34,4 @@ path = "src/lib.rs"
 [[bin]]
 name = "btvm"
 path = "src/main.rs"
-required-features = ["std-host"]
-
-[[bin]]
-name = "btvmw"
-path = "src/bin/btvmw.rs"
 required-features = ["std-host"]

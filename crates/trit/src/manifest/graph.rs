@@ -182,19 +182,13 @@ impl<'a, 'b> GraphBuilder<'a, 'b> {
     ) -> Result<PackageId, String> {
         let store_root = self.require_store_root()?;
         let preferred = pick_locked_hash(&self.locked_hashes, pkg_name, req);
-        let stored = match resolve_dyna(&store_root, pkg_name, req, preferred)? {
-            Some(s) => s,
-            None => match crate::official::provision_official_dyna(&store_root, pkg_name, req)? {
-                Some(s) => s,
-                None => {
-                    return Err(format!(
-                        "dependency '{dep_alias}' ({pkg_name} {}) not found in trit store '{}'; add a matching `.dyna` via `trit store add <file.dyna>` or specify `path = \"...\"`",
-                        req.as_str(),
-                        store_root.display()
-                    ));
-                }
-            },
-        };
+        let stored = resolve_dyna(&store_root, pkg_name, req, preferred)?.ok_or_else(|| {
+            format!(
+                "dependency '{dep_alias}' ({pkg_name} {}) not found in trit store '{}'; add a matching `.dyna` via `trit store add <file.dyna>` or specify `path = \"...\"`",
+                req.as_str(),
+                store_root.display()
+            )
+        })?;
         let cache_key = format!("{dep_alias}::{}", stored.store_key);
         if let Some(&id) = self.store_to_id.get(&cache_key) {
             self.report

@@ -46,10 +46,6 @@ net = ["connect:127.0.0.1:8080", "listen:127.0.0.1:9000"]
 #   - "read:<rel_or_app_path>"
 #   - "rw:<rel_or_app_path>"
 fs = ["read:assets", "rw:saves"]
-
-# 图形界面能力（按需提权声明；详见 BTVM-GUI-Specification.md §2）
-#   - "window" | "clipboard:read" | "clipboard:write" | "fullscreen"
-gui = ["window"]
 ```
 
 - **路径依赖 / 库依赖传递审计**：若 `main` 包静态链接或 `.tlib` 链接调用了会触发系统调用的库，最终能否通过运行期检查以**入口二进制自身声明并签名的 `[permissions]` 为唯一准绳**；库作者可在库自身 `trit.toml` 中声明权限供 `trit check`/`trit ldd` 提示审计，库代码无法绕过应用自身清单私自扩展权限。
@@ -75,13 +71,13 @@ gui = ["window"]
 | 粒度标识 | 中文显示名称 | 作用域与持久性 | 生效条件 | 失效条件 |
 |---|---|---|---|---|
 | `Always` | **一直允许** | **持久化**写入本地授权存储，跨进程长期有效 | 无论宿主处于前台交互态、后台服务还是非交互批处理态均自动放行 | `.tef` 的 `content_hash` 变更、程序包名变更、或用户执行撤权（`btvm perm revoke`） |
-| `WhileInUse` | **使用时允许** | **持久化**写入本地授权存储，跨进程记住用户偏好 | **仅当宿主当前处于活跃使用态**（交互终端前台运行 / 宿主窗口获焦或显式声明 `HostSessionState::ActiveInUse`）时自动放行；当宿主处于后台挂起、无头后台守护或非交互环境时自动收紧并拒绝（返回 `EACCES`） | 同上，或宿主会话状态切换为非活跃/后台态 |
+| `WhileInUse` | **使用时允许** | **持久化**写入本地授权存储，跨进程记住用户偏好 | **仅当宿主当前处于活跃使用态**（交互终端前台运行或宿主显式声明 `HostSessionState::ActiveInUse`）时自动放行；当宿主处于后台挂起、无头后台守护或非交互环境时自动收紧并拒绝（返回 `EACCES`） | 同上，或宿主会话状态切换为非活跃/后台态 |
 | `Once` | **本次允许** | **仅限当前 VM 会话内存**，严禁写入磁盘持久化 | 在当前这一次 `Vm` 生命周期内放行匹配该范围的后续调用；进程或 VM 实例结束后立即清零 | 当前 VM 实例终止即刻失效，下次启动重新询问 |
 | `Deny` | **不允许** | **仅限本次或按宿主策略缓存为会话级拒绝**（CLI 默认视为本次拒绝） | 拒绝该次系统调用，向 `D_resp.status` 原子写入 `EACCES`（不触发控制器 `Fault`） | 下次运行或触发受控重试由用户重新决定 |
 
 > **关键约束**：
 > - `Always` 与 `WhileInUse` 的持久化索引主键为 `(pkg_name, content_hash_hex, canonical_permission_key)`。**同一程序只要重新编译导致代码/权限变化，哈希即变，旧授权自动作废**；若程序无 `PackageMeta`（例如匿名 TEF `v1` 散装汇编文件），不允许写入持久化授权（最高仅允许会话内 `Once`，或配合 CLI 显式沙箱参数运行）。
-> - `WhileInUse` 在 `StdHost` CLI 中的判断标准为：**当前进程具备活跃控制终端交互前景（TTY foreground / 用户直调非守护态）**；在游戏引擎或 GUI 宿主嵌入场景下，由宿主实现 `Host::is_session_in_use(&self) -> bool` 精确反映窗口/应用活跃态。
+> - `WhileInUse` 在 `StdHost` CLI 中的判断标准为：**当前进程具备活跃控制终端交互前景（TTY foreground / 用户直调非守护态）**；在嵌入宿主场景下，由宿主实现 `Host::is_session_in_use(&self) -> bool` 精确反映应用活跃态。
 
 ### 2.4 去理由化提权请求格式与运行时裁决流
 
@@ -94,10 +90,6 @@ pub enum PermissionKind {
     NetDns,     // 精确 scope 示例: "example.com"
     FsRead,     // 精确 scope 示例: "assets"
     FsRw,       // 精确 scope 示例: "saves"
-    GuiWindow,
-    GuiClipboardRead,
-    GuiClipboardWrite,
-    GuiFullscreen,
 }
 
 pub enum PermissionGrant {
@@ -116,8 +108,6 @@ pub struct PermissionRequest<'a> {
 }
 ```
 
-> 图形态下的带外可信提权窗口防伪造与反点击劫持约束，详见 [docs/BTVM-GUI-Specification.md §2](BTVM-GUI-Specification.md)。
-
 终端标准提权提示必须遵循固定客观模板（**绝不打印任何用途解释**）：
 
 ```text
@@ -131,7 +121,7 @@ pub struct PermissionRequest<'a> {
 1. **阶段 0（启动期）**：`Vm::load` 仅解析 `.tef` 清单，**授予列表完全为空**。若宿主在命令行上显式传入了 `--sandbox` 或 `--net` / `--dir` 强制约束，则 CLI 显式策略优先裁决（`--sandbox` 可强制关闭运行期交互提权，使其严格退化为纯显式授权沙箱）。
 2. **阶段 1（清单边界校验）**：Guest 触发需授权调用（如 `SYS_NET_TCP_CONNECT`、`SYS_OPEN` 等）时，先检查目标客体是否被 `.tef` 内置的 `PermissionManifest` 覆盖：
    - 未声明清单且未启用交互提权/CLI 放行 → 直接原子返回 `EACCES`；
-   - 声明了清单但请求目标超出声明范围（如清单只声明 `connect:127.0.0.1:8080`，代码却连 `9.9.9.9:53`） → **直接原子返回 `EACCES`，绝不弹窗/询问用户**。
+   - 声明了清单但请求目标超出声明范围（如清单只声明 `connect:127.0.0.1:8080`，代码却连 `9.9.9.9:53`） → **直接原子返回 `EACCES`，绝不询问用户**。
 3. **阶段 2（四级授权与会话缓存查找）**：
    - 先查当前 VM 会话表：若已有对应权限的 `Once` / `WhileInUse`（且 `is_session_in_use() == true`） / `Always` → 直接放行；
    - 再查本地持久化授权存储（默认位于用户配置/数据目录 `~/.btvm/permissions.db` 纯文本记录，受文件锁保护）：

@@ -114,9 +114,6 @@ impl Vm {
         if (36..=44).contains(&nr) {
             return self.dispatch_net_syscall(index, resp_addr, nr, args);
         }
-        if (45..=52).contains(&nr) {
-            return self.dispatch_gui_syscall(resp_addr, nr, args);
-        }
         if (54..=61).contains(&nr) {
             return self.dispatch_quic_syscall(index, resp_addr, nr, args);
         }

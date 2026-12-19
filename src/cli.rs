@@ -31,7 +31,7 @@ const DEFAULT_TRACE_LIMIT: usize = 200;
 const HELP: &str = "\
 Usage:
   btvm <input.tef> [run options...]
-  btvm run <input.tef> [--schedule <round-robin|parallel>] [--backend <auto|interp|simd|jit|gpu>] [--no-simd] [--no-jit] [--no-gpu] [--no-gui] [--sandbox] [--non-interactive] [--net <rule>]... [--profile] [--symbols <file.map>] [--trace] [--trace-limit <N>] [--max-steps <N>] [--dir <path>]... [--ro-dir <path>]... [--dyna-dir <path>]... [--store <path>]... [--no-local-dyna] [--memory <address>:<length>]... [-- <prog_args>...]
+  btvm run <input.tef> [--schedule <round-robin|parallel>] [--backend <auto|interp|simd|jit|gpu>] [--no-simd] [--no-jit] [--no-gpu] [--sandbox] [--non-interactive] [--net <rule>]... [--profile] [--symbols <file.map>] [--trace] [--trace-limit <N>] [--max-steps <N>] [--dir <path>]... [--ro-dir <path>]... [--dyna-dir <path>]... [--store <path>]... [--no-local-dyna] [--memory <address>:<length>]... [-- <prog_args>...]
   btvm debug <input.tef> [--symbols <file.map> | --map <file.map>] [--cmd <command>]... [--sandbox] [--non-interactive] [--net <rule>]... [--max-steps <N>] [--dir <path>]... [--ro-dir <path>]... [--dyna-dir <path>]... [--store <path>]... [--no-local-dyna] [-- <prog_args>...]
   btvm perm <list | revoke <pkg_or_hash> [perm] | clear>
   btvm --help | -h
@@ -55,7 +55,6 @@ struct Options {
     memory: Vec<(i128, usize)>,
     schedule: ScheduleMode,
     backend_config: BackendConfig,
-    no_gui: bool,
     sandbox: bool,
     non_interactive: bool,
     net_rules: Vec<String>,
@@ -118,7 +117,6 @@ impl Command {
         let mut no_simd = false;
         let mut no_jit = false;
         let mut no_gpu = false;
-        let mut no_gui = false;
         let mut sandbox = false;
         let mut non_interactive = false;
         let mut net_rules = Vec::new();
@@ -205,7 +203,6 @@ impl Command {
                 Some("--no-simd") => no_simd = true,
                 Some("--no-jit") => no_jit = true,
                 Some("--no-gpu") => no_gpu = true,
-                Some("--no-gui") => no_gui = true,
                 Some("--sandbox") => sandbox = true,
                 Some("--non-interactive") => non_interactive = true,
                 Some("--net") => {
@@ -288,7 +285,6 @@ impl Command {
             memory,
             schedule: schedule.unwrap_or_default(),
             backend_config,
-            no_gui,
             sandbox,
             non_interactive,
             net_rules,
@@ -318,7 +314,6 @@ impl Command {
             memory,
             schedule,
             backend_config,
-            no_gui,
             sandbox,
             non_interactive,
             net_rules,
@@ -351,57 +346,6 @@ impl Command {
 
         match self {
             Self::Run => {
-                #[cfg(feature = "gui")]
-                if live_stdio && !no_gui && program.permissions.has_gui() {
-                    let gui_interactive = !non_interactive && !sandbox;
-                    let net_manifest_gui = net_manifest.clone();
-                    let code = btvm_gui::run_gui_main_thread(move |gui_handle| {
-                        let mut stdout = io::stdout();
-                        let mut stderr = io::stderr();
-                        let res = (|| -> Result<i32, Box<dyn Error>> {
-                            let (mounted, mounted_dyna, mounted_stores) = mount_host_dirs(
-                                &input,
-                                dirs,
-                                dyna_dirs,
-                                dyna_stores,
-                                no_local_dyna,
-                            )?;
-                            let mut host = StdHost::stdio(mounted, prog_args)
-                                .with_dyna_dirs(mounted_dyna)
-                                .with_dyna_stores(mounted_stores)
-                                .with_default_permission_store()
-                                .with_sandbox_only(sandbox)
-                                .with_interactive(gui_interactive)
-                                .with_cli_net_permissions(net_manifest_gui)
-                                .with_gui(crate::host::GuiBridge::new(gui_handle));
-                            let _ = host.set_manifest_fs_root(Path::new("."));
-                            run_vm_session(
-                                &program,
-                                host,
-                                schedule,
-                                backend_config,
-                                profile,
-                                trace_limit,
-                                max_steps,
-                                &memory,
-                                symbols.as_ref(),
-                                None,
-                                &mut stdout,
-                                &mut stderr,
-                                true,
-                            )
-                        })();
-                        match res {
-                            Ok(c) => c,
-                            Err(e) => {
-                                let _ = writeln!(stderr, "btvm: {e}");
-                                1
-                            }
-                        }
-                    })?;
-                    return Ok(code);
-                }
-                let _ = no_gui;
                 let (mounted, mounted_dyna, mounted_stores) =
                     mount_host_dirs(&input, dirs, dyna_dirs, dyna_stores, no_local_dyna)?;
                 let guest_out = SharedBuffer::default();

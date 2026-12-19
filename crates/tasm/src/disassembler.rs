@@ -411,7 +411,7 @@ mod tests {
     fn tef_v2_metadata_and_dyna_imports_round_trip() {
         let src = r#"
 .meta "my_app", "1.2.3"
-.perm "gui:window"
+.perm "fs:read:assets"
 .perm "net:connect:127.0.0.1:8080"
 .dyna_need "math", ">=1.0.0, <2.0.0"
 .dyna_import 0, "add", 12345, __iat_add
@@ -432,7 +432,7 @@ __iat_add:
 
         let disasm = disassemble(&decoded);
         assert!(disasm.contains(".meta \"my_app\", \"1.2.3\","));
-        assert!(disasm.contains(".perm \"gui:window\""));
+        assert!(disasm.contains(".perm \"fs:read:assets\""));
         assert!(disasm.contains(".perm \"net:connect:127.0.0.1:8080\""));
         assert!(disasm.contains(".dyna_need \"math\", \">=1.0.0, <2.0.0\","));
         assert!(disasm.contains(".dyna_import 0, \"add\", 12345, -4096"));

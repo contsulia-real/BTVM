@@ -23,10 +23,6 @@ pub enum PermissionKind {
     NetDns,
     FsRead,
     FsRw,
-    GuiWindow,
-    GuiClipboardRead,
-    GuiClipboardWrite,
-    GuiFullscreen,
 }
 
 impl PermissionKind {
@@ -38,10 +34,6 @@ impl PermissionKind {
             Self::NetDns => format!("net:dns:{target}"),
             Self::FsRead => format!("fs:read:{target}"),
             Self::FsRw => format!("fs:rw:{target}"),
-            Self::GuiWindow => "gui:window".to_string(),
-            Self::GuiClipboardRead => "gui:clipboard:read".to_string(),
-            Self::GuiClipboardWrite => "gui:clipboard:write".to_string(),
-            Self::GuiFullscreen => "gui:fullscreen".to_string(),
         }
     }
 
@@ -53,10 +45,6 @@ impl PermissionKind {
             Self::NetDns => format!("net:dns {target}"),
             Self::FsRead => format!("fs:read {target}"),
             Self::FsRw => format!("fs:rw {target}"),
-            Self::GuiWindow => "gui:window".to_string(),
-            Self::GuiClipboardRead => "gui:clipboard:read".to_string(),
-            Self::GuiClipboardWrite => "gui:clipboard:write".to_string(),
-            Self::GuiFullscreen => "gui:fullscreen".to_string(),
         }
     }
 }
@@ -139,10 +127,6 @@ impl PermissionManifest {
 
     pub fn rules(&self) -> &[String] {
         &self.rules
-    }
-
-    pub fn has_gui(&self) -> bool {
-        self.rules.iter().any(|r| r.starts_with("gui:"))
     }
 
     /// Checks whether a requested `(kind, target)` falls within this manifest's declared bounds.
@@ -335,43 +319,6 @@ impl PermissionEnforcer {
     pub fn set_identity(&mut self, identity: Option<ProgramIdentity>) {
         self.identity = identity;
         self.session_grants.clear();
-    }
-
-    /// Checks Stages 1-2 without prompting: returns `Ok(true)` only when interactive UI prompt is required.
-    pub fn needs_interactive_prompt<S: PermissionStore + ?Sized>(
-        &self,
-        kind: PermissionKind,
-        target: &str,
-        store: Option<&S>,
-    ) -> Result<bool, SysError> {
-        if self.sandbox_only {
-            return Err(SysError::Eacces);
-        }
-        let Some(identity) = self.identity.as_ref() else {
-            return Err(SysError::Eacces);
-        };
-        if !identity.permissions.allows(kind, target) {
-            return Err(SysError::Eacces);
-        }
-        let canonical_key = kind.canonical_key(target);
-        if let Some(grant) = self.session_grants.get(&canonical_key).copied() {
-            return match grant {
-                PermissionGrant::Always | PermissionGrant::Once | PermissionGrant::WhileInUse => {
-                    Ok(false)
-                }
-                PermissionGrant::Deny => Err(SysError::Eacces),
-            };
-        }
-        if let (Some(store_ref), Some((pkg_name, _, hash_hex))) =
-            (store, identity.persistent_identity())
-            && let Ok(Some(_)) = store_ref.lookup(pkg_name, &hash_hex, &canonical_key)
-        {
-            return Ok(false);
-        }
-        if !self.interactive {
-            return Err(SysError::Eacces);
-        }
-        Ok(true)
     }
 
     pub fn with_request<F, R>(&self, kind: PermissionKind, target: &str, f: F) -> Option<R>

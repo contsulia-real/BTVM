@@ -550,7 +550,7 @@ fn perm_subcommand_list_revoke_clear_and_sandbox_flag() {
             pkg_version: "0.1.0".into(),
             content_hash_hex: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
                 .into(),
-            permission: "gui:window".into(),
+            permission: "fs:read:assets".into(),
             grant: PersistentGrant::Always,
         })
         .unwrap();
@@ -572,12 +572,16 @@ fn perm_subcommand_list_revoke_clear_and_sandbox_flag() {
         0
     );
     let listed = String::from_utf8(out).unwrap();
-    assert!(listed.contains("demo\t0.1.0\t0123456789abcdef\tgui:window\tAlways"));
+    assert!(listed.contains("demo\t0.1.0\t0123456789abcdef\tfs:read:assets\tAlways"));
     assert!(listed.contains("net:connect:127.0.0.1:8080\tWhileInUse"));
 
     let mut out = Vec::new();
-    let act =
-        perm::parse_perm_args(vec!["revoke".into(), "demo".into(), "gui:window".into()]).unwrap();
+    let act = perm::parse_perm_args(vec![
+        "revoke".into(),
+        "demo".into(),
+        "fs:read:assets".into(),
+    ])
+    .unwrap();
     assert_eq!(
         perm::run_perm_command_with_store(act, Some(db_path.clone()), &mut out).unwrap(),
         0

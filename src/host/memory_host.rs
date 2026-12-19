@@ -3,10 +3,6 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use crate::core::H;
-use crate::gui::{
-    BackdropMode, CursorKind, DrawCmd, GuiEvent, MemoryDisplay, ResizeDir, TextMetrics,
-    TextureUpload, WindowConfig,
-};
 use crate::net::{NetCtlResult, PollEntry, QuicCtlResult, is_ip_literal};
 use crate::perm::{
     MemoryPermissionStore, PermissionEnforcer, PermissionGrant, PermissionKind, PermissionManifest,
@@ -20,7 +16,6 @@ use super::{
 };
 
 mod fds;
-mod gui;
 mod net;
 mod net_ops;
 #[cfg(test)]
@@ -132,7 +127,6 @@ pub struct MemoryHost {
     pipes: BTreeMap<usize, MemPipe>,
     next_pipe_id: usize,
     poll_clock_step_ns: i128,
-    display: MemoryDisplay,
     net: MemoryNet,
     quic: MemoryQuic,
     cli_net_manifest: PermissionManifest,
@@ -177,7 +171,6 @@ impl MemoryHost {
             pipes: BTreeMap::new(),
             next_pipe_id: 0,
             poll_clock_step_ns: 0,
-            display: MemoryDisplay::new(),
             net: MemoryNet::new(),
             quic: MemoryQuic::new(),
             cli_net_manifest: PermissionManifest::default(),
@@ -323,7 +316,7 @@ impl Host for MemoryHost {
     }
 
     fn is_session_in_use(&self) -> bool {
-        self.session_in_use && self.display.any_window_focused_or_no_windows()
+        self.session_in_use
     }
 
     fn request_permission(&mut self, req: &PermissionRequest<'_>) -> PermissionGrant {
@@ -366,7 +359,6 @@ impl Host for MemoryHost {
         }
         self.net.take_progress()
             || self.quic.take_progress()
-            || self.display.has_pending_events()
             || self.fds.values().any(|fd| {
                 if let MemFd::PipeRead { pipe_id } = fd
                     && let Some(pipe) = self.pipes.get(pipe_id)
@@ -510,113 +502,5 @@ impl Host for MemoryHost {
         _arg1: i64,
     ) -> Result<QuicCtlResult, SysError> {
         self.net_quic_ctl_impl(fd, cmd, arg0)
-    }
-
-    fn gui_open_window(&mut self, cfg: &WindowConfig) -> Result<i64, SysError> {
-        self.gui_open_window_impl(cfg)
-    }
-
-    fn gui_close_window(&mut self, win_id: i64) -> Result<(), SysError> {
-        self.display.close_window(win_id)
-    }
-
-    fn gui_poll_events(
-        &mut self,
-        win_id: i64,
-        max_events: usize,
-        timeout_ms: i64,
-    ) -> IoOpOutcome<(Vec<GuiEvent>, usize)> {
-        self.display.poll_events(win_id, max_events, timeout_ms)
-    }
-
-    fn gui_submit(&mut self, win_id: i64, cmds: Vec<DrawCmd>, flags: i64) -> Result<i64, SysError> {
-        self.display.submit(win_id, cmds, flags)
-    }
-
-    fn gui_texture_upload(&mut self, win_id: i64, upload: TextureUpload) -> Result<i64, SysError> {
-        self.display.texture_upload(win_id, upload)
-    }
-
-    fn gui_texture_free(&mut self, win_id: i64, tex_id: i64) -> Result<(), SysError> {
-        self.display.texture_free(win_id, tex_id)
-    }
-
-    fn gui_measure_text(
-        &mut self,
-        win_id: i64,
-        text: &str,
-        size_px: u32,
-        style: u32,
-    ) -> Result<TextMetrics, SysError> {
-        self.display.measure_text(win_id, text, size_px, style)
-    }
-
-    fn gui_get_size(&self, win_id: i64) -> Result<(i64, i64), SysError> {
-        self.display.get_size(win_id)
-    }
-
-    fn gui_get_scale_and_focus(&self, win_id: i64) -> Result<(i64, i64), SysError> {
-        self.display.get_scale_and_focus(win_id)
-    }
-
-    fn gui_set_title(&mut self, win_id: i64, title: &str) -> Result<(), SysError> {
-        self.display.set_title(win_id, title)
-    }
-
-    fn gui_set_cursor(&mut self, win_id: i64, cursor: CursorKind) -> Result<(), SysError> {
-        self.display.set_cursor(win_id, cursor)
-    }
-
-    fn gui_set_fullscreen(&mut self, win_id: i64, enable: bool) -> Result<(), SysError> {
-        self.gui_set_fullscreen_impl(win_id, enable)
-    }
-
-    fn gui_clipboard_get(&mut self, win_id: i64) -> Result<String, SysError> {
-        self.gui_clipboard_get_impl(win_id)
-    }
-
-    fn gui_clipboard_set(&mut self, win_id: i64, text: &str) -> Result<(), SysError> {
-        self.gui_clipboard_set_impl(win_id, text)
-    }
-
-    fn gui_drag_window(&mut self, win_id: i64) -> Result<(), SysError> {
-        self.display.drag_window(win_id)
-    }
-
-    fn gui_drag_resize(&mut self, win_id: i64, dir: ResizeDir) -> Result<(), SysError> {
-        self.display.drag_resize(win_id, dir)
-    }
-
-    fn gui_set_minimized(&mut self, win_id: i64, enable: bool) -> Result<(), SysError> {
-        self.display.set_minimized(win_id, enable)
-    }
-
-    fn gui_set_maximized(&mut self, win_id: i64, enable: bool) -> Result<(), SysError> {
-        self.display.set_maximized(win_id, enable)
-    }
-
-    fn gui_get_window_state(&self, win_id: i64) -> Result<i64, SysError> {
-        self.display.get_window_state(win_id)
-    }
-
-    fn gui_set_min_size(&mut self, win_id: i64, min_w: u32, min_h: u32) -> Result<(), SysError> {
-        self.display.set_min_size(win_id, min_w, min_h)
-    }
-
-    fn gui_set_max_size(&mut self, win_id: i64, max_w: u32, max_h: u32) -> Result<(), SysError> {
-        self.display.set_max_size(win_id, max_w, max_h)
-    }
-
-    fn gui_set_backdrop(
-        &mut self,
-        win_id: i64,
-        mode: BackdropMode,
-        corner_radius: u32,
-    ) -> Result<(), SysError> {
-        self.display.set_backdrop(win_id, mode, corner_radius)
-    }
-
-    fn gui_set_ime_cursor(&mut self, win_id: i64, x: i64, y: i64) -> Result<(), SysError> {
-        self.display.set_ime_cursor(win_id, x, y)
     }
 }

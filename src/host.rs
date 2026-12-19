@@ -5,10 +5,6 @@ use std::path::PathBuf;
 
 use crate::core::H;
 use crate::dyna::DynaImage;
-use crate::gui::{
-    BackdropMode, CursorKind, DrawCmd, GuiEvent, ResizeDir, TextMetrics, TextureUpload,
-    WindowConfig,
-};
 use crate::net::{NetCtlResult, PollEntry, QuicCtlResult};
 use crate::perm::{PermissionGrant, PermissionKind, PermissionRequest, ProgramIdentity};
 use crate::pkg_meta::{DynaNeed, VersionReq};
@@ -288,7 +284,7 @@ pub trait Host {
         false
     }
 
-    /// Returns `true` when external host threads/UI/sockets may wake blocked `WaitingIo` controllers.
+    /// Returns `true` when external host threads/sockets may wake blocked `WaitingIo` controllers.
     fn has_external_event_source(&self) -> bool {
         false
     }
@@ -435,123 +431,6 @@ pub trait Host {
         Err(SysError::Enosys)
     }
 
-    fn gui_open_window(&mut self, _cfg: &WindowConfig) -> Result<i64, SysError> {
-        Err(SysError::Enosys)
-    }
-
-    fn gui_close_window(&mut self, _win_id: i64) -> Result<(), SysError> {
-        Err(SysError::Enosys)
-    }
-
-    fn gui_poll_events(
-        &mut self,
-        _win_id: i64,
-        _max_events: usize,
-        _timeout_ms: i64,
-    ) -> IoOpOutcome<(Vec<GuiEvent>, usize)> {
-        IoOpOutcome::Ready(Err(SysError::Enosys))
-    }
-
-    fn gui_submit(
-        &mut self,
-        _win_id: i64,
-        _cmds: Vec<DrawCmd>,
-        _flags: i64,
-    ) -> Result<i64, SysError> {
-        Err(SysError::Enosys)
-    }
-
-    fn gui_texture_upload(
-        &mut self,
-        _win_id: i64,
-        _upload: TextureUpload,
-    ) -> Result<i64, SysError> {
-        Err(SysError::Enosys)
-    }
-
-    fn gui_texture_free(&mut self, _win_id: i64, _tex_id: i64) -> Result<(), SysError> {
-        Err(SysError::Enosys)
-    }
-
-    fn gui_measure_text(
-        &mut self,
-        _win_id: i64,
-        _text: &str,
-        _size_px: u32,
-        _style: u32,
-    ) -> Result<TextMetrics, SysError> {
-        Err(SysError::Enosys)
-    }
-
-    fn gui_get_size(&self, _win_id: i64) -> Result<(i64, i64), SysError> {
-        Err(SysError::Enosys)
-    }
-
-    fn gui_get_scale_and_focus(&self, _win_id: i64) -> Result<(i64, i64), SysError> {
-        Err(SysError::Enosys)
-    }
-
-    fn gui_set_title(&mut self, _win_id: i64, _title: &str) -> Result<(), SysError> {
-        Err(SysError::Enosys)
-    }
-
-    fn gui_set_cursor(&mut self, _win_id: i64, _cursor: CursorKind) -> Result<(), SysError> {
-        Err(SysError::Enosys)
-    }
-
-    fn gui_set_fullscreen(&mut self, _win_id: i64, _enable: bool) -> Result<(), SysError> {
-        Err(SysError::Enosys)
-    }
-
-    fn gui_clipboard_get(&mut self, _win_id: i64) -> Result<String, SysError> {
-        Err(SysError::Enosys)
-    }
-
-    fn gui_clipboard_set(&mut self, _win_id: i64, _text: &str) -> Result<(), SysError> {
-        Err(SysError::Enosys)
-    }
-
-    fn gui_drag_window(&mut self, _win_id: i64) -> Result<(), SysError> {
-        Err(SysError::Enosys)
-    }
-
-    fn gui_drag_resize(&mut self, _win_id: i64, _dir: ResizeDir) -> Result<(), SysError> {
-        Err(SysError::Enosys)
-    }
-
-    fn gui_set_minimized(&mut self, _win_id: i64, _enable: bool) -> Result<(), SysError> {
-        Err(SysError::Enosys)
-    }
-
-    fn gui_set_maximized(&mut self, _win_id: i64, _enable: bool) -> Result<(), SysError> {
-        Err(SysError::Enosys)
-    }
-
-    fn gui_get_window_state(&self, _win_id: i64) -> Result<i64, SysError> {
-        Err(SysError::Enosys)
-    }
-
-    fn gui_set_min_size(&mut self, _win_id: i64, _min_w: u32, _min_h: u32) -> Result<(), SysError> {
-        Err(SysError::Enosys)
-    }
-
-    fn gui_set_max_size(&mut self, _win_id: i64, _max_w: u32, _max_h: u32) -> Result<(), SysError> {
-        Err(SysError::Enosys)
-    }
-
-    fn gui_set_backdrop(
-        &mut self,
-        _win_id: i64,
-        _mode: BackdropMode,
-        _corner_radius: u32,
-    ) -> Result<(), SysError> {
-        Err(SysError::Enosys)
-    }
-
-    fn gui_set_ime_cursor(&mut self, _win_id: i64, _x: i64, _y: i64) -> Result<(), SysError> {
-        Err(SysError::Enosys)
-    }
-
     /// Returns the number of guest CLI arguments, checking 27T representability.
     fn argc(&self) -> Result<i64, SysError> {
         let count = self.args().len() as i128;
@@ -639,14 +518,10 @@ where
         .ok_or(SysError::Enoent)
 }
 
-#[cfg(feature = "gui")]
-mod gui_host;
 mod memory_host;
 #[cfg(feature = "std-host")]
 mod std_host;
 
-#[cfg(feature = "gui")]
-pub use gui_host::GuiBridge;
 pub use memory_host::MemoryHost;
 #[cfg(feature = "std-host")]
 pub use std_host::{MountedDir, MountedDynaDir, StdHost};

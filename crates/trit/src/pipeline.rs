@@ -48,7 +48,6 @@ pub struct RunOptions {
     pub no_simd: bool,
     pub no_jit: bool,
     pub no_gpu: bool,
-    pub no_gui: bool,
     pub sandbox: bool,
     pub non_interactive: bool,
     pub profile: bool,
@@ -401,9 +400,6 @@ fn append_run_flags(args: &mut Vec<OsString>, artifact: &BuiltArtifact, opts: &R
     }
     if opts.no_gpu {
         args.push(OsString::from("--no-gpu"));
-    }
-    if opts.no_gui {
-        args.push(OsString::from("--no-gui"));
     }
     if opts.sandbox {
         args.push(OsString::from("--sandbox"));

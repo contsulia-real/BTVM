@@ -461,10 +461,7 @@ pub fn resolve_need_across_paths(
     }
 
     if let Some(store_root) = global_store {
-        if let Some(found) = resolve_dyna(store_root, &need.name, &req, need.preferred_hash)? {
-            return Ok(Some(found));
-        }
-        return crate::official::provision_official_dyna(store_root, &need.name, &req);
+        return resolve_dyna(store_root, &need.name, &req, need.preferred_hash);
     }
 
     Ok(None)

@@ -23,7 +23,6 @@ mod jit_bridge;
 mod region_cache;
 mod scheduler;
 mod syscall;
-mod syscall_gui;
 mod syscall_net;
 mod syscall_quic;
 #[cfg(test)]

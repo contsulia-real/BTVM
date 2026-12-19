@@ -93,16 +93,12 @@ impl BuildClosure {
                     locked.push(locked_dyna_from_meta(&stored.meta, "store", needs));
                 }
             }
-            let view_entries: Vec<StoredDyna> = store_entries
-                .into_iter()
-                .filter(|s| !crate::official::is_official_package(&s.meta.name))
-                .collect();
-            if view_entries.is_empty() {
+            if store_entries.is_empty() {
                 if view_dir.is_dir() {
                     let _ = fs::remove_dir_all(&view_dir);
                 }
             } else {
-                sync_project_view(&view_dir, &view_entries)?;
+                sync_project_view(&view_dir, &store_entries)?;
             }
         }
         let lock = Lockfile {

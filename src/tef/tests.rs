@@ -513,7 +513,7 @@ fn tef_v2_round_trips_meta_needs_imports_and_content_hash() {
         )),
         permissions: crate::perm::PermissionManifest::new(vec![
             "net:connect:127.0.0.1:8080".into(),
-            "gui:window".into(),
+            "fs:read:assets".into(),
         ])
         .unwrap(),
         dyna_needs: vec![DynaNeed {

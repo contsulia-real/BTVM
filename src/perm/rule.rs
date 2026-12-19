@@ -129,10 +129,6 @@ pub(crate) enum PermissionRule {
     NetDns { host: HostSpec },
     FsRead { path: String },
     FsRw { path: String },
-    GuiWindow,
-    GuiClipboardRead,
-    GuiClipboardWrite,
-    GuiFullscreen,
 }
 
 impl PermissionRule {
@@ -176,17 +172,8 @@ impl PermissionRule {
             }
             return Err(format!("unknown filesystem permission rule '{raw}'"));
         }
-        if let Some(rest) = raw.strip_prefix("gui:") {
-            return match rest {
-                "window" => Ok(Self::GuiWindow),
-                "clipboard:read" => Ok(Self::GuiClipboardRead),
-                "clipboard:write" => Ok(Self::GuiClipboardWrite),
-                "fullscreen" => Ok(Self::GuiFullscreen),
-                _ => Err(format!("unknown gui permission rule '{raw}'")),
-            };
-        }
         Err(format!(
-            "unknown permission rule '{raw}' (expected net:*, fs:*, or gui:*)"
+            "unknown permission rule '{raw}' (expected net:* or fs:*)"
         ))
     }
 
@@ -211,10 +198,6 @@ impl PermissionRule {
             Self::NetDns { host } => format!("net:dns:{}", host.format_plain()),
             Self::FsRead { path } => format!("fs:read:{path}"),
             Self::FsRw { path } => format!("fs:rw:{path}"),
-            Self::GuiWindow => "gui:window".to_string(),
-            Self::GuiClipboardRead => "gui:clipboard:read".to_string(),
-            Self::GuiClipboardWrite => "gui:clipboard:write".to_string(),
-            Self::GuiFullscreen => "gui:fullscreen".to_string(),
         }
     }
 
@@ -244,10 +227,6 @@ impl PermissionRule {
             (Self::FsRw { path }, PermissionKind::FsRead | PermissionKind::FsRw) => {
                 fs_path_matches(path, target)
             }
-            (Self::GuiWindow, PermissionKind::GuiWindow)
-            | (Self::GuiClipboardRead, PermissionKind::GuiClipboardRead)
-            | (Self::GuiClipboardWrite, PermissionKind::GuiClipboardWrite)
-            | (Self::GuiFullscreen, PermissionKind::GuiFullscreen) => true,
             _ => false,
         }
     }

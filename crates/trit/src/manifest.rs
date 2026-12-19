@@ -74,8 +74,6 @@ pub struct PermissionsSection {
     pub net: Option<PermListField>,
     #[serde(default)]
     pub fs: Option<Vec<String>>,
-    #[serde(default)]
-    pub gui: Option<Vec<String>>,
 }
 
 impl PermissionsSection {
@@ -94,11 +92,6 @@ impl PermissionsSection {
         if let Some(fs_rules) = &self.fs {
             for s in fs_rules {
                 rules.push(format!("fs:{s}"));
-            }
-        }
-        if let Some(gui_rules) = &self.gui {
-            for s in gui_rules {
-                rules.push(format!("gui:{s}"));
             }
         }
         PermissionManifest::new(rules)

@@ -70,12 +70,6 @@ pub fn cmd_store_verify(out: &mut dyn Write) -> Result<i32, String> {
     Ok(0)
 }
 
-pub fn cmd_store_sync_official(out: &mut dyn Write) -> Result<i32, String> {
-    let root = default_store_dir()?;
-    let _ = crate::official::sync_official_packages(&root, out)?;
-    Ok(0)
-}
-
 pub fn cmd_store_gc(
     manifest_paths: &[PathBuf],
     lock_paths: &[PathBuf],

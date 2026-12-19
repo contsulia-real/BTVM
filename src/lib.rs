@@ -9,7 +9,6 @@ pub mod btf;
 pub mod cli;
 pub mod core;
 pub mod dyna;
-pub mod gui;
 pub mod host;
 pub mod isa;
 pub mod memory;

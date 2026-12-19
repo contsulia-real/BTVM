@@ -9,10 +9,6 @@ use cap_std::ambient_authority;
 use cap_std::fs::Dir;
 
 use super::{ClockId, Host, IoOpOutcome, OpenFlags, SeekWhence, Stat, SysError, Timestamp};
-use crate::gui::{
-    BackdropMode, CursorKind, DrawCmd, GuiEvent, ResizeDir, TextMetrics, TextureUpload,
-    WindowConfig,
-};
 use crate::net::{NetCtlResult, PollEntry, QuicCtlResult};
 use crate::perm::store::FilePermissionStore;
 use crate::perm::{
@@ -23,8 +19,6 @@ use crate::pkg_meta::DynaNeed;
 
 mod dyna;
 mod fds;
-#[cfg(feature = "gui")]
-mod gui;
 mod net;
 mod net_ctl;
 mod quic;
@@ -68,10 +62,6 @@ pub struct StdHost {
     quic: btvm_quic::QuicRuntime,
     #[cfg(feature = "quic")]
     pending_quic_connects: HashMap<usize, (String, usize)>,
-    #[cfg(feature = "gui")]
-    gui: Option<super::GuiBridge>,
-    #[cfg(feature = "gui")]
-    pending_window_auth: Option<super::gui_host::PendingWindowAuth>,
 }
 
 impl StdHost {
@@ -106,17 +96,7 @@ impl StdHost {
             quic: btvm_quic::QuicRuntime::new(),
             #[cfg(feature = "quic")]
             pending_quic_connects: HashMap::new(),
-            #[cfg(feature = "gui")]
-            gui: None,
-            #[cfg(feature = "gui")]
-            pending_window_auth: None,
         }
-    }
-
-    #[cfg(feature = "gui")]
-    pub fn with_gui(mut self, gui: super::GuiBridge) -> Self {
-        self.gui = Some(gui);
-        self
     }
 
     #[cfg(feature = "tls")]
@@ -323,10 +303,6 @@ impl Host for StdHost {
     }
 
     fn is_session_in_use(&self) -> bool {
-        #[cfg(feature = "gui")]
-        if let Some(gui) = &self.gui {
-            return self.session_in_use && gui.is_session_in_use();
-        }
         self.session_in_use
     }
 
@@ -334,23 +310,13 @@ impl Host for StdHost {
         if !self.perm_enforcer.interactive || self.perm_enforcer.sandbox_only {
             return PermissionGrant::Deny;
         }
-        #[cfg(feature = "gui")]
-        if let Some(gui) = &self.gui {
-            return gui.request_trusted_permission(req);
-        }
         prompt_terminal_permission(req)
     }
 
     fn authorize(&mut self, kind: PermissionKind, target: &str) -> Result<(), SysError> {
         let in_use = self.is_session_in_use();
-        #[cfg(feature = "gui")]
-        let gui_ref = self.gui.as_ref();
         self.perm_enforcer
             .authorize(kind, target, in_use, self.perm_store.as_mut(), |req| {
-                #[cfg(feature = "gui")]
-                if let Some(gui) = gui_ref {
-                    return gui.request_trusted_permission(req);
-                }
                 prompt_terminal_permission(req)
             })
     }
@@ -375,15 +341,6 @@ impl Host for StdHost {
         if self.net.take_progress() || quic_prog {
             return true;
         }
-        #[cfg(feature = "gui")]
-        if let Some(gui) = &self.gui {
-            let capped = if net_active {
-                timeout_ms.min(2)
-            } else {
-                timeout_ms
-            };
-            return gui.wait_for_events(capped) || net_active;
-        }
         if timeout_ms > 0 {
             std::thread::sleep(Duration::from_millis(timeout_ms.min(2)));
         }
@@ -391,16 +348,7 @@ impl Host for StdHost {
     }
 
     fn has_external_event_source(&self) -> bool {
-        let net_active =
-            self.has_net_fds() || self.net.has_pending_connects() || self.has_quic_active();
-        #[cfg(feature = "gui")]
-        {
-            self.gui.is_some() || net_active
-        }
-        #[cfg(not(feature = "gui"))]
-        {
-            net_active
-        }
+        self.has_net_fds() || self.net.has_pending_connects() || self.has_quic_active()
     }
 
     fn net_tcp_listen(
@@ -535,142 +483,6 @@ impl Host for StdHost {
         _arg1: i64,
     ) -> Result<QuicCtlResult, SysError> {
         self.net_quic_ctl_impl(fd, cmd, arg0)
-    }
-
-    #[cfg(feature = "gui")]
-    fn gui_open_window(&mut self, cfg: &WindowConfig) -> Result<i64, SysError> {
-        self.gui_open_window_impl(cfg)
-    }
-
-    #[cfg(feature = "gui")]
-    fn gui_close_window(&mut self, win_id: i64) -> Result<(), SysError> {
-        self.gui_close_window_impl(win_id)
-    }
-
-    #[cfg(feature = "gui")]
-    fn gui_poll_events(
-        &mut self,
-        win_id: i64,
-        max_events: usize,
-        timeout_ms: i64,
-    ) -> IoOpOutcome<(Vec<GuiEvent>, usize)> {
-        self.gui_poll_events_impl(win_id, max_events, timeout_ms)
-    }
-
-    #[cfg(feature = "gui")]
-    fn gui_submit(
-        &mut self,
-        win_id: i64,
-        cmds: Vec<DrawCmd>,
-        _flags: i64,
-    ) -> Result<i64, SysError> {
-        self.gui_submit_impl(win_id, cmds)
-    }
-
-    #[cfg(feature = "gui")]
-    fn gui_texture_upload(&mut self, win_id: i64, upload: TextureUpload) -> Result<i64, SysError> {
-        self.gui_texture_upload_impl(win_id, upload)
-    }
-
-    #[cfg(feature = "gui")]
-    fn gui_texture_free(&mut self, win_id: i64, tex_id: i64) -> Result<(), SysError> {
-        self.gui_texture_free_impl(win_id, tex_id)
-    }
-
-    #[cfg(feature = "gui")]
-    fn gui_measure_text(
-        &mut self,
-        win_id: i64,
-        text: &str,
-        size_px: u32,
-        style: u32,
-    ) -> Result<TextMetrics, SysError> {
-        self.gui_measure_text_impl(win_id, text, size_px, style)
-    }
-
-    #[cfg(feature = "gui")]
-    fn gui_get_size(&self, win_id: i64) -> Result<(i64, i64), SysError> {
-        self.gui_get_size_impl(win_id)
-    }
-
-    #[cfg(feature = "gui")]
-    fn gui_get_scale_and_focus(&self, win_id: i64) -> Result<(i64, i64), SysError> {
-        self.gui_get_scale_and_focus_impl(win_id)
-    }
-
-    #[cfg(feature = "gui")]
-    fn gui_set_title(&mut self, win_id: i64, title: &str) -> Result<(), SysError> {
-        self.gui_set_title_impl(win_id, title)
-    }
-
-    #[cfg(feature = "gui")]
-    fn gui_set_cursor(&mut self, win_id: i64, cursor: CursorKind) -> Result<(), SysError> {
-        self.gui_set_cursor_impl(win_id, cursor)
-    }
-
-    #[cfg(feature = "gui")]
-    fn gui_set_fullscreen(&mut self, win_id: i64, enable: bool) -> Result<(), SysError> {
-        self.gui_set_fullscreen_impl(win_id, enable)
-    }
-
-    #[cfg(feature = "gui")]
-    fn gui_clipboard_get(&mut self, win_id: i64) -> Result<String, SysError> {
-        self.gui_clipboard_get_impl(win_id)
-    }
-
-    #[cfg(feature = "gui")]
-    fn gui_clipboard_set(&mut self, win_id: i64, text: &str) -> Result<(), SysError> {
-        self.gui_clipboard_set_impl(win_id, text)
-    }
-
-    #[cfg(feature = "gui")]
-    fn gui_drag_window(&mut self, win_id: i64) -> Result<(), SysError> {
-        self.gui_drag_window_impl(win_id)
-    }
-
-    #[cfg(feature = "gui")]
-    fn gui_drag_resize(&mut self, win_id: i64, dir: ResizeDir) -> Result<(), SysError> {
-        self.gui_drag_resize_impl(win_id, dir)
-    }
-
-    #[cfg(feature = "gui")]
-    fn gui_set_minimized(&mut self, win_id: i64, enable: bool) -> Result<(), SysError> {
-        self.gui_set_minimized_impl(win_id, enable)
-    }
-
-    #[cfg(feature = "gui")]
-    fn gui_set_maximized(&mut self, win_id: i64, enable: bool) -> Result<(), SysError> {
-        self.gui_set_maximized_impl(win_id, enable)
-    }
-
-    #[cfg(feature = "gui")]
-    fn gui_get_window_state(&self, win_id: i64) -> Result<i64, SysError> {
-        self.gui_get_window_state_impl(win_id)
-    }
-
-    #[cfg(feature = "gui")]
-    fn gui_set_min_size(&mut self, win_id: i64, min_w: u32, min_h: u32) -> Result<(), SysError> {
-        self.gui_set_min_size_impl(win_id, min_w, min_h)
-    }
-
-    #[cfg(feature = "gui")]
-    fn gui_set_max_size(&mut self, win_id: i64, max_w: u32, max_h: u32) -> Result<(), SysError> {
-        self.gui_set_max_size_impl(win_id, max_w, max_h)
-    }
-
-    #[cfg(feature = "gui")]
-    fn gui_set_backdrop(
-        &mut self,
-        win_id: i64,
-        mode: BackdropMode,
-        corner_radius: u32,
-    ) -> Result<(), SysError> {
-        self.gui_set_backdrop_impl(win_id, mode, corner_radius)
-    }
-
-    #[cfg(feature = "gui")]
-    fn gui_set_ime_cursor(&mut self, win_id: i64, x: i64, y: i64) -> Result<(), SysError> {
-        self.gui_set_ime_cursor_impl(win_id, x, y)
     }
 }
 

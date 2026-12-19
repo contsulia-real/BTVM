@@ -26,8 +26,6 @@ fn dummy_program(meta: Option<PackageMeta>, rules: Vec<&str>) -> TefProgram {
 #[test]
 fn parses_canonicalizes_and_matches_all_rule_families() {
     let manifest = PermissionManifest::new(vec![
-        "gui:window".into(),
-        "gui:fullscreen".into(),
         "net:connect:127.0.0.1:8080".into(),
         "net:connect:api.example.com:8000-8080".into(),
         "net:listen:[::1]:9000".into(),
@@ -35,11 +33,6 @@ fn parses_canonicalizes_and_matches_all_rule_families() {
         "fs:rw:saves".into(),
     ])
     .unwrap();
-
-    assert!(manifest.has_gui());
-    assert!(manifest.allows(PermissionKind::GuiWindow, ""));
-    assert!(manifest.allows(PermissionKind::GuiFullscreen, ""));
-    assert!(!manifest.allows(PermissionKind::GuiClipboardRead, ""));
 
     assert!(manifest.allows(PermissionKind::NetConnect, "127.0.0.1:8080"));
     assert!(!manifest.allows(PermissionKind::NetConnect, "127.0.0.1:8081"));
@@ -66,7 +59,7 @@ fn parses_canonicalizes_and_matches_all_rule_families() {
     assert!(PermissionRule::parse("fs:rw:/etc/passwd").is_err());
     assert!(PermissionRule::parse("net:connect:127.0.0.1:9000-8000").is_err());
     assert!(PermissionRule::parse("net:connect:127.0.0.1:70000").is_err());
-    assert!(PermissionRule::parse("gui:unknown").is_err());
+    assert!(PermissionRule::parse("gui:window").is_err());
     assert!(PermissionRule::parse("reason:please").is_err());
 }
 
@@ -96,9 +89,9 @@ fn four_level_grant_matrix_and_tamper_invalidation() {
         )),
         vec![
             "net:connect:127.0.0.1:8080",
+            "fs:read:assets",
             "fs:rw:saves",
-            "gui:window",
-            "gui:clipboard:read",
+            "net:dns:example.com",
         ],
     );
     prog.meta.as_mut().unwrap().content_hash = prog.compute_content_hash().unwrap();
@@ -113,8 +106,8 @@ fn four_level_grant_matrix_and_tamper_invalidation() {
     // Undeclared -> immediate EACCES, zero prompts
     assert_eq!(
         enforcer.authorize(
-            PermissionKind::GuiFullscreen,
-            "",
+            PermissionKind::NetListen,
+            "127.0.0.1:9000",
             true,
             Some(&mut store),
             |_| {
@@ -175,8 +168,8 @@ fn four_level_grant_matrix_and_tamper_invalidation() {
     // Always -> persisted
     assert_eq!(
         enforcer.authorize(
-            PermissionKind::GuiWindow,
-            "",
+            PermissionKind::FsRead,
+            "assets",
             true,
             Some(&mut store),
             |_| {
@@ -191,8 +184,8 @@ fn four_level_grant_matrix_and_tamper_invalidation() {
     // WhileInUse -> persisted, respects in_use
     assert_eq!(
         enforcer.authorize(
-            PermissionKind::GuiClipboardRead,
-            "",
+            PermissionKind::FsRw,
+            "saves",
             true,
             Some(&mut store),
             |_| {
@@ -205,8 +198,8 @@ fn four_level_grant_matrix_and_tamper_invalidation() {
     assert_eq!(prompts, 3);
     assert_eq!(
         enforcer.authorize(
-            PermissionKind::GuiClipboardRead,
-            "",
+            PermissionKind::FsRw,
+            "saves",
             false,
             Some(&mut store),
             |_| {
@@ -221,8 +214,8 @@ fn four_level_grant_matrix_and_tamper_invalidation() {
     // Deny -> EACCES
     assert_eq!(
         enforcer.authorize(
-            PermissionKind::FsRw,
-            "saves",
+            PermissionKind::NetDns,
+            "example.com",
             true,
             Some(&mut store),
             |_| {
@@ -240,8 +233,8 @@ fn four_level_grant_matrix_and_tamper_invalidation() {
     let mut prompts2 = 0usize;
     assert_eq!(
         enforcer2.authorize(
-            PermissionKind::GuiWindow,
-            "",
+            PermissionKind::FsRead,
+            "assets",
             false,
             Some(&mut store),
             |_| {
@@ -253,8 +246,8 @@ fn four_level_grant_matrix_and_tamper_invalidation() {
     );
     assert_eq!(
         enforcer2.authorize(
-            PermissionKind::GuiClipboardRead,
-            "",
+            PermissionKind::FsRw,
+            "saves",
             false,
             Some(&mut store),
             |_| {
@@ -266,8 +259,8 @@ fn four_level_grant_matrix_and_tamper_invalidation() {
     );
     assert_eq!(
         enforcer2.authorize(
-            PermissionKind::GuiClipboardRead,
-            "",
+            PermissionKind::FsRw,
+            "saves",
             true,
             Some(&mut store),
             |_| {
@@ -303,8 +296,8 @@ fn four_level_grant_matrix_and_tamper_invalidation() {
     let mut prompts3 = 0usize;
     assert_eq!(
         enforcer3.authorize(
-            PermissionKind::GuiWindow,
-            "",
+            PermissionKind::FsRead,
+            "assets",
             true,
             Some(&mut store),
             |_| {
@@ -315,52 +308,4 @@ fn four_level_grant_matrix_and_tamper_invalidation() {
         Ok(())
     );
     assert_eq!(prompts3, 1);
-}
-
-#[test]
-fn nonblocking_with_request_and_apply_decision_persist_grants() {
-    let mut prog = dummy_program(
-        Some(PackageMeta::new(
-            "gui_demo",
-            SemVer::ZERO_ONE_ZERO,
-            ContentHash::ZERO,
-        )),
-        vec!["gui:window"],
-    );
-    prog.meta.as_mut().unwrap().content_hash = prog.compute_content_hash().unwrap();
-    let id = ProgramIdentity::from_program(&prog);
-
-    let mut store = MemoryPermissionStore::new();
-    let mut enforcer = PermissionEnforcer::new(false, true);
-    enforcer.set_identity(Some(id.clone()));
-    assert_eq!(
-        enforcer.needs_interactive_prompt(PermissionKind::GuiWindow, "", Some(&store)),
-        Ok(true)
-    );
-    let scope = enforcer
-        .with_request(PermissionKind::GuiWindow, "", |req| req.display_scope())
-        .unwrap();
-    assert_eq!(scope, "gui:window");
-
-    enforcer
-        .apply_decision(
-            PermissionKind::GuiWindow,
-            "",
-            PermissionGrant::WhileInUse,
-            true,
-            Some(&mut store),
-        )
-        .unwrap();
-    assert_eq!(
-        enforcer.needs_interactive_prompt(PermissionKind::GuiWindow, "", Some(&store)),
-        Ok(false)
-    );
-
-    let mut fresh = PermissionEnforcer::new(false, true);
-    fresh.set_identity(Some(id));
-    assert_eq!(
-        fresh.needs_interactive_prompt(PermissionKind::GuiWindow, "", Some(&store)),
-        Ok(false)
-    );
-    assert_eq!(store.list().unwrap().len(), 1);
 }

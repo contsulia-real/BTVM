@@ -237,10 +237,19 @@ fn permissions_manifest_builds_into_tef_and_rejects_reason_fields() {
     let err = load_project_context(&root.join("trit.toml")).err().unwrap();
     assert!(err.contains("unknown field"), "{err}");
 
-    // Valid [permissions] with net, fs, gui builds into TEF v2 with verified hash.
+    // Rejected [permissions] with removed `gui` field.
     fs::write(
         root.join("trit.toml"),
-        "[package]\nname = \"perm_app\"\nversion = \"0.1.0\"\n[permissions]\nnet = [\"connect:127.0.0.1:8080\"]\nfs = [\"read:assets\"]\ngui = [\"window\", \"clipboard:read\"]\n",
+        "[package]\nname = \"perm_app\"\nversion = \"0.1.0\"\n[permissions]\ngui = [\"window\"]\n",
+    )
+    .unwrap();
+    let err = load_project_context(&root.join("trit.toml")).err().unwrap();
+    assert!(err.contains("unknown field"), "{err}");
+
+    // Valid [permissions] with net and fs builds into TEF v2 with verified hash.
+    fs::write(
+        root.join("trit.toml"),
+        "[package]\nname = \"perm_app\"\nversion = \"0.1.0\"\n[permissions]\nnet = [\"connect:127.0.0.1:8080\"]\nfs = [\"read:assets\"]\n",
     )
     .unwrap();
     let ctx = load_project_context(&root.join("trit.toml")).unwrap();
@@ -256,13 +265,10 @@ fn permissions_manifest_builds_into_tef_and_rejects_reason_fields() {
     let bytes = fs::read(&artifact.tef_path).unwrap();
     let prog = tril::tef::TefProgram::from_bytes(&bytes).unwrap();
     assert_eq!(prog.format_version(), 2);
-    assert!(prog.permissions.has_gui());
     assert_eq!(
         prog.permissions.rules(),
         &[
             "fs:read:assets".to_string(),
-            "gui:clipboard:read".to_string(),
-            "gui:window".to_string(),
             "net:connect:127.0.0.1:8080".to_string(),
         ]
     );
